@@ -2794,3 +2794,4 @@
 		};
 	};
 };
+#include "tegra124-xiaomi-mocha-emc-ram3.dtsi"
