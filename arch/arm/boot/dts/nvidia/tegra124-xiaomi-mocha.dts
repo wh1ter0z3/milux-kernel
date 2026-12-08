@@ -98,6 +98,8 @@
 	};
 
 	gpu@57000000 {
+		/* chainloaded U-Boot runs non-secure and can't enable it for us after setting up the GPU's protected region */
+		status = "okay";
 		vdd-supply = <&vdd_gpu>;
 	};
 
@@ -1342,6 +1344,8 @@
 						regulator-name = "vdd_gpu";
 						regulator-min-microvolt = <700000>;
 						regulator-max-microvolt = <1400000>;
+						/* nouveau hangs on its first register access if the rail drops (seen on Shield Tablet) */
+						regulator-always-on;
 					};
 
 					vddio_ddr: smps6 {
