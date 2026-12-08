@@ -2795,3 +2795,13 @@
 	};
 };
 #include "tegra124-xiaomi-mocha-emc-ram3.dtsi"
+
+/* throttle (SoC "heavy" hardware throttle) at 90 C instead of 99/100 C; shutdown trips unchanged. Set here because
+ * writing trip_point_*_temp at runtime hangs inside soctherm. */
+&cpu_throttle_trip {
+	temperature = <90000>;
+};
+
+&gpu_throttle_trip {
+	temperature = <90000>;
+};
