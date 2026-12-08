@@ -2441,7 +2441,9 @@
 
 	/* CPU DFLL clock */
 	clock@70110000 {
-		status = "okay";
+		/* DFLL off for now: on mainline the CPU ran ~40 C hotter than Android (91 C idle, thermal trips), and
+		 * mocha-moze found its Palmas I2C voltage alignment wrong. CPU stays at the bootloader's PLLX rate. */
+		status = "disabled";
 		vdd-cpu-supply = <&vdd_cpu>;
 		nvidia,i2c-fs-rate = <400000>;
 	};
