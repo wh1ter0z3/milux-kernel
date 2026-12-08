@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <linux/clk.h>
+#include <linux/devfreq_cooling.h>
 #include <linux/math64.h>
 #include <linux/platform_device.h>
 #include <linux/pm_opp.h>
@@ -70,6 +71,9 @@ struct gk20a_devfreq {
 
 	/** @time_last_update: Last update time. */
 	ktime_t time_last_update;
+
+	/** @cooling: Cooling device, so thermal zones can cap the GPU clock. */
+	struct thermal_cooling_device *cooling;
 };
 
 static struct gk20a_devfreq *dev_to_gk20a_devfreq(struct device *dev)
@@ -258,6 +262,11 @@ static struct devfreq_dev_profile gk20a_devfreq_profile = {
 	.get_dev_status = gk20a_devfreq_get_dev_status,
 };
 
+static void gk20a_devfreq_cooling_release(struct drm_device *dev, void *cooling)
+{
+	devfreq_cooling_unregister(cooling);
+}
+
 int gk20a_devfreq_init(struct nvkm_clk *base, struct gk20a_devfreq **gdevfreq)
 {
 	struct nvkm_device *device = base->subdev.device;
@@ -287,14 +296,36 @@ int gk20a_devfreq_init(struct nvkm_clk *base, struct gk20a_devfreq **gdevfreq)
 	new_gdevfreq->gov_data.upthreshold = 45;
 	new_gdevfreq->gov_data.downdifferential = 5;
 
+	/*
+	 * Publish before the devfreq device exists: its callbacks look the state up through the clk subdev, and
+	 * they can run as soon as it is added (first poll) or the cooling device below is bound to a thermal
+	 * zone that is already past a trip point (immediate update).
+	 */
+	*gdevfreq = new_gdevfreq;
+
 	new_gdevfreq->devfreq = devm_devfreq_add_device(device->dev,
 							&gk20a_devfreq_profile,
 							DEVFREQ_GOV_SIMPLE_ONDEMAND,
 							&new_gdevfreq->gov_data);
-	if (IS_ERR(new_gdevfreq->devfreq))
-		return PTR_ERR(new_gdevfreq->devfreq);
+	if (IS_ERR(new_gdevfreq->devfreq)) {
+		int ret = PTR_ERR(new_gdevfreq->devfreq);
 
-	*gdevfreq = new_gdevfreq;
+		new_gdevfreq->devfreq = NULL;
+		*gdevfreq = NULL;
+		return ret;
+	}
+
+	/*
+	 * Let thermal zones cap the clock (the GPU node needs #cooling-cells): at its top clocks a passively
+	 * cooled GK20A heats up by more than 10 C/s under load.
+	 */
+	new_gdevfreq->cooling = of_devfreq_cooling_register(device->dev->of_node, new_gdevfreq->devfreq);
+	if (IS_ERR(new_gdevfreq->cooling)) {
+		nvkm_warn(&base->subdev, "no devfreq cooling device: %ld\n", PTR_ERR(new_gdevfreq->cooling));
+		new_gdevfreq->cooling = NULL;
+	} else if (drmm_add_action_or_reset(drm->dev, gk20a_devfreq_cooling_release, new_gdevfreq->cooling)) {
+		new_gdevfreq->cooling = NULL;
+	}
 
 	return 0;
 }
