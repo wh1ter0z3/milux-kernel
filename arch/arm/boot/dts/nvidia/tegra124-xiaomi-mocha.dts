@@ -100,10 +100,11 @@
 		};
 	};
 
-	gpu@57000000 {
+	gpu: gpu@57000000 {
 		/* chainloaded U-Boot runs non-secure and can't enable it for us after setting up the GPU's protected region */
 		status = "okay";
 		vdd-supply = <&vdd_gpu>;
+		#cooling-cells = <2>;
 	};
 
 	clock@60006000 {
@@ -2755,18 +2756,37 @@
 					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
 							 <&cpu1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
 							 <&cpu2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
-							 <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+							 <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 				};
 			};
 		};
 
 		tmp451-cpu-thermal {
-			polling-delay-passive = <1000>; /* milliseconds */
-			polling-delay = <10000>; /* milliseconds */
+			/*
+			 * Under load at its top clocks the GK20A heats this diode by >10 C/s, and it reads hotter than
+			 * soctherm's sensors: poll it often and throttle the GPU well before the 95 C shutdown.
+			 */
+			polling-delay-passive = <100>; /* milliseconds */
+			polling-delay = <250>; /* milliseconds */
 
 			thermal-sensors = <&temp_sensor 1>;
 
 			trips {
+				gpu_warm_trip: gpu-warm {
+					/* step the GPU clock down from 72C */
+					temperature = <72000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				gpu_hot_trip: gpu-hot {
+					/* at 82C: GPU at 396 MHz or below at once */
+					temperature = <82000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
 				cpu_alert_trip: cpu-alert {
 					/* throttle at 85C until temperature drops to 84.5C */
 					temperature = <85000>;
@@ -2783,6 +2803,16 @@
 			};
 
 			cooling-maps {
+				map-gpu-warm {
+					trip = <&gpu_warm_trip>;
+					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+
+				map-gpu-hot {
+					trip = <&gpu_hot_trip>;
+					cooling-device = <&gpu 9 THERMAL_NO_LIMIT>;
+				};
+
 				map-cpu {
 					trip = <&cpu_alert_trip>;
 					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
