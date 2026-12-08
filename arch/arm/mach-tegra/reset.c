@@ -5,7 +5,9 @@
  * Copyright (C) 2011,2012 NVIDIA Corporation.
  */
 
+#include <linux/arm-smccc.h>
 #include <linux/bitops.h>
+#include <linux/of.h>
 #include <linux/cpumask.h>
 #include <linux/init.h>
 #include <linux/io.h>
@@ -66,7 +68,24 @@ static void __init tegra_cpu_reset_handler_enable(void)
 	memcpy_toio(iram_base, (void *)__tegra_cpu_reset_handler_start,
 			tegra_cpu_reset_handler_size);
 
-	err = call_firmware_op(set_cpu_boot_addr, 0, reset_address);
+	/*
+	 * Xiaomi Mi Pad (mocha): NVIDIA's TLK locks EVP_CPU_RESET_VECTOR before Linux runs. Like the vendor
+	 * kernel (and mocha-moze), hand it the reset handler through TLK's SIP call, then the usual PMC/flow
+	 * controller SMP path works. Opt-in from the DT; a refusal leaves us on one CPU instead of BUG().
+	 */
+	if (of_property_read_bool(of_root, "nvidia,mocha-secure-reset-vector")) {
+		struct arm_smccc_res res;
+
+		arm_smccc_smc(0x82000001, reset_address, 0, 0, 0, 0, 0, 0, &res);
+		err = (s32)res.a0;
+		pr_info("mocha: TLK reset vector %#x -> %d\n", reset_address, err);
+		if (err) {
+			pr_err("mocha: TLK refused the reset vector, secondary CPUs stay off\n");
+			return;
+		}
+	} else {
+		err = call_firmware_op(set_cpu_boot_addr, 0, reset_address);
+	}
 	switch (err) {
 	case -ENOSYS:
 		tegra_cpu_reset_handler_set(reset_address);
