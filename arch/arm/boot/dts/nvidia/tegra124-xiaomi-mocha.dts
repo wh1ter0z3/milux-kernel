@@ -30,6 +30,15 @@
 		stdout-path = "serial0:115200n8";
 	};
 
+	/* the stock bootloader leaves the CPU non-secure under NVIDIA's TLK: secondary cores can only be started
+	 * through its PSCI 0.1 calls (same IDs as mocha's Android 3.10 device tree) */
+	psci {
+		compatible = "arm,psci";
+		method = "smc";
+		cpu_suspend = <0x84000001>;
+		cpu_on = <0x84000003>;
+	};
+
 	memory@80000000 {
 		reg = <0 0x80000000 0 0x80000000>;
 	};
