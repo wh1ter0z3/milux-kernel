@@ -2471,15 +2471,13 @@
 	usb1: usb@7d000000 {
 		compatible = "nvidia,tegra124-udc";
 		status = "okay";
-		dr_mode = "otg";
+		/* device-only for now (USB networking/SSH): OTG role detection doesn't work on this board yet */
+		dr_mode = "peripheral";
+		mocha,force-vbus-active;
 
 		hnp-disable;
 		srp-disable;
 		adp-disable;
-
-		usb-role-switch;
-		extcon = <&bq24192>, <&palmas_extcon>; /* vbus, id */
-		vbus-supply = <&usb_otg_vbus>;
 
 		port {
 			usb_in: endpoint {
@@ -2490,7 +2488,8 @@
 
 	usb-phy@7d000000 {
 		status = "okay";
-		dr_mode = "otg";
+		dr_mode = "peripheral";
+		mocha,b-session-valid;
 		nvidia,xcvr-lsfslew = <2>;
 		nvidia,xcvr-lsrslew = <2>;
 		vbus-supply = <&avdd_usb>;

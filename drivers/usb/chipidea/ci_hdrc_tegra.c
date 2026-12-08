@@ -325,6 +325,9 @@ static int tegra_usb_probe(struct platform_device *pdev)
 	usb->soc = soc;
 	usb->data.name = "tegra-usb";
 	usb->data.flags = soc->flags;
+	/* Mi Pad (mocha): VBUS reaches the SoC only through the PMIC, so the controller never sees a session */
+	if (of_property_read_bool(pdev->dev.of_node, "mocha,force-vbus-active"))
+		usb->data.flags |= CI_HDRC_FORCE_VBUS_ACTIVE_ALWAYS;
 	usb->data.usb_phy = usb->phy;
 	usb->data.dr_mode = soc->dr_mode;
 	usb->data.capoffset = DEF_CAPOFFSET;

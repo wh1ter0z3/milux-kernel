@@ -630,6 +630,9 @@ static int utmi_phy_power_on(struct tegra_usb_phy *phy)
 		val = readl_relaxed(base + USB_PHY_VBUS_SENSORS);
 		val &= ~(A_VBUS_VLD_WAKEUP_EN | A_SESS_VLD_WAKEUP_EN);
 		val &= ~(B_SESS_VLD_WAKEUP_EN);
+		/* Mi Pad (mocha): no VBUS sense on this PHY; report a valid B session (SW enable + value) */
+		if (of_property_read_bool(phy->u_phy.dev->of_node, "mocha,b-session-valid"))
+			val |= BIT(11) | BIT(12);
 		writel_relaxed(val, base + USB_PHY_VBUS_SENSORS);
 
 		val = readl_relaxed(base + UTMIP_BAT_CHRG_CFG0);
