@@ -334,6 +334,10 @@
 
 		iommus = <&mc TEGRA_SWGROUP_GPU>;
 
+		interconnects = <&mc TEGRA124_MC_GPUSRD &emc>,
+				<&mc TEGRA124_MC_GPUSWR &emc>;
+		interconnect-names = "read", "write";
+
 		status = "disabled";
 	};
 
