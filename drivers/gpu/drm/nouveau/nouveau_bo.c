@@ -767,6 +767,43 @@ nouveau_bo_unmap(struct nouveau_bo *nvbo)
 	ttm_bo_kunmap(&nvbo->kmap);
 }
 
+#if IS_ENABLED(CONFIG_ARM) && !IS_ENABLED(CONFIG_ARM64)
+#include <asm/cacheflush.h>
+
+/*
+ * 32-bit ARM SoCs (Tegra K1): from this size on, clean and invalidate the whole CPU cache hierarchy by set/way
+ * instead of syncing page by page, as NVIDIA's nvmap does above its cache_maint_inner_threshold (1 MiB). Every
+ * highmem page of a buffer is kmapped for maintenance by VA: a 12 MiB readback spent more CPU time in
+ * kmap/kunmap than in the copy itself, while a full flush of the 32 KiB L1s and the 2 MiB L2 takes well under
+ * a millisecond.
+ */
+#define NOUVEAU_CACHE_ALL_THRESHOLD SZ_1M
+
+static void
+nouveau_flush_cache_louis(void *unused)
+{
+	flush_cache_louis();
+}
+
+static bool
+nouveau_bo_sync_cache_all(struct nouveau_bo *nvbo)
+{
+	if (nvbo->bo.base.size < NOUVEAU_CACHE_ALL_THRESHOLD)
+		return false;
+
+	/* the L1 of every CPU (set/way operations are local), then the shared L2 */
+	on_each_cpu(nouveau_flush_cache_louis, NULL, 1);
+	flush_cache_all();
+	return true;
+}
+#else
+static bool
+nouveau_bo_sync_cache_all(struct nouveau_bo *nvbo)
+{
+	return false;
+}
+#endif
+
 void
 nouveau_bo_sync_for_device(struct nouveau_bo *nvbo)
 {
@@ -793,6 +830,9 @@ nouveau_bo_sync_for_device(struct nouveau_bo *nvbo)
 	if (!nvbo->cpu_mapped && !nvbo->cpu_dirty)
 		return;
 	nvbo->cpu_dirty = false;
+
+	if (nouveau_bo_sync_cache_all(nvbo))
+		return;
 
 	i = 0;
 	while (i < ttm_dma->num_pages) {
@@ -828,6 +868,9 @@ nouveau_bo_sync_for_cpu(struct nouveau_bo *nvbo)
 
 	/* Don't waste time looping if the object is coherent */
 	if (nvbo->force_coherent)
+		return;
+
+	if (nouveau_bo_sync_cache_all(nvbo))
 		return;
 
 	i = 0;
