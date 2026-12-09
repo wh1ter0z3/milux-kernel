@@ -23,6 +23,8 @@
 
 #include <core/memory.h>
 
+#include <linux/moduleparam.h>
+
 int
 gk20a_vmm_aper(enum nvkm_memory_target target)
 {
@@ -33,11 +35,29 @@ gk20a_vmm_aper(enum nvkm_memory_target target)
 	}
 }
 
+/*
+ * GK20A has no VRAM. Its video-memory aperture reaches system memory through the FB unit, which is how NVIDIA's
+ * driver maps every buffer and the only aperture compression works with; GM20B and GP10B already map
+ * non-coherent memory this way (gk20a_vmm_aper()). GK20A uses the system-memory aperture unless
+ * nouveau.tegra_vidmem=1, which applies to mappings made after it is set.
+ */
+static int gk20a_vmm_vidmem;
+MODULE_PARM_DESC(tegra_vidmem, "GK20A: map non-coherent system memory through the video-memory aperture (default 0; new mappings)");
+module_param_named(tegra_vidmem, gk20a_vmm_vidmem, int, 0644);
+
+static int
+gk20a_vmm_aper_sel(enum nvkm_memory_target target)
+{
+	if (READ_ONCE(gk20a_vmm_vidmem) && target == NVKM_MEM_TARGET_NCOH)
+		return gk20a_vmm_aper(target);
+	return gf100_vmm_aper(target);
+}
+
 static const struct nvkm_vmm_func
 gk20a_vmm_17 = {
 	.join = gf100_vmm_join,
 	.part = gf100_vmm_part,
-	.aper = gf100_vmm_aper,
+	.aper = gk20a_vmm_aper_sel,
 	.valid = gf100_vmm_valid,
 	.flush = gf100_vmm_flush,
 	.invalidate_pdb = gf100_vmm_invalidate_pdb,
@@ -52,7 +72,7 @@ static const struct nvkm_vmm_func
 gk20a_vmm_16 = {
 	.join = gf100_vmm_join,
 	.part = gf100_vmm_part,
-	.aper = gf100_vmm_aper,
+	.aper = gk20a_vmm_aper_sel,
 	.valid = gf100_vmm_valid,
 	.flush = gf100_vmm_flush,
 	.invalidate_pdb = gf100_vmm_invalidate_pdb,
