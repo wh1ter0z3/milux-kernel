@@ -146,6 +146,11 @@ struct gf100_gr_func_zbc {
 	void (*clear_stencil)(struct gf100_gr *, int zbc);
 };
 
+enum gk20a_gr_clkgate_stage {
+	GK20A_GR_CLKGATE_SLCG,		/* before the GR setup */
+	GK20A_GR_CLKGATE_BLCG_ELCG,	/* after zcull init */
+};
+
 struct gf100_gr_func {
 	int (*nonstall)(struct gf100_gr *);
 	struct nvkm_intr *(*oneinit_intr)(struct gf100_gr *, enum nvkm_intr_type *);
@@ -158,6 +163,7 @@ struct gf100_gr_func {
 	void (*init_bios)(struct gf100_gr *);
 	void (*init_vsc_stream_master)(struct gf100_gr *);
 	void (*init_zcull)(struct gf100_gr *);
+	void (*init_clkgate)(struct gf100_gr *, enum gk20a_gr_clkgate_stage);
 	void (*init_num_active_ltcs)(struct gf100_gr *);
 	void (*init_rop_active_fbps)(struct gf100_gr *);
 	void (*init_bios_2)(struct gf100_gr *);
@@ -206,6 +212,8 @@ int gf100_gr_oneinit_sm_id(struct gf100_gr *);
 int gf100_gr_init(struct gf100_gr *);
 void gf100_gr_init_vsc_stream_master(struct gf100_gr *);
 void gf100_gr_init_zcull(struct gf100_gr *);
+
+void gk20a_gr_init_clkgate(struct gf100_gr *, enum gk20a_gr_clkgate_stage);
 void gf100_gr_init_num_active_ltcs(struct gf100_gr *);
 void gf100_gr_init_fecs_exceptions(struct gf100_gr *);
 void gf100_gr_init_40601c(struct gf100_gr *);

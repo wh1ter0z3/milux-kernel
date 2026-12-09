@@ -204,6 +204,9 @@ gk20a_gr_init(struct gf100_gr *gr)
 	if (ret)
 		return ret;
 
+	if (gr->func->init_clkgate)
+		gr->func->init_clkgate(gr, GK20A_GR_CLKGATE_SLCG);
+
 	/* MMU debug buffer */
 	if (gr->func->init_gpc_mmu)
 		gr->func->init_gpc_mmu(gr);
@@ -213,6 +216,9 @@ gk20a_gr_init(struct gf100_gr *gr)
 
 	/* Zcull init */
 	gr->func->init_zcull(gr);
+
+	if (gr->func->init_clkgate)
+		gr->func->init_clkgate(gr, GK20A_GR_CLKGATE_BLCG_ELCG);
 
 	gr->func->init_rop_active_fbps(gr);
 
@@ -252,6 +258,7 @@ gk20a_gr_init(struct gf100_gr *gr)
 
 static const struct gf100_gr_func
 gk20a_gr = {
+	.init_clkgate = gk20a_gr_init_clkgate,
 	.oneinit_tiles = gf100_gr_oneinit_tiles,
 	.oneinit_sm_id = gf100_gr_oneinit_sm_id,
 	.init = gk20a_gr_init,
