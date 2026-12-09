@@ -37,6 +37,8 @@ void gf100_ltc_invalidate(struct nvkm_ltc *);
 void gf100_ltc_flush(struct nvkm_ltc *);
 extern const struct nvkm_bitfield gf100_ltc_lts_intr_name[];
 
+void gk104_ltc_init(struct nvkm_ltc *);
+
 void gm107_ltc_intr(struct nvkm_ltc *);
 void gm107_ltc_intr_lts(struct nvkm_ltc *, int ltc, int lts);
 void gm107_ltc_cbc_clear(struct nvkm_ltc *, u32, u32);

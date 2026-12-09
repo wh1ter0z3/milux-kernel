@@ -242,8 +242,17 @@ nouveau_bo_l2_allowed(struct nouveau_cli *cli)
  * least tegra_bigpage bytes get big GPU pages here; TTM's pool is asked for big-page sized chunks
  * (nouveau_ttm_init()), and nvkm maps any block that is not physically contiguous through the IOMMU.
  */
-static unsigned int nouveau_tegra_bigpage;
-MODULE_PARM_DESC(tegra_bigpage, "Tegra: smallest user buffer (bytes) mapped with big GPU pages (default 0 = never; new buffers)");
+static unsigned int nouveau_tegra_bigpage = SZ_512K;
+MODULE_PARM_DESC(tegra_bigpage, "Tegra: smallest user buffer (bytes) mapped with big GPU pages (default 512 KiB; 0: never; new buffers)");
+
+/*
+ * Tegra K1: compressed kinds need comptags (gk20a_ltc_oneinit()), big pages and the video-memory aperture.
+ * nouveau.tegra_comp=1 lets new buffers keep the compressed kinds userspace asks for; by default they are mapped
+ * with the matching uncompressed kind, as before.
+ */
+static int nouveau_tegra_comp;
+MODULE_PARM_DESC(tegra_comp, "Tegra: allow compressed kinds for new buffers (default 0)");
+module_param_named(tegra_comp, nouveau_tegra_comp, int, 0644);
 module_param_named(tegra_bigpage, nouveau_tegra_bigpage, uint, 0644);
 
 static bool
@@ -301,6 +310,11 @@ nouveau_bo_alloc(struct nouveau_cli *cli, u64 *size, int *align, u32 domain,
 		}
 
 		nvbo->comp = mmu->kind[nvbo->kind] != nvbo->kind;
+		if (nvbo->comp && cli->device.info.platform == NV_DEVICE_INFO_V0_SOC &&
+		    !READ_ONCE(nouveau_tegra_comp)) {
+			nvbo->kind = mmu->kind[nvbo->kind];
+			nvbo->comp = 0;
+		}
 		nvbo->l2_ok = nvbo->kind && nouveau_bo_l2_allowed(cli);
 	} else if (cli->device.info.family >= NV_DEVICE_INFO_V0_TESLA) {
 		nvbo->kind = (tile_flags & 0x00007f00) >> 8;

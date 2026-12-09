@@ -38,11 +38,11 @@ gk20a_vmm_aper(enum nvkm_memory_target target)
 /*
  * GK20A has no VRAM. Its video-memory aperture reaches system memory through the FB unit, which is how NVIDIA's
  * driver maps every buffer and the only aperture compression works with; GM20B and GP10B already map
- * non-coherent memory this way (gk20a_vmm_aper()). GK20A uses the system-memory aperture unless
- * nouveau.tegra_vidmem=1, which applies to mappings made after it is set.
+ * non-coherent memory this way (gk20a_vmm_aper()). nouveau.tegra_vidmem=0 goes back to the system-memory
+ * aperture for mappings made after it is set.
  */
-static int gk20a_vmm_vidmem;
-MODULE_PARM_DESC(tegra_vidmem, "GK20A: map non-coherent system memory through the video-memory aperture (default 0; new mappings)");
+static int gk20a_vmm_vidmem = 1;
+MODULE_PARM_DESC(tegra_vidmem, "GK20A: map non-coherent system memory through the video-memory aperture (default 1, needed for compression; new mappings)");
 module_param_named(tegra_vidmem, gk20a_vmm_vidmem, int, 0644);
 
 static int

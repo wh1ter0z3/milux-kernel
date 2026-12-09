@@ -115,6 +115,12 @@ nvkm_ltc_dtor(struct nvkm_subdev *subdev)
 {
 	struct nvkm_ltc *ltc = nvkm_ltc(subdev);
 	nvkm_memory_unref(&ltc->tag_ram);
+	if (ltc->tag_cpu) {
+		void *cpu = ltc->tag_cpu;
+
+		ltc->tag_cpu = NULL;
+		dma_free_coherent(ltc->subdev.device->dev, ltc->tag_size, cpu, ltc->tag_dma);
+	}
 	mutex_destroy(&ltc->mutex);
 	return ltc;
 }
