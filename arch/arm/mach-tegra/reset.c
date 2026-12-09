@@ -85,8 +85,19 @@ static void __init tegra_cpu_reset_handler_enable(void)
 		pr_info("mocha: TLK reset vector %#x -> %d\n", reset_address, err);
 		if (err) {
 			/* newer TLK: no SIP call, the cores start and idle through standard PSCI 0.2 */
-			if (!psci_smp_available())
+			if (!psci_smp_available()) {
 				pr_err("mocha: TLK refused the reset vector and has no PSCI, secondary CPUs stay off\n");
+				return;
+			}
+			/*
+			 * Its CPU_SUSPEND only powers a core down (C7, power_state 0x10005) once the kernel has
+			 * registered the IRAM entry points of its LP1 and LP0 code (SIP 0x82000013, which the
+			 * vendor kernel issues in tegra_init_suspend()); until then it returns at once. TLK
+			 * only jumps to them for LP1/LP0, which Linux never requests here (no
+			 * nvidia,suspend-mode), so the IRAM reset handler stands in for both.
+			 */
+			arm_smccc_smc(0x82000013, reset_address, reset_address, 0, 0, 0, 0, 0, &res);
+			pr_info("mocha: TLK suspend vectors %#x -> %#lx\n", reset_address, res.a0);
 			return;
 		}
 		/*
