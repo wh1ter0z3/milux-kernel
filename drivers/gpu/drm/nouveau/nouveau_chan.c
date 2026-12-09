@@ -199,7 +199,13 @@ nouveau_channel_prep(struct nouveau_cli *cli,
 		chan->push.addr = chan->push.vma->addr;
 
 		if (device->info.family >= NV_DEVICE_INFO_V0_FERMI) {
-			return nouveau_bo_new_map_gpu(cli, NOUVEAU_GEM_DOMAIN_GART, PAGE_SIZE,
+			/*
+			 * The CPU polls this semaphore for the GPU's GET pointers (nvif_chan_*_read_get()).
+			 * Like the push buffer it must not be CPU-cached where the GPU does not snoop the
+			 * CPU caches (Tegra), or the CPU keeps reading a stale GET from a cache line.
+			 */
+			return nouveau_bo_new_map_gpu(cli, NOUVEAU_GEM_DOMAIN_GART |
+							   NOUVEAU_GEM_DOMAIN_COHERENT, PAGE_SIZE,
 						      &chan->sema.bo, &chan->sema.vma);
 		}
 
