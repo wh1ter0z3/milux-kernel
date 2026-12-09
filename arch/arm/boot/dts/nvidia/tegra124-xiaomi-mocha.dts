@@ -2829,6 +2829,16 @@
 					type = "passive";
 				};
 
+				soc_hot_trip: soc-hot {
+					/*
+					 * hard cap 7C before the shutdown: CPU and GPU at full clock on a heat-soaked tablet
+					 * (on the charger) heat faster than the stepwise trips above throttle
+					 */
+					temperature = <88000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
+
 				cpu-crit {
 					/* shut down at 95C */
 					temperature = <95000>;
@@ -2854,6 +2864,16 @@
 							 <&cpu1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
 							 <&cpu2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
 							 <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+
+				/* CPU <= 1.02 GHz (state 11 of 19), GPU <= 252 MHz (state 11 of 14) */
+				map-soc-hot {
+					trip = <&soc_hot_trip>;
+					cooling-device = <&cpu0 11 THERMAL_NO_LIMIT>,
+							 <&cpu1 11 THERMAL_NO_LIMIT>,
+							 <&cpu2 11 THERMAL_NO_LIMIT>,
+							 <&cpu3 11 THERMAL_NO_LIMIT>,
+							 <&gpu 11 THERMAL_NO_LIMIT>;
 				};
 			};
 		};
