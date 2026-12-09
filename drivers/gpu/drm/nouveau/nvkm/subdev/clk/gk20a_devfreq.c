@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <linux/clk.h>
 #include <linux/devfreq_cooling.h>
+#include <linux/interconnect.h>
 #include <linux/math64.h>
 #include <linux/platform_device.h>
 #include <linux/pm_opp.h>
@@ -50,6 +51,14 @@
 #define PWM_PMU_IDLE_MASK_GR_ENABLED		0x1U
 #define PWM_PMU_IDLE_MASK_CE_2_ENABLED		0x200000U
 
+/*
+ * Memory bandwidth to ask the EMC for, as NVIDIA's driver does: GK20A moves up to 32 bytes per GPU clock, and its
+ * emc3d ratio requests 75 % of that. Scaled by how busy the GPU was over the last poll, so an idle GPU at a high clock
+ * does not hold the memory clock up.
+ */
+#define GK20A_EMC_BYTES_PER_CLK			32U
+#define GK20A_EMC_RATIO_MAX			750U	/* per mille */
+
 /**
  * struct gk20a_devfreq - Device frequency management
  */
@@ -74,6 +83,15 @@ struct gk20a_devfreq {
 
 	/** @cooling: Cooling device, so thermal zones can cap the GPU clock. */
 	struct thermal_cooling_device *cooling;
+
+	/** @icc_read: Memory interconnect path for GPU reads (NULL without "interconnects" in the DT). */
+	struct icc_path *icc_read;
+
+	/** @icc_write: Memory interconnect path for GPU writes. */
+	struct icc_path *icc_write;
+
+	/** @load: Busy share of the last sampling period, in per mille. */
+	u32 load;
 };
 
 static struct gk20a_devfreq *dev_to_gk20a_devfreq(struct device *dev)
@@ -181,6 +199,17 @@ static void gk20a_devfreq_update_utilization(struct gk20a_devfreq *gdevfreq)
 
 	gdevfreq->busy_time = div_u64(gdevfreq->total_time * norm, PMU_BUSY_CYCLES_NORM_MAX);
 	gdevfreq->time_last_update = now;
+	gdevfreq->load = norm;
+}
+
+static void gk20a_devfreq_set_bw(struct gk20a_devfreq *gdevfreq, unsigned long freq)
+{
+	u32 ratio = min(gdevfreq->load, GK20A_EMC_RATIO_MAX);
+	u32 kbps = div_u64((u64)freq * GK20A_EMC_BYTES_PER_CLK * ratio, 1000 * 1000);
+
+	/* average bandwidth: it adds up with the display's and the other clients' on the EMC */
+	icc_set_bw(gdevfreq->icc_read, kBps_to_icc(kbps / 4 * 3), 0);
+	icc_set_bw(gdevfreq->icc_write, kBps_to_icc(kbps / 4), 0);
 }
 
 static int gk20a_devfreq_target(struct device *dev, unsigned long *freq,
@@ -191,6 +220,7 @@ static int gk20a_devfreq_target(struct device *dev, unsigned long *freq,
 	struct nvkm_clk *base = nvkm_clk(subdev);
 	struct nvkm_pstate *pstates = base->func->pstates;
 	int nr_pstates = base->func->nr_pstates;
+	struct gk20a_devfreq *gdevfreq;
 	int i, ret;
 
 	for (i = 0; i < nr_pstates - 1; i++)
@@ -205,6 +235,10 @@ static int gk20a_devfreq_target(struct device *dev, unsigned long *freq,
 	}
 
 	*freq = pstates[i].base.domain[nv_clk_src_gpc] * GK20A_CLK_GPC_MDIV;
+
+	gdevfreq = dev_to_gk20a_devfreq(dev);
+	if (gdevfreq)
+		gk20a_devfreq_set_bw(gdevfreq, *freq);
 
 	return 0;
 }
@@ -283,6 +317,15 @@ int gk20a_devfreq_init(struct nvkm_clk *base, struct gk20a_devfreq **gdevfreq)
 
 	new_gdevfreq->regs = tdev->regs;
 
+	new_gdevfreq->icc_read = devm_of_icc_get(device->dev, "read");
+	new_gdevfreq->icc_write = devm_of_icc_get(device->dev, "write");
+	if (IS_ERR(new_gdevfreq->icc_read) || IS_ERR(new_gdevfreq->icc_write)) {
+		nvkm_warn(&base->subdev, "no EMC bandwidth requests: %ld\n",
+			  PTR_ERR(IS_ERR(new_gdevfreq->icc_read) ? new_gdevfreq->icc_read : new_gdevfreq->icc_write));
+		new_gdevfreq->icc_read = NULL;
+		new_gdevfreq->icc_write = NULL;
+	}
+
 	for (i = 0; i < nr_pstates; i++)
 		dev_pm_opp_add(base->subdev.device->dev,
 			       pstates[i].base.domain[nv_clk_src_gpc] * GK20A_CLK_GPC_MDIV, 0);
@@ -344,8 +387,16 @@ int gk20a_devfreq_suspend(struct device *dev)
 {
 	struct gk20a_devfreq *gdevfreq = dev_to_gk20a_devfreq(dev);
 
+	int ret;
+
 	if (!gdevfreq || !gdevfreq->devfreq)
 		return 0;
 
-	return devfreq_suspend_device(gdevfreq->devfreq);
+	ret = devfreq_suspend_device(gdevfreq->devfreq);
+
+	/* the GPU is powered down: drop its memory bandwidth request until devfreq polls again */
+	icc_set_bw(gdevfreq->icc_read, 0, 0);
+	icc_set_bw(gdevfreq->icc_write, 0, 0);
+
+	return ret;
 }
