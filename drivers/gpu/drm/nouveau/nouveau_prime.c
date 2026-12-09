@@ -120,6 +120,9 @@ struct dma_buf *nouveau_gem_prime_export(struct drm_gem_object *gobj,
 	if (nvbo->no_share)
 		return ERR_PTR(-EPERM);
 
+	/* other devices (the display) read memory directly, not through the GPU L2 */
+	nouveau_bo_l2_off(nvbo, false);
+
 	ret = ttm_bo_setup_export(&nvbo->bo, &ctx);
 	if (ret)
 		return ERR_PTR(ret);

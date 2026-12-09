@@ -69,12 +69,14 @@ error_unlock:
 static int nouveau_gem_object_mmap(struct drm_gem_object *gem, struct vm_area_struct *vma)
 {
 	nouveau_gem_object(gem)->cpu_mapped = true;
+	nouveau_bo_l2_off(nouveau_gem_object(gem), false);
 	return drm_gem_ttm_mmap(gem, vma);
 }
 
 static int nouveau_gem_object_vmap(struct drm_gem_object *gem, struct iosys_map *map)
 {
 	nouveau_gem_object(gem)->cpu_mapped = true;
+	nouveau_bo_l2_off(nouveau_gem_object(gem), true);	/* drm_gem_vmap_locked() holds the resv */
 	return drm_gem_ttm_vmap(gem, map);
 }
 

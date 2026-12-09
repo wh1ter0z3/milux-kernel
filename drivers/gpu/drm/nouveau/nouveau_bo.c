@@ -207,6 +207,17 @@ nouveau_bo_fixup_align(struct nouveau_bo *nvbo, int *align, u64 *size)
 	*size = roundup_64(*size, PAGE_SIZE);
 }
 
+/*
+ * Tegra has no VRAM, so every buffer is system memory and nouveau maps it volatile: the GPU L2 does not keep it,
+ * and every texture or vertex fetch goes to DRAM (texturing ran at ~60 % of NVIDIA's driver on a Tegra K1). The CPU
+ * and the display read memory directly, so data the GPU leaves in its L2 is only safe in buffers nobody else
+ * sees: tiled buffers start L2-cacheable, and nouveau_bo_l2_off() switches a buffer to volatile before it is
+ * exported or mapped by the CPU. Freed or moved L2-cached memory is written back first (nouveau_mem_fini()).
+ */
+static int nouveau_tegra_l2cache = 1;
+MODULE_PARM_DESC(tegra_l2cache, "Let the GPU L2 cache GPU-private tiled buffers on Tegra (default 1; affects new buffers)");
+module_param_named(tegra_l2cache, nouveau_tegra_l2cache, int, 0644);
+
 struct nouveau_bo *
 nouveau_bo_alloc(struct nouveau_cli *cli, u64 *size, int *align, u32 domain,
 		 u32 tile_mode, u32 tile_flags, bool internal)
@@ -254,6 +265,8 @@ nouveau_bo_alloc(struct nouveau_cli *cli, u64 *size, int *align, u32 domain,
 		}
 
 		nvbo->comp = mmu->kind[nvbo->kind] != nvbo->kind;
+		nvbo->l2_ok = nouveau_tegra_l2cache && nvbo->kind &&
+			      cli->device.info.platform == NV_DEVICE_INFO_V0_SOC;
 	} else if (cli->device.info.family >= NV_DEVICE_INFO_V0_TESLA) {
 		nvbo->kind = (tile_flags & 0x00007f00) >> 8;
 		nvbo->comp = (tile_flags & 0x00030000) >> 16;
@@ -666,6 +679,47 @@ int nouveau_bo_unpin(struct nouveau_bo *nvbo)
 	return 0;
 }
 
+void
+nouveau_bo_l2_off(struct nouveau_bo *nvbo, bool locked)
+{
+	struct ttm_buffer_object *bo = &nvbo->bo;
+	struct nouveau_vma *vma;
+	struct nouveau_mem *mem;
+
+	if (!READ_ONCE(nvbo->l2_ok))
+		return;
+
+	if (!locked)
+		dma_resv_lock(bo->base.resv, NULL);
+
+	if (!nvbo->l2_ok)
+		goto out;
+	nvbo->l2_ok = false;
+
+	if (!bo->resource || bo->resource->mem_type != TTM_PL_TT)
+		goto out;
+	mem = nouveau_mem(bo->resource);
+	mem->l2_ok = false;
+	if (!mem->l2_cached)
+		goto out;
+
+	/* idle the buffer, drop its cacheable mappings and L2 lines, then map it volatile */
+	dma_resv_wait_timeout(bo->base.resv, DMA_RESV_USAGE_BOOKKEEP, false, MAX_SCHEDULE_TIMEOUT);
+	list_for_each_entry(vma, &nvbo->vma_list, head) {
+		if (vma->mem == mem)
+			nouveau_vma_unmap(vma);
+	}
+	nouveau_mem_l2_flush(mem);
+	mem->l2_cached = false;
+	list_for_each_entry(vma, &nvbo->vma_list, head) {
+		if (!vma->mem && vma->addr != ~0ULL && mem->mem.page == nvbo->page)
+			WARN_ON(nouveau_vma_map(vma, mem));
+	}
+out:
+	if (!locked)
+		dma_resv_unlock(bo->base.resv);
+}
+
 int
 nouveau_bo_map(struct nouveau_bo *nvbo)
 {
@@ -676,6 +730,7 @@ nouveau_bo_map(struct nouveau_bo *nvbo)
 		return ret;
 
 	nvbo->cpu_mapped = true;
+	nouveau_bo_l2_off(nvbo, true);
 	ret = ttm_bo_kmap(&nvbo->bo, 0, PFN_UP(nvbo->bo.base.size), &nvbo->kmap);
 
 	ttm_bo_unreserve(&nvbo->bo);

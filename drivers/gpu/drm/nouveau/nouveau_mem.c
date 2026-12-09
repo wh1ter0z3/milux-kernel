@@ -27,11 +27,22 @@
 
 
 #include <nvif/class.h>
+#include <subdev/ltc.h>
 #include <nvif/if000a.h>
 #include <nvif/if500b.h>
 #include <nvif/if500d.h>
 #include <nvif/if900b.h>
 #include <nvif/if900d.h>
+
+/* write back and drop the GPU L2, before L2-cached memory is remapped volatile or its pages are reused */
+void
+nouveau_mem_l2_flush(struct nouveau_mem *mem)
+{
+	struct nvkm_ltc *ltc = nvxx_device(mem->drm)->ltc;
+
+	nvkm_ltc_flush(ltc);
+	nvkm_ltc_invalidate(ltc);
+}
 
 int
 nouveau_mem_map(struct nouveau_mem *mem,
@@ -58,10 +69,14 @@ nouveau_mem_map(struct nouveau_mem *mem,
 	case NVIF_CLASS_VMM_GM200:
 	case NVIF_CLASS_VMM_GP100:
 		args.gf100.version = 0;
-		if (mem->mem.type & NVIF_MEM_VRAM)
+		if (mem->mem.type & NVIF_MEM_VRAM) {
 			args.gf100.vol = 0;
-		else
+		} else if (mem->l2_ok) {
+			args.gf100.vol = 0;
+			mem->l2_cached = true;
+		} else {
 			args.gf100.vol = 1;
+		}
 		args.gf100.ro = 0;
 		args.gf100.priv = 0;
 		args.gf100.kind = mem->kind;
@@ -80,6 +95,10 @@ nouveau_mem_fini(struct nouveau_mem *mem)
 {
 	nvif_vmm_put(&mem->drm->client.vmm.vmm, &mem->vma[1]);
 	nvif_vmm_put(&mem->drm->client.vmm.vmm, &mem->vma[0]);
+	if (mem->l2_cached) {
+		nouveau_mem_l2_flush(mem);
+		mem->l2_cached = false;
+	}
 	mutex_lock(&mem->drm->client_mutex);
 	nvif_mem_dtor(&mem->mem);
 	mutex_unlock(&mem->drm->client_mutex);
