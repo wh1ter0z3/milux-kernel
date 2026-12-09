@@ -2600,6 +2600,8 @@
 				compatible = "arm,idle-state";
 				arm,psci-suspend-param = <0x00010005>;
 				local-timer-stop;
+				/* the first boot with it enabled hung: enable from sysfs until the wake-up is understood */
+				linux,default-off;
 				entry-latency-us = <10>;
 				exit-latency-us = <40>;
 				min-residency-us = <1000>;
