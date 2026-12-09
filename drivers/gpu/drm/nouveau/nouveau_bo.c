@@ -777,7 +777,9 @@ nouveau_bo_unmap(struct nouveau_bo *nvbo)
  * kmap/kunmap than in the copy itself, while a full flush of the 32 KiB L1s and the 2 MiB L2 takes well under
  * a millisecond.
  */
-#define NOUVEAU_CACHE_ALL_THRESHOLD SZ_1M
+static unsigned int nouveau_cache_all_threshold = SZ_1M;
+module_param_named(cache_all_threshold, nouveau_cache_all_threshold, uint, 0644);
+MODULE_PARM_DESC(cache_all_threshold, "32-bit ARM: buffer size from which the whole CPU cache is maintained by set/way instead of page by page (0: never)");
 
 static void
 nouveau_flush_cache_louis(void *unused)
@@ -788,7 +790,7 @@ nouveau_flush_cache_louis(void *unused)
 static bool
 nouveau_bo_sync_cache_all(struct nouveau_bo *nvbo)
 {
-	if (nvbo->bo.base.size < NOUVEAU_CACHE_ALL_THRESHOLD)
+	if (!nouveau_cache_all_threshold || nvbo->bo.base.size < nouveau_cache_all_threshold)
 		return false;
 
 	/* the L1 of every CPU (set/way operations are local), then the shared L2 */
