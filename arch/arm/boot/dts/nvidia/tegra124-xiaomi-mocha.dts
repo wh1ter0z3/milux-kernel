@@ -2600,8 +2600,6 @@
 				compatible = "arm,idle-state";
 				arm,psci-suspend-param = <0x00010005>;
 				local-timer-stop;
-				/* the first boot with it enabled hung: enable from sysfs until the wake-up is understood */
-				linux,default-off;
 				entry-latency-us = <10>;
 				exit-latency-us = <40>;
 				min-residency-us = <1000>;
@@ -2859,45 +2857,38 @@
 			 * Under load at its top clocks the GK20A heats this diode by >10 C/s, and it reads hotter than
 			 * soctherm's sensors: poll it often and throttle the GPU well before the 95 C shutdown.
 			 */
-			polling-delay-passive = <100>; /* milliseconds */
+			polling-delay-passive = <125>; /* milliseconds, = TMP451 update interval */
 			polling-delay = <250>; /* milliseconds */
 
 			thermal-sensors = <&temp_sensor 1>;
 
 			trips {
-				gpu_warm_trip: gpu-warm {
-					/* step the GPU clock down from 72C */
-					temperature = <72000>;
-					hysteresis = <2000>;
-					type = "passive";
-				};
-
-				gpu_hot_trip: gpu-hot {
-					/* at 82C: GPU at 396 MHz or below at once */
-					temperature = <82000>;
+				gpu_soft_trip: gpu-soft {
+					/* GPU 852 -> 708 MHz at most (devfreq cooling states 0-3), released as it cools */
+					temperature = <80000>;
 					hysteresis = <2000>;
 					type = "passive";
 				};
 
 				cpu_alert_trip: cpu-alert {
-					/* throttle at 85C until temperature drops to 84.5C */
-					temperature = <85000>;
-					hysteresis = <500>;
+					/* the vendor kernel's Tdiode trip: the CPU throttles first, the GPU down to 396 MHz */
+					temperature = <83000>;
+					hysteresis = <2000>;
 					type = "passive";
 				};
 
 				soc_hot_trip: soc-hot {
 					/*
-					 * hard cap 7C before the shutdown: CPU and GPU at full clock on a heat-soaked tablet
+					 * hard cap 5C before the shutdown: CPU and GPU at full clock on a heat-soaked tablet
 					 * (on the charger) heat faster than the stepwise trips above throttle
 					 */
-					temperature = <88000>;
+					temperature = <90000>;
 					hysteresis = <3000>;
 					type = "passive";
 				};
 
 				cpu-crit {
-					/* shut down at 95C */
+					/* shut down at 95C (the NCT72/TMP451 THERM limit of the vendor kernel) */
 					temperature = <95000>;
 					hysteresis = <2000>;
 					type = "critical";
@@ -2905,14 +2896,9 @@
 			};
 
 			cooling-maps {
-				map-gpu-warm {
-					trip = <&gpu_warm_trip>;
-					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
-				};
-
-				map-gpu-hot {
-					trip = <&gpu_hot_trip>;
-					cooling-device = <&gpu 9 THERMAL_NO_LIMIT>;
+				map-gpu-soft {
+					trip = <&gpu_soft_trip>;
+					cooling-device = <&gpu 0 3>;
 				};
 
 				map-cpu {
@@ -2920,7 +2906,8 @@
 					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
 							 <&cpu1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
 							 <&cpu2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
-							 <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+							 <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&gpu 3 9>;
 				};
 
 				/* CPU <= 1.02 GHz (state 11 of 19), GPU <= 252 MHz (state 11 of 14) */
@@ -2946,4 +2933,23 @@
 
 &gpu_throttle_trip {
 	temperature = <90000>;
+};
+
+&{/thermal-zones/gpu-thermal} {
+	polling-delay-passive = <250>;
+
+	trips {
+		gpu_balanced_trip: gpu-balanced {
+			temperature = <81000>;
+			hysteresis = <2000>;
+			type = "passive";
+		};
+	};
+
+	cooling-maps {
+		map-gpu-balanced {
+			trip = <&gpu_balanced_trip>;
+			cooling-device = <&gpu 0 3>;
+		};
+	};
 };
