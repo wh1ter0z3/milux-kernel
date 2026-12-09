@@ -215,8 +215,25 @@ nouveau_bo_fixup_align(struct nouveau_bo *nvbo, int *align, u64 *size)
  * exported or mapped by the CPU. Freed or moved L2-cached memory is written back first (nouveau_mem_fini()).
  */
 static int nouveau_tegra_l2cache = 1;
-MODULE_PARM_DESC(tegra_l2cache, "Let the GPU L2 cache GPU-private tiled buffers on Tegra (default 1; affects new buffers)");
+MODULE_PARM_DESC(tegra_l2cache, "Let the GPU L2 cache GPU-private buffers on Tegra (default 1; affects new buffers)");
 module_param_named(tegra_l2cache, nouveau_tegra_l2cache, int, 0644);
+
+/*
+ * Tegra has no VRAM, so Mesa keeps every buffer in GART and writes vertex/index/constant data through CPU mappings,
+ * which makes them volatile (nouveau_bo_l2_off()): every vertex fetch goes to DRAM. Advertising this much "VRAM"
+ * (NOUVEAU_GETPARAM_FB_SIZE) makes Mesa use its discrete-GPU paths instead: static buffers are uploaded through
+ * staging copies and never mapped, and nouveau_gem_new() places such "VRAM" buffers in GART as GPU-private,
+ * L2-cacheable memory. Read by userspace at screen creation; 0 turns it off for new clients.
+ */
+int nouveau_tegra_vram;
+MODULE_PARM_DESC(tegra_vram, "Tegra: MiB of system memory advertised as VRAM for GPU-private buffers (default 0 = off)");
+module_param_named(tegra_vram, nouveau_tegra_vram, int, 0644);
+
+bool
+nouveau_bo_l2_allowed(struct nouveau_cli *cli)
+{
+	return nouveau_tegra_l2cache && cli->device.info.platform == NV_DEVICE_INFO_V0_SOC;
+}
 
 struct nouveau_bo *
 nouveau_bo_alloc(struct nouveau_cli *cli, u64 *size, int *align, u32 domain,
@@ -265,8 +282,7 @@ nouveau_bo_alloc(struct nouveau_cli *cli, u64 *size, int *align, u32 domain,
 		}
 
 		nvbo->comp = mmu->kind[nvbo->kind] != nvbo->kind;
-		nvbo->l2_ok = nouveau_tegra_l2cache && nvbo->kind &&
-			      cli->device.info.platform == NV_DEVICE_INFO_V0_SOC;
+		nvbo->l2_ok = nvbo->kind && nouveau_bo_l2_allowed(cli);
 	} else if (cli->device.info.family >= NV_DEVICE_INFO_V0_TESLA) {
 		nvbo->kind = (tile_flags & 0x00007f00) >> 8;
 		nvbo->comp = (tile_flags & 0x00030000) >> 16;
@@ -703,13 +719,18 @@ nouveau_bo_l2_off(struct nouveau_bo *nvbo, bool locked)
 	if (!mem->l2_cached)
 		goto out;
 
-	/* idle the buffer, drop its cacheable mappings and L2 lines, then map it volatile */
-	dma_resv_wait_timeout(bo->base.resv, DMA_RESV_USAGE_BOOKKEEP, false, MAX_SCHEDULE_TIMEOUT);
+	/*
+	 * idle the buffer, drop its cacheable mappings and L2 lines, then map it volatile; a buffer the GPU never
+	 * touched (mapped by the CPU right after creation, the common case) has nothing to wait for or flush
+	 */
+	if (nvbo->gpu_used)
+		dma_resv_wait_timeout(bo->base.resv, DMA_RESV_USAGE_BOOKKEEP, false, MAX_SCHEDULE_TIMEOUT);
 	list_for_each_entry(vma, &nvbo->vma_list, head) {
 		if (vma->mem == mem)
 			nouveau_vma_unmap(vma);
 	}
-	nouveau_mem_l2_flush(mem);
+	if (nvbo->gpu_used)
+		nouveau_mem_l2_flush(mem);
 	mem->l2_cached = false;
 	list_for_each_entry(vma, &nvbo->vma_list, head) {
 		if (!vma->mem && vma->addr != ~0ULL && mem->mem.page == nvbo->page)
@@ -1272,6 +1293,7 @@ nouveau_bo_move(struct ttm_buffer_object *bo, bool evict,
 			hop->flags = 0;
 			return -EMULTIHOP;
 		}
+		nouveau_bo(bo)->gpu_used = true;
 		ret = nouveau_bo_move_m2mf(bo, evict, ctx,
 					   new_reg);
 	} else

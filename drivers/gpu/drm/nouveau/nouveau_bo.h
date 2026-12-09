@@ -30,6 +30,8 @@ struct nouveau_bo {
 	 * (nouveau_bo_l2_off()).
 	 */
 	bool l2_ok;
+	/* has been in a submission or a GPU copy: its L2 lines may be dirty */
+	bool gpu_used;
 	struct ttm_bo_kmap_obj kmap;
 	struct list_head head;
 	struct list_head io_reserve_lru;
@@ -90,6 +92,8 @@ int  nouveau_bo_pin(struct nouveau_bo *, u32 flags, bool contig);
 int  nouveau_bo_unpin(struct nouveau_bo *);
 int  nouveau_bo_map(struct nouveau_bo *);
 void nouveau_bo_l2_off(struct nouveau_bo *, bool locked);
+extern int nouveau_tegra_vram;
+bool nouveau_bo_l2_allowed(struct nouveau_cli *);
 void nouveau_bo_unmap(struct nouveau_bo *);
 void nouveau_bo_placement_set(struct nouveau_bo *, u32 type, u32 busy);
 void nouveau_bo_wr16(struct nouveau_bo *, unsigned index, u16 val);

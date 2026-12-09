@@ -251,6 +251,7 @@ nouveau_gem_new(struct nouveau_cli *cli, u64 size, int align, uint32_t domain,
 	struct nouveau_uvmm *uvmm = nouveau_cli_uvmm(cli);
 	struct dma_resv *resv = NULL;
 	struct nouveau_bo *nvbo;
+	bool gpu_private = false;
 	int ret;
 
 	if (domain & NOUVEAU_GEM_DOMAIN_NO_SHARE) {
@@ -263,10 +264,19 @@ nouveau_gem_new(struct nouveau_cli *cli, u64 size, int align, uint32_t domain,
 	if (!(domain & (NOUVEAU_GEM_DOMAIN_VRAM | NOUVEAU_GEM_DOMAIN_GART)))
 		domain |= NOUVEAU_GEM_DOMAIN_CPU;
 
+	/* Tegra has no VRAM: "VRAM" buffers (see nouveau_tegra_vram) are GPU-private GART memory */
+	if ((domain & NOUVEAU_GEM_DOMAIN_VRAM) && !drm->client.device.info.ram_size &&
+	    drm->client.device.info.platform == NV_DEVICE_INFO_V0_SOC) {
+		domain = (domain & ~NOUVEAU_GEM_DOMAIN_VRAM) | NOUVEAU_GEM_DOMAIN_GART;
+		gpu_private = true;
+	}
+
 	nvbo = nouveau_bo_alloc(cli, &size, &align, domain, tile_mode,
 				tile_flags, false);
 	if (IS_ERR(nvbo))
 		return PTR_ERR(nvbo);
+	if (gpu_private)
+		nvbo->l2_ok = nouveau_bo_l2_allowed(cli);
 
 	nvbo->bo.base.funcs = &nouveau_gem_object_funcs;
 	nvbo->no_share = domain & NOUVEAU_GEM_DOMAIN_NO_SHARE;
@@ -397,10 +407,21 @@ nouveau_gem_set_domain(struct drm_gem_object *gem, uint32_t read_domains,
 {
 	struct nouveau_bo *nvbo = nouveau_gem_object(gem);
 	struct ttm_buffer_object *bo = &nvbo->bo;
-	uint32_t domains = valid_domains & nvbo->valid_domains &
-		(write_domains ? write_domains : read_domains);
-	uint32_t pref_domains = 0;
+	struct nouveau_drm *drm = nouveau_bdev(bo->bdev);
+	uint32_t domains, pref_domains = 0;
 
+	/* Tegra: buffers userspace created as VRAM live in GART (nouveau_gem_new()) and keep being referenced as VRAM */
+	if (!drm->client.device.info.ram_size &&
+	    drm->client.device.info.platform == NV_DEVICE_INFO_V0_SOC) {
+#define TEGRA_GART_DOMAINS(d) (((d) & NOUVEAU_GEM_DOMAIN_VRAM) ? \
+			       ((d) & ~NOUVEAU_GEM_DOMAIN_VRAM) | NOUVEAU_GEM_DOMAIN_GART : (d))
+		read_domains = TEGRA_GART_DOMAINS(read_domains);
+		write_domains = TEGRA_GART_DOMAINS(write_domains);
+		valid_domains = TEGRA_GART_DOMAINS(valid_domains);
+#undef TEGRA_GART_DOMAINS
+	}
+
+	domains = valid_domains & nvbo->valid_domains & (write_domains ? write_domains : read_domains);
 	if (!domains)
 		return -EINVAL;
 
@@ -614,6 +635,7 @@ validate_list(struct nouveau_channel *chan,
 				NV_PRINTK(err, cli, "fail ttm_validate\n");
 			return ret;
 		}
+		nvbo->gpu_used = true;
 
 		ret = nouveau_fence_sync(nvbo, chan, !!b->write_domains, true);
 		if (unlikely(ret)) {

@@ -30,6 +30,7 @@
 #include <nvif/unpack.h>
 
 #include "nouveau_drv.h"
+#include "nouveau_bo.h"
 #include "nouveau_dma.h"
 #include "nouveau_exec.h"
 #include "nouveau_gem.h"
@@ -289,6 +290,9 @@ nouveau_abi16_ioctl_getparam(ABI16_IOCTL_ARGS)
 		break;
 	case NOUVEAU_GETPARAM_FB_SIZE:
 		getparam->value = drm->gem.vram_available;
+		/* Tegra: GPU-private system memory, see nouveau_tegra_vram */
+		if (!getparam->value && device->info.platform == NV_DEVICE_INFO_V0_SOC)
+			getparam->value = (u64)max(nouveau_tegra_vram, 0) << 20;
 		break;
 	case NOUVEAU_GETPARAM_AGP_SIZE:
 		getparam->value = drm->gem.gart_available;
