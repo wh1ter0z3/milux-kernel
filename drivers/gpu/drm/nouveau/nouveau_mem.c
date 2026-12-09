@@ -95,7 +95,14 @@ nouveau_mem_fini(struct nouveau_mem *mem)
 {
 	nvif_vmm_put(&mem->drm->client.vmm.vmm, &mem->vma[1]);
 	nvif_vmm_put(&mem->drm->client.vmm.vmm, &mem->vma[0]);
-	if (mem->l2_cached) {
+	/*
+	 * With GPU L2 caching of system memory (tegra_l2cache), flush and invalidate the L2 before the memory and its
+	 * addresses are reused by another buffer, also for buffers that were mapped volatile: otherwise the GPU can
+	 * read lines of the old buffer from L2 for a new one (seen as corrupted vertex data uploaded right after a
+	 * texture-heavy pass on the Mi Pad 1).
+	 */
+	if (mem->l2_cached ||
+	    (nouveau_tegra_l2cache && mem->drm->client.device.info.platform == NV_DEVICE_INFO_V0_SOC)) {
 		nouveau_mem_l2_flush(mem);
 		mem->l2_cached = false;
 	}

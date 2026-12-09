@@ -214,7 +214,7 @@ nouveau_bo_fixup_align(struct nouveau_bo *nvbo, int *align, u64 *size)
  * sees: tiled buffers start L2-cacheable, and nouveau_bo_l2_off() switches a buffer to volatile before it is
  * exported or mapped by the CPU. Freed or moved L2-cached memory is written back first (nouveau_mem_fini()).
  */
-static int nouveau_tegra_l2cache = 1;
+int nouveau_tegra_l2cache = 1;
 MODULE_PARM_DESC(tegra_l2cache, "Let the GPU L2 cache GPU-private buffers on Tegra (default 1; affects new buffers)");
 module_param_named(tegra_l2cache, nouveau_tegra_l2cache, int, 0644);
 
