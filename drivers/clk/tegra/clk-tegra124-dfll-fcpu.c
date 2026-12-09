@@ -11,6 +11,7 @@
 #include <linux/cpu.h>
 #include <linux/err.h>
 #include <linux/kernel.h>
+#include <linux/moduleparam.h>
 #include <linux/init.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -20,6 +21,15 @@
 #include "clk.h"
 #include "clk-dfll.h"
 #include "cvb.h"
+
+/*
+ * CPU rail floor in mV replacing the CVB tables' min_millivolts (0: keep them). NVIDIA's Tegra K1 kernels
+ * let the DFLL go down to 720 mV and raise the floor to 900 mV only below 15 C; mainline always holds
+ * 900 mV, which the CPU idles at.
+ */
+static unsigned int min_millivolts;
+module_param(min_millivolts, uint, 0444);
+MODULE_PARM_DESC(min_millivolts, "CPU rail floor in mV (0: CVB table value)");
 
 struct dfll_fcpu_data {
 	const unsigned long *cpu_max_freq_table;
@@ -703,6 +713,7 @@ static int tegra124_dfll_fcpu_probe(struct platform_device *pdev)
 	int process_id, speedo_id, speedo_value, err;
 	struct tegra_dfll_soc_data *soc;
 	const struct dfll_fcpu_data *fcpu_data;
+	const struct cvb_table *cvb_tables;
 	struct rail_alignment align;
 
 	fcpu_data = of_device_get_match_data(&pdev->dev);
@@ -739,7 +750,22 @@ static int tegra124_dfll_fcpu_probe(struct platform_device *pdev)
 
 	soc->max_freq = fcpu_data->cpu_max_freq_table[speedo_id];
 
-	soc->cvb = tegra_cvb_add_opp_table(soc->dev, fcpu_data->cpu_cvb_tables,
+	cvb_tables = fcpu_data->cpu_cvb_tables;
+	if (min_millivolts >= 700) {
+		struct cvb_table *t;
+		unsigned int i;
+
+		t = devm_kmemdup(&pdev->dev, cvb_tables,
+				 fcpu_data->cpu_cvb_tables_size * sizeof(*t), GFP_KERNEL);
+		if (!t)
+			return -ENOMEM;
+		for (i = 0; i < fcpu_data->cpu_cvb_tables_size; i++)
+			t[i].min_millivolts = min_millivolts;
+		cvb_tables = t;
+		dev_info(&pdev->dev, "CPU rail floor %u mV\n", min_millivolts);
+	}
+
+	soc->cvb = tegra_cvb_add_opp_table(soc->dev, cvb_tables,
 					   fcpu_data->cpu_cvb_tables_size,
 					   &align, process_id, speedo_id,
 					   speedo_value, soc->max_freq);
