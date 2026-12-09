@@ -11,6 +11,7 @@
 #include <linux/cpumask.h>
 #include <linux/init.h>
 #include <linux/io.h>
+#include <linux/psci.h>
 
 #include <linux/firmware/trusted_foundations.h>
 
@@ -18,8 +19,11 @@
 
 #include <asm/cacheflush.h>
 #include <asm/firmware.h>
+#include <asm/psci.h>
+#include <asm/smp.h>
 #include <asm/hardware/cache-l2x0.h>
 
+#include "common.h"
 #include "iomap.h"
 #include "irammap.h"
 #include "reset.h"
@@ -80,8 +84,19 @@ static void __init tegra_cpu_reset_handler_enable(void)
 		err = (s32)res.a0;
 		pr_info("mocha: TLK reset vector %#x -> %d\n", reset_address, err);
 		if (err) {
-			pr_err("mocha: TLK refused the reset vector, secondary CPUs stay off\n");
+			/* newer TLK: no SIP call, the cores start and idle through standard PSCI 0.2 */
+			if (!psci_smp_available())
+				pr_err("mocha: TLK refused the reset vector and has no PSCI, secondary CPUs stay off\n");
 			return;
+		}
+		/*
+		 * 2015 TLK: the SIP call works and PSCI does not (whatever it answered to PSCI_VERSION), so
+		 * keep the Tegra SMP and cpuidle paths.
+		 */
+		if (psci_smp_available()) {
+			pr_info("mocha: TLK took the reset vector, not using PSCI\n");
+			memset(&psci_ops, 0, sizeof(psci_ops));
+			smp_set_ops(&tegra_smp_ops);
 		}
 	} else {
 		err = call_firmware_op(set_cpu_boot_addr, 0, reset_address);

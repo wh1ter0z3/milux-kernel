@@ -14,7 +14,11 @@
 	compatible = "xiaomi,mocha", "nvidia,tegra124";
 	chassis-type = "tablet";
 
-	/* TLK locks the CPU reset vector: install it via TLK's SIP call (arch/arm/mach-tegra/reset.c) */
+	/*
+	 * The trusted OS (NVIDIA TLK) locks the CPU reset vector. The 2015 TLK takes it through a SIP call
+	 * (arch/arm/mach-tegra/reset.c); the newer TLK installed with MIUI's last bootloader set (and by
+	 * LineageOS 19.1) refuses that call but implements standard PSCI 0.2, which reset.c then leaves in charge.
+	 */
 	nvidia,mocha-secure-reset-vector;
 
 	aliases {
@@ -33,8 +37,38 @@
 		stdout-path = "serial0:115200n8";
 	};
 
+	/* standard PSCI 0.2 of the newer TLK: CPU on/off, core power-down in idle (as the vendor kernel uses it) */
+	psci {
+		compatible = "arm,psci-0.2";
+		method = "smc";
+	};
+
 	memory@80000000 {
 		reg = <0 0x80000000 0 0x80000000>;
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		/* crash log kept across warm resets (the vendor kernel's persistent_ram range) */
+		ramoops@fd400000 {
+			compatible = "ramoops";
+			reg = <0x0 0xfd400000 0x0 0x200000>;
+			record-size = <0x20000>;
+			console-size = <0x80000>;
+		};
+
+		/*
+		 * Firmware owned top of RAM: nvdumper (0xfd700000), TLK RAM (0xfda00000), LP0 vector and the TSEC
+		 * carveout (0xfe000000). The stock bootloader keeps Linux below it (mem=2006M@2048M); this guards
+		 * a boot that passes the whole 2 GiB.
+		 */
+		firmware@fd600000 {
+			reg = <0x0 0xfd600000 0x0 0x2a00000>;
+			no-map;
+		};
 	};
 
 	host1x@50000000 {
@@ -1491,7 +1525,6 @@
 	};
 
 	pmc@7000e400 {
-		nvidia,suspend-mode = <1>;
 		nvidia,cpu-pwr-good-time = <500>;
 		nvidia,cpu-pwr-off-time = <300>;
 		nvidia,core-pwr-good-time = <3845 3845>;
@@ -2535,20 +2568,42 @@
 
 	cpus {
 		cpu0: cpu@0 {
+			enable-method = "psci";
+			cpu-idle-states = <&cpu_power_down>;
 			vdd-cpu-supply = <&vdd_cpu>;
 			#cooling-cells = <2>;
 		};
 
 		cpu1: cpu@1 {
+			enable-method = "psci";
+			cpu-idle-states = <&cpu_power_down>;
 			#cooling-cells = <2>;
 		};
 
 		cpu2: cpu@2 {
+			enable-method = "psci";
+			cpu-idle-states = <&cpu_power_down>;
 			#cooling-cells = <2>;
 		};
 
 		cpu3: cpu@3 {
+			enable-method = "psci";
+			cpu-idle-states = <&cpu_power_down>;
 			#cooling-cells = <2>;
+		};
+
+		idle-states {
+			entry-method = "psci";
+
+			/* C7: core power-gated, L2 and the cluster stay on (TLK power_state 0x00010005) */
+			cpu_power_down: cpu-power-down {
+				compatible = "arm,idle-state";
+				arm,psci-suspend-param = <0x00010005>;
+				local-timer-stop;
+				entry-latency-us = <10>;
+				exit-latency-us = <40>;
+				min-residency-us = <1000>;
+			};
 		};
 	};
 
