@@ -244,6 +244,7 @@ nouveau_bo_alloc(struct nouveau_cli *cli, u64 *size, int *align, u32 domain,
 	}
 
 	nvbo->contig = !(tile_flags & NOUVEAU_GEM_TILE_NONCONTIG);
+	nvbo->cpu_dirty = true;
 
 	if (cli->device.info.family >= NV_DEVICE_INFO_V0_FERMI) {
 		nvbo->kind = (tile_flags & 0x0000ff00) >> 8;
@@ -674,6 +675,7 @@ nouveau_bo_map(struct nouveau_bo *nvbo)
 	if (ret)
 		return ret;
 
+	nvbo->cpu_mapped = true;
 	ret = ttm_bo_kmap(&nvbo->bo, 0, PFN_UP(nvbo->bo.base.size), &nvbo->kmap);
 
 	ttm_bo_unreserve(&nvbo->bo);
@@ -706,6 +708,15 @@ nouveau_bo_sync_for_device(struct nouveau_bo *nvbo)
 	/* Don't waste time looping if the object is coherent */
 	if (nvbo->force_coherent)
 		return;
+
+	/*
+	 * Nor if the CPU never mapped it and its pages were cleaned since they were filled: GPU-only buffers (render
+	 * targets, tiled textures) would otherwise be cleaned page by page on every submission that uses them,
+	 * milliseconds per frame for a full-screen target on Tegra.
+	 */
+	if (!nvbo->cpu_mapped && !nvbo->cpu_dirty)
+		return;
+	nvbo->cpu_dirty = false;
 
 	i = 0;
 	while (i < ttm_dma->num_pages) {
@@ -1076,6 +1087,7 @@ static void nouveau_bo_move_ntfy(struct ttm_buffer_object *bo,
 	if (bo->destroy != nouveau_bo_del_ttm)
 		return;
 
+	nvbo->cpu_dirty = true;
 	nouveau_bo_del_io_reserve_lru(bo);
 
 	if (mem && new_reg->mem_type != TTM_PL_SYSTEM &&

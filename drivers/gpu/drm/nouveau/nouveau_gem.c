@@ -66,6 +66,18 @@ error_unlock:
 	return ret;
 }
 
+static int nouveau_gem_object_mmap(struct drm_gem_object *gem, struct vm_area_struct *vma)
+{
+	nouveau_gem_object(gem)->cpu_mapped = true;
+	return drm_gem_ttm_mmap(gem, vma);
+}
+
+static int nouveau_gem_object_vmap(struct drm_gem_object *gem, struct iosys_map *map)
+{
+	nouveau_gem_object(gem)->cpu_mapped = true;
+	return drm_gem_ttm_vmap(gem, map);
+}
+
 static const struct vm_operations_struct nouveau_ttm_vm_ops = {
 	.fault = nouveau_ttm_fault,
 	.open = ttm_bo_vm_open,
@@ -222,9 +234,9 @@ const struct drm_gem_object_funcs nouveau_gem_object_funcs = {
 	.pin = nouveau_gem_prime_pin,
 	.unpin = nouveau_gem_prime_unpin,
 	.get_sg_table = nouveau_gem_prime_get_sg_table,
-	.vmap = drm_gem_ttm_vmap,
+	.vmap = nouveau_gem_object_vmap,
 	.vunmap = drm_gem_ttm_vunmap,
-	.mmap = drm_gem_ttm_mmap,
+	.mmap = nouveau_gem_object_mmap,
 	.vm_ops = &nouveau_ttm_vm_ops,
 };
 

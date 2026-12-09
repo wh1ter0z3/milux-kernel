@@ -17,6 +17,13 @@ struct nouveau_bo {
 	u32 valid_domains;
 	struct ttm_place placements[3];
 	bool force_coherent;
+	/*
+	 * Non-coherent CPU caches (cached TT pages): cpu_mapped is set once the CPU maps the BO (user mmap, kernel
+	 * kmap/vmap) and never cleared, cpu_dirty when its pages were (re)filled or moved. A BO with neither has no dirty
+	 * cache lines, so validation can skip cleaning it.
+	 */
+	bool cpu_mapped;
+	bool cpu_dirty;
 	struct ttm_bo_kmap_obj kmap;
 	struct list_head head;
 	struct list_head io_reserve_lru;
