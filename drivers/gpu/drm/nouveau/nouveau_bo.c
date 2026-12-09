@@ -1656,12 +1656,32 @@ nouveau_bo_delete_mem_notify(struct ttm_buffer_object *bo)
 	nouveau_bo_move_ntfy(bo, NULL);
 }
 
+/*
+ * Tegra: GART has no size limit, so the only way TTM evicts a buffer here is swapping it out to shmem once GPU
+ * memory passes TTM's page limit. That is never worth it on these devices and it is not safe:
+ * - a compressed buffer's contents depend on the comptags of its GPU memory object, which is rebuilt with
+ *   cleared tags when the buffer comes back;
+ * - under piglit (fbo-maxsize allocating huge framebuffers) swapping other processes' buffers (Mesa's
+ *   CPU-mapped fence buffer among them) led to GPU faults on the swapped buffers, killed channels and
+ *   "BUG: Bad page state" in the swap-in path on a Tegra K1.
+ * Keep every buffer resident: an allocation beyond what fits fails with -ENOMEM instead.
+ */
+static bool
+nouveau_bo_eviction_valuable(struct ttm_buffer_object *bo, const struct ttm_place *place)
+{
+	struct nouveau_drm *drm = nouveau_bdev(bo->bdev);
+
+	if (drm->client.device.info.platform == NV_DEVICE_INFO_V0_SOC)
+		return false;
+	return ttm_bo_eviction_valuable(bo, place);
+}
+
 struct ttm_device_funcs nouveau_bo_driver = {
 	.ttm_tt_create = &nouveau_ttm_tt_create,
 	.ttm_tt_populate = &nouveau_ttm_tt_populate,
 	.ttm_tt_unpopulate = &nouveau_ttm_tt_unpopulate,
 	.ttm_tt_destroy = &nouveau_ttm_tt_destroy,
-	.eviction_valuable = ttm_bo_eviction_valuable,
+	.eviction_valuable = nouveau_bo_eviction_valuable,
 	.evict_flags = nouveau_bo_evict_flags,
 	.delete_mem_notify = nouveau_bo_delete_mem_notify,
 	.move = nouveau_bo_move,
