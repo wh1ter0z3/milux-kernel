@@ -235,6 +235,25 @@ nouveau_bo_l2_allowed(struct nouveau_cli *cli)
 	return nouveau_tegra_l2cache && cli->device.info.platform == NV_DEVICE_INFO_V0_SOC;
 }
 
+/*
+ * Tegra has no VRAM, so nouveau maps every buffer with 4 KiB GPU pages, and the GPU's TLBs cover little of a large
+ * texture or render target: on a Tegra K1 (Mi Pad 1) a 4-tap texture test fell from ~4200 Mtexel/s with a 256x256
+ * texture to ~2600 with a 2048x2048 one. NVIDIA's driver maps everything with 128 KiB pages. User buffers of at
+ * least tegra_bigpage bytes get big GPU pages here; TTM's pool is asked for big-page sized chunks
+ * (nouveau_ttm_init()), and nvkm maps any block that is not physically contiguous through the IOMMU.
+ */
+static unsigned int nouveau_tegra_bigpage;
+MODULE_PARM_DESC(tegra_bigpage, "Tegra: smallest user buffer (bytes) mapped with big GPU pages (default 0 = never; new buffers)");
+module_param_named(tegra_bigpage, nouveau_tegra_bigpage, uint, 0644);
+
+static bool
+nouveau_bo_host_bigpage(struct nouveau_drm *drm, u64 size, bool internal)
+{
+	unsigned int min = READ_ONCE(nouveau_tegra_bigpage);
+
+	return drm->ttm.host_bigpage && !internal && min && size >= min;
+}
+
 struct nouveau_bo *
 nouveau_bo_alloc(struct nouveau_cli *cli, u64 *size, int *align, u32 domain,
 		 u32 tile_mode, u32 tile_flags, bool internal)
@@ -309,7 +328,9 @@ nouveau_bo_alloc(struct nouveau_cli *cli, u64 *size, int *align, u32 domain,
 			    (domain & NOUVEAU_GEM_DOMAIN_VRAM) && !vmm->page[i].vram)
 				continue;
 			if ((domain & NOUVEAU_GEM_DOMAIN_GART) &&
-			    (!vmm->page[i].host || vmm->page[i].shift > PAGE_SHIFT))
+			    (!vmm->page[i].host ||
+			     (vmm->page[i].shift > PAGE_SHIFT &&
+			      !nouveau_bo_host_bigpage(drm, *size, internal))))
 				continue;
 
 			/* Select this page size if it's the first that supports

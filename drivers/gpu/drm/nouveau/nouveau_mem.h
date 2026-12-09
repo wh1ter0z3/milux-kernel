@@ -13,6 +13,7 @@ struct nouveau_mem {
 	u8 comp;
 	bool l2_ok;		/* may be mapped L2-cacheable (from nouveau_bo.l2_ok) */
 	bool l2_cached;		/* is mapped L2-cacheable */
+	u8 page;		/* GPU page shift of the buffer's mappings (from nouveau_bo.page) */
 	struct nvif_mem mem;
 	struct nvif_vma vma[2];
 };
