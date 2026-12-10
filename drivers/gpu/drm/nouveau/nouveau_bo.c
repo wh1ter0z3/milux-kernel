@@ -922,6 +922,13 @@ nouveau_bo_sync_for_cpu(struct nouveau_bo *nvbo)
 			++num_pages;
 		}
 
+		/*
+		 * Write back first: the CPU may have written the buffer since it was last cleaned (it is cleaned on
+		 * submission, not on unmap), and invalidating would drop those lines: suballocated buffers share one
+		 * buffer object, so preparing one for a read must not lose writes to the others.
+		 */
+		dma_sync_single_for_device(drm->dev->dev, ttm_dma->dma_address[i],
+					   num_pages * PAGE_SIZE, DMA_TO_DEVICE);
 		dma_sync_single_for_cpu(drm->dev->dev, ttm_dma->dma_address[i],
 					num_pages * PAGE_SIZE, DMA_FROM_DEVICE);
 		i += num_pages;
