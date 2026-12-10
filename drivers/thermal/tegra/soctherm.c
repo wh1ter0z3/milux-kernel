@@ -764,6 +764,7 @@ static int tegra_soctherm_set_hwtrips(struct device *dev,
 			 sg->name);
 		return 0;
 	}
+	temperature = hot_trip->temperature;
 
 	for (i = 0; i < THROTTLE_OC1; i++) {
 		struct thermal_cooling_device *cdev;
