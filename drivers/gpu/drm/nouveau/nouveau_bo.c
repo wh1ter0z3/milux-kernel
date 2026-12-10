@@ -1598,6 +1598,35 @@ vm_fault_t nouveau_ttm_fault_reserve_notify(struct ttm_buffer_object *bo)
 	return 0;
 }
 
+/*
+ * Tegra: nouveau_bo_eviction_valuable() keeps every buffer resident, so TTM can no longer hold its page limit
+ * (ttm.pages_limit, half of RAM by default) by swapping buffers out, and lets populations past it through. A
+ * client could then pin nearly all memory in GPU buffers (piglit's max-size tests took a 2 GB tablet to 1.6 GB),
+ * and the OOM killer, which does not see those pages, killed everything else until the watchdog reset the board.
+ * Refuse to populate past TTM's limit instead: the client gets -ENOMEM (SIGBUS from a CPU fault).
+ */
+static atomic_long_t nouveau_tegra_tt_pages;
+
+static bool
+nouveau_ttm_tt_charge(struct nouveau_drm *drm, struct ttm_tt *ttm)
+{
+	if (drm->client.device.info.platform != NV_DEVICE_INFO_V0_SOC)
+		return true;
+	if (atomic_long_add_return(ttm->num_pages, &nouveau_tegra_tt_pages) <= ttm_tt_pages_limit())
+		return true;
+	atomic_long_sub(ttm->num_pages, &nouveau_tegra_tt_pages);
+	dev_warn_ratelimited(drm->dev->dev, "GPU buffers would exceed %lu MiB (ttm.pages_limit): allocation refused\n",
+			     ttm_tt_pages_limit() >> (20 - PAGE_SHIFT));
+	return false;
+}
+
+static void
+nouveau_ttm_tt_uncharge(struct nouveau_drm *drm, struct ttm_tt *ttm)
+{
+	if (drm->client.device.info.platform == NV_DEVICE_INFO_V0_SOC)
+		atomic_long_sub(ttm->num_pages, &nouveau_tegra_tt_pages);
+}
+
 static int
 nouveau_ttm_tt_populate(struct ttm_device *bdev,
 			struct ttm_tt *ttm, struct ttm_operation_ctx *ctx)
@@ -1605,6 +1634,7 @@ nouveau_ttm_tt_populate(struct ttm_device *bdev,
 	struct ttm_tt *ttm_dma = (void *)ttm;
 	struct nouveau_drm *drm;
 	bool slave = !!(ttm->page_flags & TTM_TT_FLAG_EXTERNAL);
+	int ret;
 
 	if (ttm_tt_is_populated(ttm))
 		return 0;
@@ -1617,7 +1647,14 @@ nouveau_ttm_tt_populate(struct ttm_device *bdev,
 
 	drm = nouveau_bdev(bdev);
 
-	return ttm_pool_alloc(&drm->ttm.bdev.pool, ttm, ctx);
+	/* not for external objects: nouveau_ttm_tt_unpopulate() leaves them alone */
+	if (!slave && !nouveau_ttm_tt_charge(drm, ttm))
+		return -ENOMEM;
+
+	ret = ttm_pool_alloc(&drm->ttm.bdev.pool, ttm, ctx);
+	if (ret && !slave)
+		nouveau_ttm_tt_uncharge(drm, ttm);
+	return ret;
 }
 
 static void
@@ -1634,7 +1671,8 @@ nouveau_ttm_tt_unpopulate(struct ttm_device *bdev,
 
 	drm = nouveau_bdev(bdev);
 
-	return ttm_pool_free(&drm->ttm.bdev.pool, ttm);
+	ttm_pool_free(&drm->ttm.bdev.pool, ttm);
+	nouveau_ttm_tt_uncharge(drm, ttm);
 }
 
 static void
