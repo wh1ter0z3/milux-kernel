@@ -2939,6 +2939,33 @@
 	temperature = <90000>;
 };
 
+/*
+ * CPU loads heat soctherm's CPU sensor ~12 C above the TMP451 diode (all four cores at 1.73 GHz: 79 C vs 66 C), so
+ * the diode's CPU trip (83 C) comes after the hardware throttle at 90 C on this sensor, which cuts the CPU clock by
+ * 85 %. Step the CPU down from 85 C on this sensor instead.
+ */
+&{/thermal-zones/cpu-thermal} {
+	polling-delay-passive = <250>;
+
+	trips {
+		cpu_balanced_trip: cpu-balanced {
+			temperature = <85000>;
+			hysteresis = <2000>;
+			type = "passive";
+		};
+	};
+
+	cooling-maps {
+		map-cpu-balanced {
+			trip = <&cpu_balanced_trip>;
+			cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+					 <&cpu1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+					 <&cpu2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+					 <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+	};
+};
+
 &{/thermal-zones/gpu-thermal} {
 	polling-delay-passive = <250>;
 
