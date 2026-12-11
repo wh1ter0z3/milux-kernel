@@ -227,6 +227,7 @@ struct bq24190_dev_info {
 	struct power_supply		*charger;
 	struct power_supply		*battery;
 	struct delayed_work		input_current_limit_work;
+	struct delayed_work		input_limits_work;
 	char				model_name[I2C_NAME_SIZE];
 	bool				initialized;
 	bool				irq_event;
@@ -239,6 +240,8 @@ struct bq24190_dev_info {
 	u32				ichg_max;
 	u32				vreg;
 	u32				vreg_max;
+	u32				iinlim;		/* held input current limit (uA), 0: none */
+	u32				vindpm;		/* held input voltage limit (uV), 0: none */
 	struct mutex			f_reg_lock;
 	u8				f_reg;
 	u8				ss_reg;
@@ -745,6 +748,35 @@ static int bq24190_register_vbus_regulator(struct bq24190_dev_info *bdi)
 }
 #endif
 
+/*
+ * The board's input limits ("input-current-limit-microamp", "input-voltage-limit-microvolt"). The chip resets IINLIM
+ * to its PSEL/OTG pin default every time it detects its input again (500 mA with PSEL high), for instance after a
+ * charger restarts its output; until they are restored, a load that the input used to carry falls on the battery.
+ */
+static int bq24190_set_input_limits(struct bq24190_dev_info *bdi)
+{
+	int ret;
+
+	if (bdi->vindpm) {
+		ret = bq24190_write_mask(bdi, BQ24190_REG_ISC,
+					 BQ24190_REG_ISC_VINDPM_MASK,
+					 BQ24190_REG_ISC_VINDPM_SHIFT,
+					 (bdi->vindpm / 1000 - 3880) / 80);
+		if (ret < 0)
+			return ret;
+	}
+
+	if (bdi->iinlim)
+		return bq24190_set_field_val(bdi, BQ24190_REG_ISC,
+					     BQ24190_REG_ISC_IINLIM_MASK,
+					     BQ24190_REG_ISC_IINLIM_SHIFT,
+					     bq24190_isc_iinlim_values,
+					     ARRAY_SIZE(bq24190_isc_iinlim_values),
+					     bdi->iinlim);
+
+	return 0;
+}
+
 static int bq24190_set_config(struct bq24190_dev_info *bdi)
 {
 	int ret;
@@ -816,7 +848,7 @@ static int bq24190_set_config(struct bq24190_dev_info *bdi)
 			return ret;
 	}
 
-	return 0;
+	return bq24190_set_input_limits(bdi);
 }
 
 static int bq24190_register_reset(struct bq24190_dev_info *bdi)
@@ -1287,11 +1319,19 @@ static int bq24190_charger_get_iinlimit(struct bq24190_dev_info *bdi,
 static int bq24190_charger_set_iinlimit(struct bq24190_dev_info *bdi,
 		const union power_supply_propval *val)
 {
-	return bq24190_set_field_val(bdi, BQ24190_REG_ISC,
+	int ret;
+
+	ret = bq24190_set_field_val(bdi, BQ24190_REG_ISC,
 			BQ24190_REG_ISC_IINLIM_MASK,
 			BQ24190_REG_ISC_IINLIM_SHIFT,
 			bq24190_isc_iinlim_values,
 			ARRAY_SIZE(bq24190_isc_iinlim_values), val->intval);
+
+	/* a board that holds its input limit holds the newly requested one */
+	if (!ret && bdi->iinlim && val->intval > 0)
+		bdi->iinlim = val->intval;
+
+	return ret;
 }
 
 static int bq24190_charger_get_property(struct power_supply *psy,
@@ -1424,6 +1464,24 @@ static int bq24190_charger_property_is_writeable(struct power_supply *psy,
 	default:
 		return 0;
 	}
+}
+
+static void bq24190_input_limits_work(struct work_struct *work)
+{
+	struct bq24190_dev_info *bdi =
+		container_of(work, struct bq24190_dev_info,
+			     input_limits_work.work);
+	int ret;
+
+	ret = pm_runtime_resume_and_get(bdi->dev);
+	if (ret < 0)
+		return;
+
+	ret = bq24190_set_input_limits(bdi);
+	if (ret < 0)
+		dev_err(bdi->dev, "Can't restore the input limits: %d\n", ret);
+
+	pm_runtime_put_autosuspend(bdi->dev);
 }
 
 static void bq24190_input_current_limit_work(struct work_struct *work)
@@ -1814,6 +1872,21 @@ static void bq24190_check_status(struct bq24190_dev_info *bdi)
 					ret);
 		}
 
+		/*
+		 * Input (re)detected, PG_STAT 0->1: the chip has dropped IINLIM to its pin default, and its own
+		 * detection may do so again up to ~220 ms later. Restore the held limits now and after that.
+		 */
+		if (!(bdi->ss_reg & BQ24190_REG_SS_PG_STAT_MASK) &&
+		    (ss_reg & BQ24190_REG_SS_PG_STAT_MASK) &&
+		    (bdi->iinlim || bdi->vindpm)) {
+			ret = bq24190_set_input_limits(bdi);
+			if (ret < 0)
+				dev_err(bdi->dev, "Can't restore the input limits: %d\n",
+					ret);
+			queue_delayed_work(system_percpu_wq, &bdi->input_limits_work,
+					   msecs_to_jiffies(300));
+		}
+
 		if ((bdi->ss_reg & battery_mask_ss) != (ss_reg & battery_mask_ss))
 			alert_battery = true;
 		if ((bdi->ss_reg & ~battery_mask_ss) != (ss_reg & ~battery_mask_ss))
@@ -1937,6 +2010,20 @@ static int bq24190_get_config(struct bq24190_dev_info *bdi)
 			bdi->sys_min = v;
 		else
 			dev_warn(bdi->dev, "invalid value for %s: %u\n", s, v);
+	}
+
+	if (device_property_read_u32(bdi->dev, "input-current-limit-microamp", &v) == 0) {
+		if (v >= bq24190_isc_iinlim_values[0])
+			bdi->iinlim = v;
+		else
+			dev_warn(bdi->dev, "invalid input-current-limit-microamp: %u\n", v);
+	}
+
+	if (device_property_read_u32(bdi->dev, "input-voltage-limit-microvolt", &v) == 0) {
+		if (v >= 3880000 && v <= 5080000)	/* VINDPM 3.88-5.08 V, 80 mV steps */
+			bdi->vindpm = v;
+		else
+			dev_warn(bdi->dev, "invalid input-voltage-limit-microvolt: %u\n", v);
 	}
 
 	if (!power_supply_get_battery_info(bdi->charger, &info)) {
@@ -2082,6 +2169,11 @@ static int bq24190_probe(struct i2c_client *client)
 
 	ret = devm_delayed_work_autocancel(dev, &bdi->input_current_limit_work,
 					   bq24190_input_current_limit_work);
+	if (ret)
+		return ret;
+
+	ret = devm_delayed_work_autocancel(dev, &bdi->input_limits_work,
+					   bq24190_input_limits_work);
 	if (ret)
 		return ret;
 
