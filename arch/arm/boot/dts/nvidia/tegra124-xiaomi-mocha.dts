@@ -2883,10 +2883,12 @@
 
 				soc_hot_trip: soc-hot {
 					/*
-					 * hard cap 5C before the shutdown: CPU and GPU at full clock on a heat-soaked tablet
-					 * (on the charger) heat faster than the stepwise trips above throttle
+					 * hard cap 9C before the shutdown: CPU and GPU at full clock on a heat-soaked tablet
+					 * (on the charger) heat faster than the stepwise trips above throttle. At 90 C a GPU
+					 * benchmark started at 66 C with all CPUs busy at 2.1 GHz still overshot to the 95 C
+					 * shutdown (>10 C/s, the cap lands ~0.25 s after the reading: TMP451 conversion + poll)
 					 */
-					temperature = <90000>;
+					temperature = <86000>;
 					hysteresis = <3000>;
 					type = "passive";
 				};
