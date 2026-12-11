@@ -1223,6 +1223,13 @@
 
 			omit-battery-class;
 			ti,system-minimum-microvolt = <3500000>;
+			/*
+			 * PSEL is tied high (USB host): on every input detection the chip falls back to 500 mA.
+			 * Hold 3 A (the board's ILIM resistor caps it near 1.8 A) and VINDPM 3.96 V: micro-USB
+			 * cables sag, and at 4.20 V the input throttled almost at once.
+			 */
+			input-current-limit-microamp = <3000000>;
+			input-voltage-limit-microvolt = <3960000>;
 
 			usb_otg_vbus: usb-otg-vbus {
 				regulator-name = "usb_otg_vbus";
