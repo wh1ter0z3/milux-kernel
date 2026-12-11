@@ -2544,6 +2544,9 @@
 
 		precharge-current-microamp = <256000>;
 		charge-term-current-microamp = <400000>;
+		/* stock bq2419x platform data: VREG 4.352 V (REG04 0xd6), ICHG 2.496 A (REG02 0x7c) */
+		constant-charge-voltage-max-microvolt = <4352000>;
+		constant-charge-current-max-microamp = <2496000>;
 
 		operating-range-celsius = <0 45>;
 	};
