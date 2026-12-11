@@ -2953,6 +2953,16 @@
 			hysteresis = <2000>;
 			type = "passive";
 		};
+
+		/*
+		 * all four cores at 2.1 GHz heat this sensor faster than 100 MHz steps every 250 ms follow; the hardware
+		 * throttle at 90 C then chatters (cuts the clock by 85 %, the sensor drops 7 C at once, releases, again)
+		 */
+		cpu_hot_trip: cpu-hot {
+			temperature = <88000>;
+			hysteresis = <3000>;
+			type = "passive";
+		};
 	};
 
 	cooling-maps {
@@ -2962,6 +2972,15 @@
 					 <&cpu1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
 					 <&cpu2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
 					 <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+
+		/* CPU <= 1.73 GHz (cpufreq cooling state 4 of 19) */
+		map-cpu-hot {
+			trip = <&cpu_hot_trip>;
+			cooling-device = <&cpu0 4 THERMAL_NO_LIMIT>,
+					 <&cpu1 4 THERMAL_NO_LIMIT>,
+					 <&cpu2 4 THERMAL_NO_LIMIT>,
+					 <&cpu3 4 THERMAL_NO_LIMIT>;
 		};
 	};
 };
