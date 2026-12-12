@@ -39,6 +39,15 @@
 #define SXE_BUFFER		SZ_32K
 #define VDE_ATOM		SZ_16
 
+/*
+ * Tegra124 VDE writes only the 16Bx2 block-linear layout the GK20A GPU uses
+ * (GOBs of 64 bytes x 8 lines, stacked vertically into blocks of 2^n GOBs).
+ * Blocks one GOB high are used: no padding beyond the macroblock height.
+ */
+#define VDE_BL_GOB_WIDTH	64
+#define VDE_BL_GOB_HEIGHT	8
+#define VDE_BL_BLOCK_HEIGHT_LOG2	0
+
 struct clk;
 struct dma_buf;
 struct gen_pool;
@@ -75,6 +84,7 @@ struct tegra_coded_fmt_desc {
 
 struct tegra_vde_soc {
 	bool supports_ref_pic_marking;
+	bool supports_block_linear;
 	const struct tegra_coded_fmt_desc *coded_fmts;
 	u32 num_coded_fmts;
 };
@@ -107,10 +117,12 @@ struct tegra_vde {
 	struct list_head map_list;
 	struct reset_control *rst;
 	struct reset_control *rst_mc;
+	struct reset_control *rst_bsev;
 	struct tegra_pmc *pmc;
 	struct gen_pool *iram_pool;
 	struct completion decode_completion;
 	struct clk *clk;
+	struct clk *clk_bsev;
 	struct iommu_domain *domain;
 	struct iommu_group *group;
 	struct iova_domain iova;

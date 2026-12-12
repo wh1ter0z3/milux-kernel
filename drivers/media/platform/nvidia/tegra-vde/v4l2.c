@@ -459,6 +459,29 @@ static void tegra_fill_pixfmt_mp(struct v4l2_pix_format_mplane *pixfmt,
 		}
 
 		break;
+
+	case V4L2_PIX_FMT_YUV420M_NVBL:
+		pixfmt->width = width;
+		pixfmt->height = height;
+		pixfmt->pixelformat = pixelformat;
+		pixfmt->num_planes = 3;
+
+		for (i = 0; i < pixfmt->num_planes; i++) {
+			unsigned int div = (i == 0) ? 1 : 2;
+			unsigned int block = VDE_BL_GOB_HEIGHT <<
+					     VDE_BL_BLOCK_HEIGHT_LOG2;
+
+			/*
+			 * Whole GOBs horizontally (Cb/Cr pitch half of Y's)
+			 * and whole blocks vertically.
+			 */
+			plane = &pixfmt->plane_fmt[i];
+			plane->bytesperline = ALIGN(width, VDE_BL_GOB_WIDTH * 2) / div;
+			plane->sizeimage = plane->bytesperline *
+					   ALIGN(height / div, block);
+		}
+
+		break;
 	}
 }
 

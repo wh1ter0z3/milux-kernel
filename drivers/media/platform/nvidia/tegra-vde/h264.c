@@ -157,8 +157,13 @@ static void tegra_vde_setup_frameid(struct tegra_vde *vde,
 	u32 cr_addr = frame ? frame->cr_addr : 0x6CDEAD00;
 	u32 value1 = frame ? ((frame->luma_atoms_pitch << 16) | mbs_height) : 0;
 	u32 value2 = frame ? ((frame->chroma_atoms_pitch << 6) | 1) : 0;
+	u32 value = y_addr >> 8;
 
-	tegra_vde_writel(vde, y_addr  >> 8, vde->frameid, 0x000 + frameid * 4);
+	/* Tegra124: frame is laid out block-linear */
+	if (vde->soc->supports_block_linear)
+		value |= BIT(31);
+
+	tegra_vde_writel(vde, value,        vde->frameid, 0x000 + frameid * 4);
 	tegra_vde_writel(vde, cb_addr >> 8, vde->frameid, 0x100 + frameid * 4);
 	tegra_vde_writel(vde, cr_addr >> 8, vde->frameid, 0x180 + frameid * 4);
 	tegra_vde_writel(vde, value1,       vde->frameid, 0x080 + frameid * 4);
@@ -285,7 +290,13 @@ static int tegra_vde_setup_hw_context(struct tegra_vde *vde,
 	tegra_vde_set_bits(vde, 0x0005, vde->vdma, 0x04);
 
 	tegra_vde_writel(vde, 0x00000000, vde->vdma, 0x1C);
-	tegra_vde_writel(vde, 0x00000000, vde->vdma, 0x00);
+
+	/* Tegra124: log2 of the block height in GOBs */
+	value = 0;
+	if (vde->soc->supports_block_linear)
+		value |= VDE_BL_BLOCK_HEIGHT_LOG2 << 10;
+
+	tegra_vde_writel(vde, value, vde->vdma, 0x00);
 	tegra_vde_writel(vde, 0x00000007, vde->vdma, 0x04);
 	tegra_vde_writel(vde, 0x00000007, vde->frameid, 0x200);
 	tegra_vde_writel(vde, 0x00000005, vde->tfe, 0x04);

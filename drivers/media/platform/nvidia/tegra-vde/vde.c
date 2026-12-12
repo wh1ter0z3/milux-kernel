@@ -7,6 +7,7 @@
  */
 
 #include <linux/clk.h>
+#include <linux/delay.h>
 #include <linux/dma-buf.h>
 #include <linux/genalloc.h>
 #include <linux/interrupt.h>
@@ -170,6 +171,10 @@ static __maybe_unused int tegra_vde_runtime_suspend(struct device *dev)
 	}
 
 	clk_disable_unprepare(vde->clk);
+
+	reset_control_assert(vde->rst_bsev);
+	clk_disable_unprepare(vde->clk_bsev);
+
 	reset_control_release(vde->rst);
 	reset_control_release(vde->rst_mc);
 
@@ -193,13 +198,30 @@ static __maybe_unused int tegra_vde_runtime_resume(struct device *dev)
 		goto release_mc_reset;
 	}
 
+	/*
+	 * Tegra114+ gate the bitstream engine (BSEV) separately: its clock
+	 * must run and its reset be cycled with the partition, otherwise any
+	 * BSEV register access hangs the CPU.
+	 */
+	err = clk_prepare_enable(vde->clk_bsev);
+	if (err) {
+		dev_err(dev, "Failed to enable BSEV clock: %d\n", err);
+		goto release_reset;
+	}
+
+	err = reset_control_assert(vde->rst_bsev);
+	if (err) {
+		dev_err(dev, "Failed to assert BSEV reset: %d\n", err);
+		goto disable_bsev_clk;
+	}
+
 	if (!dev->pm_domain) {
 		err = tegra_pmc_powergate_sequence_power_up(vde->pmc,
 							    TEGRA_POWERGATE_VDEC,
 							    vde->clk, vde->rst);
 		if (err) {
 			dev_err(dev, "Failed to power up HW : %d\n", err);
-			goto release_reset;
+			goto disable_bsev_clk;
 		}
 	} else {
 		/*
@@ -209,12 +231,28 @@ static __maybe_unused int tegra_vde_runtime_resume(struct device *dev)
 		err = clk_prepare_enable(vde->clk);
 		if (err) {
 			dev_err(dev, "Failed to enable clock: %d\n", err);
-			goto release_reset;
+			goto disable_bsev_clk;
+		}
+	}
+
+	if (vde->rst_bsev) {
+		usleep_range(10, 20);
+
+		err = reset_control_deassert(vde->rst_bsev);
+		if (err) {
+			dev_err(dev, "Failed to deassert BSEV reset: %d\n", err);
+			goto power_off;
 		}
 	}
 
 	return 0;
 
+power_off:
+	if (!dev->pm_domain)
+		tegra_pmc_powergate_power_off(vde->pmc, TEGRA_POWERGATE_VDEC);
+	clk_disable_unprepare(vde->clk);
+disable_bsev_clk:
+	clk_disable_unprepare(vde->clk_bsev);
 release_reset:
 	reset_control_release(vde->rst);
 release_mc_reset:
@@ -294,6 +332,21 @@ static int tegra_vde_probe(struct platform_device *pdev)
 		dev_err(dev, "Could not get MC reset %d\n", err);
 		return err;
 	}
+
+	vde->clk_bsev = devm_clk_get_optional(dev, "bsev");
+	if (IS_ERR(vde->clk_bsev))
+		return dev_err_probe(dev, PTR_ERR(vde->clk_bsev),
+				     "Could not get BSEV clk\n");
+
+	vde->rst_bsev = devm_reset_control_get_optional_exclusive(dev, "bsev");
+	if (IS_ERR(vde->rst_bsev))
+		return dev_err_probe(dev, PTR_ERR(vde->rst_bsev),
+				     "Could not get BSEV reset\n");
+
+	/* without its own clock and reset the T124 BSEV hangs the CPU */
+	if (vde->soc->supports_block_linear && (!vde->clk_bsev || !vde->rst_bsev))
+		return dev_err_probe(dev, -EINVAL,
+				     "BSEV clock and reset are required\n");
 
 	vde->pmc = devm_tegra_pmc_get(dev);
 	if (IS_ERR(vde->pmc))
@@ -463,7 +516,8 @@ static const struct dev_pm_ops tegra_vde_pm_ops = {
 };
 
 static const u32 tegra124_decoded_fmts[] = {
-	/* TBD: T124 supports only a non-standard Tegra tiled format */
+	/* T124 has no pitch-linear output, only the GPU's block-linear one */
+	V4L2_PIX_FMT_YUV420M_NVBL,
 };
 
 static const struct tegra_coded_fmt_desc tegra124_coded_fmts[] = {
@@ -509,6 +563,7 @@ static const struct tegra_coded_fmt_desc tegra20_coded_fmts[] = {
 
 static const struct tegra_vde_soc tegra124_vde_soc = {
 	.supports_ref_pic_marking = true,
+	.supports_block_linear = true,
 	.coded_fmts = tegra124_coded_fmts,
 	.num_coded_fmts = ARRAY_SIZE(tegra124_coded_fmts),
 };
