@@ -323,6 +323,10 @@ static int tfa989x_i2c_probe(struct i2c_client *i2c)
 	unsigned int val;
 	int ret;
 
+	/* With DSP firmware the amplifier is the tfa9890-dsp driver's */
+	if (device_property_present(dev, "nxp,firmware-prefix"))
+		return -ENODEV;
+
 	rev = device_get_match_data(dev);
 	if (!rev) {
 		dev_err(dev, "unknown device revision\n");

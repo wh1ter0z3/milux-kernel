@@ -1149,6 +1149,10 @@
 			sound-name-prefix = "Speaker Right";
 			vddd-supply = <&vdd_1v8_vio>;
 
+			/* through the DSP (tfa9890-dsp); without these, DSP bypass (tfa989x) */
+			nxp,firmware-prefix = "tfa9890/tfa9890_right";
+			nxp,channel = "right";
+
 			#sound-dai-cells = <0>;
 		};
 
@@ -1158,6 +1162,10 @@
 
 			sound-name-prefix = "Speaker Left";
 			vddd-supply = <&vdd_1v8_vio>;
+
+			/* through the DSP (tfa9890-dsp); without these, DSP bypass (tfa989x) */
+			nxp,firmware-prefix = "tfa9890/tfa9890_left";
+			nxp,channel = "left";
 
 			#sound-dai-cells = <0>;
 		};
@@ -3070,8 +3078,8 @@
 
 		/*
 		 * Headphones: HPOL/HPOR -> MAX97220 (U702), enabled by its SHDN line (PX1, high = on) while the
-		 * headphone path is powered. Headset mic: IN1 with MICBIAS1. Speakers: the two TFA9890s (DSP bypass)
-		 * on the codec's AIF2, linked codec to codec.
+		 * headphone path is powered. Headset mic: IN1 with MICBIAS1. Speakers: the two TFA9890s (through
+		 * their DSPs) on the codec's AIF2, linked codec to codec.
 		 */
 		nvidia,audio-routing =
 			"Headphone", "HPOR",
