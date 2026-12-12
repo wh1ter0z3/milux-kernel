@@ -3447,6 +3447,15 @@ static int rt5670_i2c_probe(struct i2c_client *i2c)
 	regmap_update_bits(rt5670->regmap, RT5670_DIG_MISC,
 				 RT5670_MCLK_DET, RT5670_MCLK_DET);
 
+	/*
+	 * Realtek's RT5671 setup writes 0x0084 to GEN_CTRL3. Bit 2 (which
+	 * the RT5670 headset detection sets while no headset is in) gates the
+	 * RT5671 analog mic inputs: without it IN2/IN4 record silence.
+	 */
+	if (rt5670->rt5671)
+		regmap_update_bits(rt5670->regmap, RT5670_GEN_CTRL3,
+				   0x0084, 0x0084);
+
 	if (rt5670->in2_diff)
 		regmap_update_bits(rt5670->regmap,
 				   rt5670->rt5671 ? RT5671_IN2 : RT5670_IN2,
