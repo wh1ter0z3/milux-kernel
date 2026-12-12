@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/iio/accel/st,lsm6db0.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: STMicroelectronics LSM6DB0 sensor hub
+
+maintainers:
+  - psigod <>
+
+description:
+  An STM32 MCU running ST's LSM6DB0 sensor hub firmware, which owns the
+  accelerometer, gyroscope and magnetometer of the Xiaomi Mi Pad 1 and
+  answers a command protocol over I2C.
+
+properties:
+  compatible:
+    const: st,lsm6db0
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 1
+    description: Data-ready line from the hub, rising edge.
+
+  vdd-supply: true
+
+  reset-gpios:
+    maxItems: 1
+    description: Hub reset (NRST); held deasserted.
+
+  wakeup-gpios:
+    maxItems: 1
+    description: Line the host raises to wake the hub around each exchange.
+
+  mount-matrix:
+    description: an optional 3x3 mounting rotation matrix.
+
+required:
+  - compatible
+  - reg
+  - vdd-supply
+  - wakeup-gpios
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        sensor-hub@8 {
+            compatible = "st,lsm6db0";
+            reg = <0x08>;
+            interrupt-parent = <&gpio>;
+            interrupts = <139 IRQ_TYPE_EDGE_RISING>;
+            vdd-supply = <&vdd_1v8_sensors>;
+            reset-gpios = <&gpio 181 GPIO_ACTIVE_LOW>;
+            wakeup-gpios = <&gpio 144 GPIO_ACTIVE_HIGH>;
+        };
+    };
+...
