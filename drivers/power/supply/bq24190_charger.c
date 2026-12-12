@@ -2345,6 +2345,13 @@ static __maybe_unused int bq24190_pm_suspend(struct device *dev)
 		dev_warn(bdi->dev, "pm_runtime_get failed: %i\n", error);
 
 	bq24190_register_reset(bdi);
+	/*
+	 * The reset re-arms the chip's I2C watchdog (40 s), which nobody kicks
+	 * while the system sleeps: it would expire, reset the charge settings
+	 * again and pulse INT, waking the system after a minute. Put the
+	 * configuration (watchdog off, board input limits) back.
+	 */
+	bq24190_set_config(bdi);
 
 	if (error >= 0) {
 		pm_runtime_put_autosuspend(bdi->dev);
