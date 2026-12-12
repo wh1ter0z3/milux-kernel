@@ -308,6 +308,20 @@ static int gk20a_devfreq_get_dev_status(struct device *dev,
 	return 0;
 }
 
+/* GPU load for monitors (htop-style tools read it; the driver has no per-client engine statistics) */
+static ssize_t gpu_load_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct gk20a_devfreq *gdevfreq = dev_to_gk20a_devfreq(dev);
+
+	return sysfs_emit(buf, "%u\n", gdevfreq ? READ_ONCE(gdevfreq->load) / 10 : 0);
+}
+static DEVICE_ATTR_RO(gpu_load);
+
+static void gk20a_devfreq_remove_load(void *dev)
+{
+	device_remove_file(dev, &dev_attr_gpu_load);
+}
+
 static struct devfreq_dev_profile gk20a_devfreq_profile = {
 	.timer = DEVFREQ_TIMER_DELAYED,
 	.polling_ms = 50,
@@ -389,6 +403,9 @@ int gk20a_devfreq_init(struct nvkm_clk *base, struct gk20a_devfreq **gdevfreq)
 	} else if (drmm_add_action_or_reset(drm->dev, gk20a_devfreq_cooling_release, new_gdevfreq->cooling)) {
 		new_gdevfreq->cooling = NULL;
 	}
+
+	if (!device_create_file(device->dev, &dev_attr_gpu_load))
+		devm_add_action_or_reset(device->dev, gk20a_devfreq_remove_load, device->dev);
 
 	return 0;
 }
