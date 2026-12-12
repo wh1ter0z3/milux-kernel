@@ -3063,6 +3063,18 @@
 };
 #include "tegra124-xiaomi-mocha-emc-ram3.dtsi"
 
+/*
+ * H.264 decoder. Mainline has no core DVFS on Tegra124 and vdd_core stays where the
+ * bootloader left it, so run the VDE from PLL_P at 272 MHz (the vendor table allows
+ * 276-288 MHz at 900 mV) instead of the 600 MHz from PLL_C3 the clock driver sets.
+ */
+&vde {
+	assigned-clocks = <&tegra_car TEGRA124_CLK_VDE>;
+	assigned-clock-parents = <&tegra_car TEGRA124_CLK_PLL_P>;
+	assigned-clock-rates = <272000000>;
+	status = "okay";
+};
+
 /* throttle (SoC "heavy" hardware throttle) at 90 C instead of 99/100 C; shutdown trips unchanged. Set here because
  * writing trip_point_*_temp at runtime hangs inside soctherm. */
 &cpu_throttle_trip {
