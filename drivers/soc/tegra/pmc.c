@@ -30,6 +30,7 @@
 #include <linux/irq.h>
 #include <linux/irq_work.h>
 #include <linux/kernel.h>
+#include <linux/moduleparam.h>
 #include <linux/of_address.h>
 #include <linux/of_clk.h>
 #include <linux/of.h>
@@ -44,6 +45,7 @@
 #include <linux/power_supply.h>
 #include <linux/reboot.h>
 #include <linux/regmap.h>
+#include <linux/regulator/consumer.h>
 #include <linux/reset.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
@@ -271,9 +273,28 @@ static const struct pmc_clk_init_data tegra_pmc_clks_data[] = {
 	},
 };
 
+/**
+ * struct tegra_pmc_core_pd - core power domain
+ * @genpd: generic power domain
+ * @pmc: PMC instance
+ * @policy: the kernel applies the floor/margin/sync policy below (Tegra124)
+ * @rebooting: system is going down, hold the highest core voltage
+ * @level: aggregated performance state requested by the consumers (uV)
+ * @applied: level of the OPP that was last applied, 0 = boot voltage kept
+ * @top: highest OPP level (uV), the nominal core voltage
+ * @supply: core regulator, looked up when it's first needed
+ * @reboot_nb: reboot notifier restoring the nominal core voltage
+ */
 struct tegra_pmc_core_pd {
 	struct generic_pm_domain genpd;
 	struct tegra_pmc *pmc;
+	bool policy;
+	bool rebooting;
+	unsigned int level;
+	unsigned int applied;
+	unsigned int top;
+	struct regulator *supply;
+	struct notifier_block reboot_nb;
 };
 
 static inline struct tegra_pmc_core_pd *
@@ -417,6 +438,7 @@ struct tegra_pmc_soc {
 	bool has_blink_output;
 	bool has_usb_sleepwalk;
 	bool supports_core_domain;
+	bool core_domain_policy;
 	bool has_single_mmio_aperture;
 };
 
@@ -1427,6 +1449,203 @@ free_mem:
 	return err;
 }
 
+/*
+ * Core voltage policy (Tegra124).
+ *
+ * The consumers vote for the core voltage that NVIDIA's DVFS tables require
+ * at their clock rate. The clocks without a voting driver (PLLs, SCLK/AHB/APB,
+ * MSELECT, DSI, VIC, I2C/UART/SPI ...) are covered by a floor instead. On top
+ * of the result a safety margin is added and the next OPP up is applied. The
+ * OPP levels are the voltages in uV.
+ *
+ * The policy fails safe: the boot voltage (the nominal voltage on Tegra124) is
+ * kept until all core domain consumers have probed (sync_state), while the
+ * core regulator isn't available, when disabled with tegra_pmc.core_dvfs=0 and
+ * once any consumer failed to set up its OPPs (tegra_pmc_core_dvfs_veto()).
+ * The domain itself is always registered, so that its consumers can probe,
+ * and setting up the policy never fails the PMC probe. On reboot/power-off the
+ * highest OPP is restored, since the PMIC keeps its output across a SoC reset
+ * and the boot loader runs the memory at full speed.
+ *
+ * tegra_pmc.core_dvfs=0 (boot time) gives the behaviour without core DVFS:
+ * the consumers don't even set up their OPP tables. core_floor_uv and
+ * core_margin_uv can also be changed at runtime through
+ * /sys/module/tegra_pmc/parameters/ (core_floor_uv=1150000 pins the nominal
+ * voltage).
+ */
+static bool core_dvfs = true;
+static unsigned int core_floor_uv = 900000;
+static unsigned int core_margin_uv = 50000;
+static bool core_vetoed;
+
+static struct tegra_pmc_core_pd *tegra_pmc_core_pd_policy;
+
+static int tegra_pmc_core_pd_set_level(struct tegra_pmc_core_pd *pd,
+				       unsigned int level)
+{
+	struct device *gdev = &pd->genpd.dev;
+	struct device *dev = pd->pmc->dev;
+	unsigned int target = level;
+	struct dev_pm_opp *opp;
+	struct regulator *reg;
+	int err;
+
+	opp = dev_pm_opp_find_level_ceil(gdev, &target);
+	if (opp == ERR_PTR(-ERANGE)) {
+		target = U32_MAX;
+		opp = dev_pm_opp_find_level_floor(gdev, &target);
+	}
+	if (IS_ERR(opp)) {
+		dev_err(gdev, "failed to find OPP for level %u: %pe\n",
+			level, opp);
+		return PTR_ERR(opp);
+	}
+	dev_pm_opp_put(opp);
+
+	if (target == pd->applied)
+		return 0;
+
+	if (!pd->supply) {
+		reg = regulator_get_optional(dev, "core");
+		if (IS_ERR(reg)) {
+			/* not there (yet): the boot voltage stays */
+			if (PTR_ERR(reg) != -EPROBE_DEFER)
+				dev_warn_once(dev, "no core regulator: %pe\n",
+					      reg);
+			return 0;
+		}
+
+		pd->supply = reg;
+	}
+
+	err = regulator_set_voltage(pd->supply, target, pd->top);
+	if (err) {
+		dev_err(gdev, "failed to set voltage to %uuV: %d\n", target,
+			err);
+		return err;
+	}
+
+	dev_dbg(gdev, "core voltage %uuV (request %uuV)\n", target, pd->level);
+	pd->applied = target;
+
+	return 0;
+}
+
+/* must be called with pmc->powergates_lock held */
+static int tegra_pmc_core_pd_apply_policy(struct tegra_pmc_core_pd *pd)
+{
+	unsigned int level;
+
+	if (pd->rebooting || READ_ONCE(core_vetoed) || !READ_ONCE(core_dvfs)) {
+		/* never touched: the boot voltage is still in place */
+		if (!pd->applied)
+			return 0;
+
+		return tegra_pmc_core_pd_set_level(pd, U32_MAX);
+	}
+
+	/* keep the boot voltage until every consumer has voted */
+	if (!pd->pmc->core_domain_state_synced)
+		return 0;
+
+	level = max(pd->level, READ_ONCE(core_floor_uv));
+	level = min_t(u64, (u64)level + READ_ONCE(core_margin_uv), U32_MAX);
+
+	return tegra_pmc_core_pd_set_level(pd, level);
+}
+
+/**
+ * tegra_pmc_core_dvfs_veto() - keep the nominal core voltage for good
+ * @dev: core domain consumer that couldn't set up its OPPs
+ * @err: the error
+ *
+ * A consumer that doesn't vote correctly makes core voltage scaling unsafe.
+ * Instead of failing its probe, it calls this and core DVFS stays off.
+ */
+void tegra_pmc_core_dvfs_veto(struct device *dev, int err)
+{
+	struct tegra_pmc_core_pd *pd;
+
+	dev_warn(dev, "core DVFS off, keeping the nominal core voltage: %d\n",
+		 err);
+
+	WRITE_ONCE(core_vetoed, true);
+
+	pd = READ_ONCE(tegra_pmc_core_pd_policy);
+	if (!pd)
+		return;
+
+	mutex_lock(&pd->pmc->powergates_lock);
+	if (tegra_pmc_core_pd_apply_policy(pd))
+		dev_err(pd->pmc->dev, "failed to restore the core voltage\n");
+	mutex_unlock(&pd->pmc->powergates_lock);
+}
+EXPORT_SYMBOL_GPL(tegra_pmc_core_dvfs_veto);
+
+/**
+ * tegra_pmc_core_dvfs_enabled() - whether the core voltage is scaled
+ *
+ * True when a core domain with the voltage policy is registered, core DVFS
+ * isn't disabled (tegra_pmc.core_dvfs=0) and nothing vetoed it. Consumers use
+ * it to set up their OPP tables, or to stay as they are without core DVFS.
+ */
+bool tegra_pmc_core_dvfs_enabled(void)
+{
+	return READ_ONCE(tegra_pmc_core_pd_policy) && READ_ONCE(core_dvfs) &&
+	       !READ_ONCE(core_vetoed);
+}
+EXPORT_SYMBOL_GPL(tegra_pmc_core_dvfs_enabled);
+
+static int tegra_pmc_core_pd_reboot_notify(struct notifier_block *nb,
+					   unsigned long action, void *data)
+{
+	struct tegra_pmc_core_pd *pd = container_of(nb, struct tegra_pmc_core_pd,
+						    reboot_nb);
+	struct tegra_pmc *pmc = pd->pmc;
+
+	mutex_lock(&pmc->powergates_lock);
+	pd->rebooting = true;
+	if (pd->applied && tegra_pmc_core_pd_apply_policy(pd))
+		dev_err(pmc->dev, "failed to restore the core voltage\n");
+	mutex_unlock(&pmc->powergates_lock);
+
+	return NOTIFY_DONE;
+}
+
+static int tegra_pmc_core_param_set(const char *val,
+				    const struct kernel_param *kp)
+{
+	struct tegra_pmc_core_pd *pd;
+	int err;
+
+	err = param_set_uint(val, kp);
+	if (err)
+		return err;
+
+	pd = READ_ONCE(tegra_pmc_core_pd_policy);
+	if (pd) {
+		mutex_lock(&pd->pmc->powergates_lock);
+		err = tegra_pmc_core_pd_apply_policy(pd);
+		mutex_unlock(&pd->pmc->powergates_lock);
+	}
+
+	return err;
+}
+
+static const struct kernel_param_ops tegra_pmc_core_uint_ops = {
+	.set = tegra_pmc_core_param_set,
+	.get = param_get_uint,
+};
+
+#undef MODULE_PARAM_PREFIX
+#define MODULE_PARAM_PREFIX "tegra_pmc."
+module_param(core_dvfs, bool, 0444);
+MODULE_PARM_DESC(core_dvfs, "Scale the core voltage (Tegra124, boot time only), 0 = as without core DVFS: boot voltage, no consumer OPP tables");
+module_param_cb(core_floor_uv, &tegra_pmc_core_uint_ops, &core_floor_uv, 0644);
+MODULE_PARM_DESC(core_floor_uv, "Lowest core voltage request in uV, before the margin (Tegra124)");
+module_param_cb(core_margin_uv, &tegra_pmc_core_uint_ops, &core_margin_uv, 0644);
+MODULE_PARM_DESC(core_margin_uv, "Safety margin added to the core voltage request in uV (Tegra124)");
+
 static int
 tegra_pmc_core_pd_set_performance_state(struct generic_pm_domain *genpd,
 					unsigned int level)
@@ -1435,6 +1654,20 @@ tegra_pmc_core_pd_set_performance_state(struct generic_pm_domain *genpd,
 	struct tegra_pmc *pmc = pd->pmc;
 	struct dev_pm_opp *opp;
 	int err;
+
+	if (pd->policy) {
+		unsigned int prev;
+
+		mutex_lock(&pmc->powergates_lock);
+		prev = pd->level;
+		pd->level = level;
+		err = tegra_pmc_core_pd_apply_policy(pd);
+		if (err)
+			pd->level = prev;
+		mutex_unlock(&pmc->powergates_lock);
+
+		return err;
+	}
 
 	opp = dev_pm_opp_find_level_ceil(&genpd->dev, &level);
 	if (IS_ERR(opp)) {
@@ -1458,10 +1691,58 @@ tegra_pmc_core_pd_set_performance_state(struct generic_pm_domain *genpd,
 	return 0;
 }
 
+/*
+ * tegra_pmc.core_dvfs=0: take the core domain out of the device tree before
+ * its consumers probe (they wait for the PMC), so that they probe exactly as
+ * without core DVFS: no power domain to attach to and no required OPPs to
+ * link (a required OPP table that never shows up would keep the EMC from
+ * changing its rate).
+ */
+static void tegra_pmc_core_pd_strip(struct tegra_pmc *pmc,
+				    struct device_node *np)
+{
+	struct device_node *table = of_parse_phandle(np, "operating-points-v2", 0);
+	unsigned int domains = 0, opps = 0;
+	struct device_node *node;
+
+	for_each_of_allnodes(node) {
+		struct device_node *target, *parent;
+		struct property *prop;
+
+		target = of_parse_phandle(node, "power-domains", 0);
+		of_node_put(target);
+		prop = of_find_property(node, "power-domains", NULL);
+		if (target == np && prop && !of_remove_property(node, prop))
+			domains++;
+
+		if (!table)
+			continue;
+
+		target = of_parse_phandle(node, "required-opps", 0);
+		parent = of_get_parent(target);
+		of_node_put(target);
+		of_node_put(parent);
+		prop = of_find_property(node, "required-opps", NULL);
+		if (target && parent == table && prop &&
+		    !of_remove_property(node, prop))
+			opps++;
+	}
+
+	of_node_put(table);
+
+	/* no device will ever probe for the domain node */
+	fwnode_dev_initialized(of_fwnode_handle(np), true);
+
+	dev_info(pmc->dev, "core DVFS disabled: core domain removed from %u devices, %u required OPPs\n",
+		 domains, opps);
+}
+
 static int tegra_pmc_core_pd_add(struct tegra_pmc *pmc, struct device_node *np)
 {
 	const char *rname[] = { "core", NULL};
+	bool policy = pmc->soc->core_domain_policy;
 	struct tegra_pmc_core_pd *pd;
+	struct dev_pm_opp *opp;
 	int err;
 
 	pd = devm_kzalloc(pmc->dev, sizeof(*pd), GFP_KERNEL);
@@ -1472,30 +1753,61 @@ static int tegra_pmc_core_pd_add(struct tegra_pmc *pmc, struct device_node *np)
 	pd->genpd.flags = GENPD_FLAG_NO_SYNC_STATE;
 	pd->genpd.set_performance_state = tegra_pmc_core_pd_set_performance_state;
 	pd->pmc = pmc;
+	pd->policy = policy;
 
-	err = devm_pm_opp_set_regulators(pmc->dev, rname);
-	if (err)
-		return dev_err_probe(pmc->dev, err,
-				     "failed to set core OPP regulator\n");
+	if (policy && !core_dvfs) {
+		tegra_pmc_core_pd_strip(pmc, np);
+		return 0;
+	}
+
+	/*
+	 * With the policy the regulator is looked up only when the voltage is
+	 * first changed, so the PMC (and with it every consumer of the core
+	 * domain) doesn't wait for the PMIC.
+	 */
+	if (!policy) {
+		err = devm_pm_opp_set_regulators(pmc->dev, rname);
+		if (err)
+			return dev_err_probe(pmc->dev, err,
+					     "failed to set core OPP regulator\n");
+	}
 
 	err = pm_genpd_init(&pd->genpd, NULL, false);
 	if (err) {
 		dev_err(pmc->dev, "failed to init core genpd: %d\n", err);
-		return err;
+		return policy ? 0 : err;
 	}
 
 	err = of_genpd_add_provider_simple(np, &pd->genpd);
 	if (err) {
 		dev_err(pmc->dev, "failed to add core genpd: %d\n", err);
-		goto remove_genpd;
+		pm_genpd_remove(&pd->genpd);
+		return policy ? 0 : err;
 	}
 
+	if (!policy)
+		return 0;
+
+	pd->top = U32_MAX;
+	opp = dev_pm_opp_find_level_floor(&pd->genpd.dev, &pd->top);
+	if (IS_ERR(opp)) {
+		pd->top = 0;
+		tegra_pmc_core_dvfs_veto(pmc->dev, PTR_ERR(opp));
+	} else {
+		dev_pm_opp_put(opp);
+	}
+
+	pd->reboot_nb.notifier_call = tegra_pmc_core_pd_reboot_notify;
+	/* run before the other reboot notifiers touch the hardware */
+	pd->reboot_nb.priority = INT_MAX;
+
+	err = devm_register_reboot_notifier(pmc->dev, &pd->reboot_nb);
+	if (err)
+		tegra_pmc_core_dvfs_veto(pmc->dev, err);
+
+	WRITE_ONCE(tegra_pmc_core_pd_policy, pd);
+
 	return 0;
-
-remove_genpd:
-	pm_genpd_remove(&pd->genpd);
-
-	return err;
 }
 
 static int tegra_powergate_init(struct tegra_pmc *pmc,
@@ -1584,6 +1896,7 @@ static void tegra_powergate_remove_all(struct device_node *parent)
 
 	np = of_get_child_by_name(parent, "core-domain");
 	if (np) {
+		WRITE_ONCE(tegra_pmc_core_pd_policy, NULL);
 		of_genpd_del_provider(np);
 		of_genpd_remove_last(np);
 	}
@@ -3692,7 +4005,8 @@ static const struct pinctrl_pin_desc tegra124_pin_descs[] = {
 };
 
 static const struct tegra_pmc_soc tegra124_pmc_soc = {
-	.supports_core_domain = false,
+	.supports_core_domain = true,
+	.core_domain_policy = true,
 	.num_powergates = ARRAY_SIZE(tegra124_powergates),
 	.powergates = tegra124_powergates,
 	.num_cpu_powergates = ARRAY_SIZE(tegra124_cpu_powergates),
@@ -4843,13 +5157,14 @@ static void tegra_pmc_sync_state(struct device *dev)
 	int err;
 
 	np = of_get_child_by_name(dev->of_node, "powergates");
-	if (!np)
+	if (np) {
+		for_each_child_of_node(np, child)
+			of_genpd_sync_state(child);
+
+		of_node_put(np);
+	} else if (!pmc->soc->core_domain_policy) {
 		return;
-
-	for_each_child_of_node(np, child)
-		of_genpd_sync_state(child);
-
-	of_node_put(np);
+	}
 
 	np = of_get_child_by_name(dev->of_node, "core-domain");
 	if (!np)
@@ -4871,6 +5186,30 @@ static void tegra_pmc_sync_state(struct device *dev)
 	 * no dependencies that will block the state syncing. We shouldn't
 	 * mark the domain as synced in this case.
 	 */
+	if (pmc->soc->core_domain_policy) {
+		struct tegra_pmc_core_pd *pd = READ_ONCE(tegra_pmc_core_pd_policy);
+
+		mutex_lock(&pmc->powergates_lock);
+		pmc->core_domain_state_synced = true;
+		err = pd ? tegra_pmc_core_pd_apply_policy(pd) : 0;
+		mutex_unlock(&pmc->powergates_lock);
+
+		if (pd && pd->applied)
+			dev_info(dev, "core DVFS active: %uuV (request %uuV, floor %uuV, margin %uuV)\n",
+				 pd->applied, pd->level, core_floor_uv,
+				 core_margin_uv);
+		else
+			dev_info(dev, "core DVFS inactive (%s), boot voltage kept\n",
+				 !pd ? "no core domain" :
+				 core_vetoed ? "vetoed" :
+				 !core_dvfs ? "tegra_pmc.core_dvfs=0" :
+				 "no core regulator");
+		if (err)
+			dev_err(dev, "failed to apply the core voltage: %d\n",
+				err);
+		return;
+	}
+
 	pmc->core_domain_state_synced = true;
 
 	/* this is a no-op if core regulator isn't used */

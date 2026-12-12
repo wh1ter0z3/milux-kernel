@@ -241,4 +241,18 @@ static inline bool tegra_pmc_core_domain_state_synced(void)
 }
 #endif
 
+#if IS_ENABLED(CONFIG_SOC_TEGRA_PMC)
+void tegra_pmc_core_dvfs_veto(struct device *dev, int err);
+bool tegra_pmc_core_dvfs_enabled(void);
+#else
+static inline void tegra_pmc_core_dvfs_veto(struct device *dev, int err)
+{
+}
+
+static inline bool tegra_pmc_core_dvfs_enabled(void)
+{
+	return false;
+}
+#endif
+
 #endif /* __SOC_TEGRA_PMC_H__ */
