@@ -28,6 +28,7 @@
 #include <linux/reset.h>
 
 #include <soc/tegra/common.h>
+#include <soc/tegra/pmc.h>
 
 #include "sdhci-cqhci.h"
 #include "sdhci-pltfm.h"
@@ -183,7 +184,19 @@ struct sdhci_tegra {
 	unsigned long curr_clk_rate;
 	u8 tuned_tap_delay;
 	u32 stream_id;
+
+	/*
+	 * Runtime-suspend the idle controller (clock gated, core voltage vote
+	 * dropped), see sdhci_tegra_idle_rpm_allowed().
+	 */
+	bool idle_rpm;
+	bool in_system_pm;
 };
+
+static bool idle_runtime_pm = true;
+module_param(idle_runtime_pm, bool, 0444);
+MODULE_PARM_DESC(idle_runtime_pm,
+		 "Gate the clock of idle non-removable non-SDIO hosts (eMMC) and drop their core voltage vote");
 
 static u16 tegra_sdhci_readw(struct sdhci_host *host, int reg)
 {
@@ -1676,6 +1689,26 @@ static void sdhci_tegra_program_stream_id(struct sdhci_host *host)
 	}
 }
 
+/*
+ * An idle eMMC host can be runtime suspended between requests: the MMC core
+ * resumes it around every request (mmc_claim_host()/mmc_release_host()). A
+ * removable or SDIO host can't, it has to see card-detect and SDIO card
+ * interrupts through the controller. The point is the core voltage: while
+ * the host is suspended its clock is gated and the core power domain drops
+ * its OPP vote, which for HS200 asks for the nominal voltage.
+ */
+static bool sdhci_tegra_idle_rpm_allowed(struct sdhci_host *host)
+{
+	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
+	struct sdhci_tegra *tegra_host = sdhci_pltfm_priv(pltfm_host);
+	struct mmc_host *mmc = host->mmc;
+
+	return idle_runtime_pm && tegra_pmc_core_dvfs_enabled() &&
+	       !tegra_host->enable_hwcq &&
+	       (mmc->caps & MMC_CAP_NONREMOVABLE) &&
+	       (mmc->caps2 & MMC_CAP2_NO_SDIO);
+}
+
 static int sdhci_tegra_probe(struct platform_device *pdev)
 {
 	const struct sdhci_tegra_soc_data *soc_data;
@@ -1829,6 +1862,19 @@ static int sdhci_tegra_probe(struct platform_device *pdev)
 
 	sdhci_tegra_program_stream_id(host);
 
+	/*
+	 * Drop the reference taken above, so that the MMC core's own
+	 * references (held around each request) decide when the host idles.
+	 */
+	if (sdhci_tegra_idle_rpm_allowed(host)) {
+		tegra_host->idle_rpm = true;
+		pm_runtime_set_autosuspend_delay(&pdev->dev, 250);
+		pm_runtime_use_autosuspend(&pdev->dev);
+		pm_runtime_mark_last_busy(&pdev->dev);
+		pm_runtime_put_autosuspend(&pdev->dev);
+		dev_info(&pdev->dev, "idle runtime PM enabled\n");
+	}
+
 	return 0;
 
 err_add_host:
@@ -1850,6 +1896,13 @@ static void sdhci_tegra_remove(struct platform_device *pdev)
 	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
 	struct sdhci_tegra *tegra_host = sdhci_pltfm_priv(pltfm_host);
 
+	/* take back the reference that probe dropped for idle runtime PM */
+	if (tegra_host->idle_rpm) {
+		pm_runtime_get_sync(&pdev->dev);
+		tegra_host->idle_rpm = false;
+		pm_runtime_dont_use_autosuspend(&pdev->dev);
+	}
+
 	sdhci_remove_host(host, 0);
 
 	reset_control_assert(tegra_host->rst);
@@ -1865,6 +1918,11 @@ static int sdhci_tegra_runtime_suspend(struct device *dev)
 {
 	struct sdhci_host *host = dev_get_drvdata(dev);
 	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
+	struct sdhci_tegra *tegra_host = sdhci_pltfm_priv(pltfm_host);
+
+	/* in system sleep, sdhci_suspend_host() has done this part */
+	if (tegra_host->idle_rpm && !tegra_host->in_system_pm)
+		sdhci_runtime_suspend_host(host);
 
 	clk_disable_unprepare(pltfm_host->clk);
 
@@ -1875,11 +1933,20 @@ static int sdhci_tegra_runtime_resume(struct device *dev)
 {
 	struct sdhci_host *host = dev_get_drvdata(dev);
 	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
+	struct sdhci_tegra *tegra_host = sdhci_pltfm_priv(pltfm_host);
+	int ret;
 
-	return clk_prepare_enable(pltfm_host->clk);
+	ret = clk_prepare_enable(pltfm_host->clk);
+	if (ret)
+		return ret;
+
+	if (tegra_host->idle_rpm && !tegra_host->in_system_pm)
+		sdhci_runtime_resume_host(host, 0);
+
+	return 0;
 }
 
-static int sdhci_tegra_suspend(struct device *dev)
+static int __sdhci_tegra_suspend(struct device *dev)
 {
 	struct sdhci_host *host = dev_get_drvdata(dev);
 	int ret;
@@ -1906,7 +1973,7 @@ static int sdhci_tegra_suspend(struct device *dev)
 	return mmc_gpio_set_cd_wake(host->mmc, true);
 }
 
-static int sdhci_tegra_resume(struct device *dev)
+static int __sdhci_tegra_resume(struct device *dev)
 {
 	struct sdhci_host *host = dev_get_drvdata(dev);
 	int ret;
@@ -1937,6 +2004,55 @@ suspend_host:
 	sdhci_suspend_host(host);
 disable_clk:
 	pm_runtime_force_suspend(dev);
+	return ret;
+}
+
+/*
+ * With idle runtime PM the host may be runtime suspended (sdhci state saved,
+ * clock gated) when the system goes to sleep. Bring it up first, so that the
+ * system sleep path finds it in the same state as without idle runtime PM,
+ * and let the runtime PM callbacks only gate the clock in between.
+ */
+static int sdhci_tegra_suspend(struct device *dev)
+{
+	struct sdhci_host *host = dev_get_drvdata(dev);
+	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
+	struct sdhci_tegra *tegra_host = sdhci_pltfm_priv(pltfm_host);
+	int ret;
+
+	if (tegra_host->idle_rpm) {
+		ret = pm_runtime_resume_and_get(dev);
+		if (ret)
+			return ret;
+
+		tegra_host->in_system_pm = true;
+	}
+
+	ret = __sdhci_tegra_suspend(dev);
+
+	if (ret && tegra_host->idle_rpm) {
+		tegra_host->in_system_pm = false;
+		pm_runtime_put_autosuspend(dev);
+	}
+
+	return ret;
+}
+
+static int sdhci_tegra_resume(struct device *dev)
+{
+	struct sdhci_host *host = dev_get_drvdata(dev);
+	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
+	struct sdhci_tegra *tegra_host = sdhci_pltfm_priv(pltfm_host);
+	int ret;
+
+	ret = __sdhci_tegra_resume(dev);
+
+	if (tegra_host->idle_rpm) {
+		tegra_host->in_system_pm = false;
+		pm_runtime_mark_last_busy(dev);
+		pm_runtime_put_autosuspend(dev);
+	}
+
 	return ret;
 }
 
