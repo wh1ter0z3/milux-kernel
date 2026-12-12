@@ -465,11 +465,15 @@ config IIO_ST_ACCEL_SPI_3AXIS
 config IIO_ST_SENSORHUB_ACCEL
 	tristate "STMicroelectronics LSM6DB0 sensor hub accelerometer"
 	depends on I2C
+	select CRC_ITU_T
+	select FW_LOADER
 	help
 	  Say yes here to build support for the accelerometer behind the
 	  STMicroelectronics sensor hub (an STM32 MCU running the LSM6DB0
-	  firmware) found in the Xiaomi Mi Pad 1. The driver talks to the
-	  firmware the hub already runs; it does not load firmware.
+	  firmware) found in the Xiaomi Mi Pad 1. The hub keeps its
+	  application in RAM only: the driver loads it at probe from
+	  xiaomi/mocha-sensorhub.bin, so build it as a module or put the
+	  file in the initramfs.
 
 	  To compile this driver as a module, choose M here. The module
 	  will be called st_sensorhub_accel.

@@ -12,7 +12,8 @@ maintainers:
 description:
   An STM32 MCU running ST's LSM6DB0 sensor hub firmware, which owns the
   accelerometer, gyroscope and magnetometer of the Xiaomi Mi Pad 1 and
-  answers a command protocol over I2C.
+  answers a command protocol over I2C. Its flash holds only a loader; the
+  host resets the MCU and loads the application into its RAM.
 
 properties:
   compatible:
@@ -29,11 +30,16 @@ properties:
 
   reset-gpios:
     maxItems: 1
-    description: Hub reset (NRST); held deasserted.
+    description: Hub reset (NRST), pulsed before loading the application.
 
   wakeup-gpios:
     maxItems: 1
     description: Line the host raises to wake the hub around each exchange.
+
+  firmware-name:
+    maxItems: 1
+    description: Application image for the hub.
+    default: xiaomi/mocha-sensorhub.bin
 
   mount-matrix:
     description: an optional 3x3 mounting rotation matrix.
@@ -42,6 +48,7 @@ required:
   - compatible
   - reg
   - vdd-supply
+  - reset-gpios
   - wakeup-gpios
 
 additionalProperties: false

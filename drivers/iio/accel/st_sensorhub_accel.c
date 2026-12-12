@@ -4,11 +4,17 @@
  * STM32 MCU) found in the Xiaomi Mi Pad 1 (mocha).
  *
  * The hub is an MCU that owns the inertial sensors and speaks a small command
- * protocol over I2C. This driver only talks to the hub's application
- * firmware when it is already running: it never resets the hub, never drives
- * its BOOT0 line and has no firmware download path at all (the downstream
- * driver can push lsm6db0.fw through the hub's YMODEM loader; that is left out
- * on purpose).
+ * protocol over I2C. Its flash holds only a loader: the application runs from
+ * RAM and is lost on reset or power loss, so (as the stock kernel does at every
+ * boot) the driver resets the MCU and sends the application into its RAM over
+ * the loader's YMODEM-over-I2C protocol, then starts it. Nothing is written to
+ * the MCU's flash, and its BOOT0 line is never touched (the board holds it
+ * low). If the application already answers at probe, it is left running.
+ *
+ * Loader protocol (raw I2C, no prefix): 'V' then two 1-byte reads gives its
+ * version; 'X' starts a YMODEM receive (packets written in 12-byte chunks,
+ * CRC-16/XMODEM sent as two 1-byte writes, ACK read back as one byte); 'N'
+ * runs the received application.
  *
  * Protocol (from the downstream st_sensor_hub driver, Denis Ciocca, ST):
  *  - command:  write { 0x00, opcode, args... }
@@ -24,10 +30,12 @@
 
 #include <linux/array_size.h>
 #include <linux/bits.h>
+#include <linux/crc-itu-t.h>
 #include <linux/ctype.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/err.h>
+#include <linux/firmware.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
@@ -36,6 +44,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/pm_runtime.h>
+#include <linux/property.h>
 #include <linux/regulator/consumer.h>
 #include <linux/unaligned.h>
 #include <linux/units.h>
@@ -68,11 +77,36 @@
 
 #define ST_HUB_AUTOSUSPEND_MS		2000
 
+#define ST_HUB_FW_DEFAULT		"xiaomi/mocha-sensorhub.bin"
+#define ST_HUB_FW_NAME			"lsm6db0"
+
+/* loader (YMODEM over I2C) */
+#define ST_HUB_LD_VERSION		'V'
+#define ST_HUB_LD_RECEIVE		'X'
+#define ST_HUB_LD_RUN			'N'
+#define ST_HUB_LD_SOH			0x01
+#define ST_HUB_LD_STX			0x02
+#define ST_HUB_LD_EOT			0x04
+#define ST_HUB_LD_ACK			0x06
+#define ST_HUB_LD_PAD			0x1a
+#define ST_HUB_LD_HDR			3
+#define ST_HUB_LD_BLK			128
+#define ST_HUB_LD_BLK_1K		1024
+#define ST_HUB_LD_CHUNK			12
+#define ST_HUB_LD_TRIES			10
+#define ST_HUB_LD_STEP_US		(5 * USEC_PER_MSEC)
+#define ST_HUB_RESET_US			(10 * USEC_PER_MSEC)
+#define ST_HUB_RESET_SETTLE_MS		100
+#define ST_HUB_RUN_SETTLE_MS		200
+
 static const int st_hub_accel_odr_avail[] = { 5, 15, 50, 100 };
 
 struct st_hub {
 	struct i2c_client *client;
 	struct gpio_desc *wake;
+	struct gpio_desc *reset;
+	/* the application image, kept to load it again after a power loss */
+	const struct firmware *fw;
 	/* serialises every exchange with the hub, and the wake line */
 	struct mutex lock;
 	struct iio_mount_matrix orientation;
@@ -80,6 +114,7 @@ struct st_hub {
 	unsigned int odr;
 	u32 gain;
 	int irq;
+	u8 pkt[ST_HUB_LD_HDR + ST_HUB_LD_BLK_1K];
 };
 
 static void st_hub_wake(struct st_hub *hub)
@@ -179,6 +214,176 @@ static int st_hub_query(struct st_hub *hub, const u8 *cmd, size_t len,
 	gpiod_set_value_cansleep(hub->wake, 0);
 
 	return ret;
+}
+
+static int st_hub_ld_write(struct st_hub *hub, const u8 *buf, size_t len)
+{
+	int ret;
+
+	ret = i2c_master_send(hub->client, buf, len);
+	if (ret < 0)
+		return ret;
+
+	return ret == len ? 0 : -EIO;
+}
+
+static int st_hub_ld_byte(struct st_hub *hub, u8 c)
+{
+	return st_hub_ld_write(hub, &c, 1);
+}
+
+static int st_hub_ld_read(struct st_hub *hub, u8 *c)
+{
+	int ret;
+
+	ret = i2c_master_recv(hub->client, c, 1);
+	if (ret < 0)
+		return ret;
+
+	return ret == 1 ? 0 : -EIO;
+}
+
+/* One YMODEM packet: header, payload in 12-byte writes, CRC, then its ACK. */
+static int st_hub_ld_packet(struct st_hub *hub, u8 blk, const u8 *data,
+			    size_t len, size_t size)
+{
+	u8 *pkt = hub->pkt;
+	size_t total = ST_HUB_LD_HDR + size, off, n;
+	unsigned int try;
+	u16 crc;
+	u8 ack = 0;
+	int ret = -EIO;
+
+	pkt[0] = size == ST_HUB_LD_BLK_1K ? ST_HUB_LD_STX : ST_HUB_LD_SOH;
+	pkt[1] = blk;
+	pkt[2] = 0xff - blk;
+	if (len)
+		memcpy(&pkt[ST_HUB_LD_HDR], data, len);
+	/* data blocks are padded with SUB, block 0 with zeros */
+	memset(&pkt[ST_HUB_LD_HDR + len], blk ? ST_HUB_LD_PAD : 0, size - len);
+	crc = crc_itu_t(0, &pkt[ST_HUB_LD_HDR], size);
+
+	for (try = 0; try < ST_HUB_LD_TRIES; try++) {
+		for (off = 0; off < total; off += n) {
+			n = min_t(size_t, total - off, ST_HUB_LD_CHUNK);
+			ret = st_hub_ld_write(hub, &pkt[off], n);
+			if (ret)
+				break;
+		}
+		if (!ret)
+			ret = st_hub_ld_byte(hub, crc >> 8);
+		if (!ret)
+			ret = st_hub_ld_byte(hub, crc & 0xff);
+
+		fsleep(ST_HUB_LD_STEP_US);
+		if (!ret)
+			ret = st_hub_ld_read(hub, &ack);
+		if (!ret && ack == ST_HUB_LD_ACK)
+			return 0;
+		if (!ret)
+			ret = -EIO;
+	}
+
+	dev_err(&hub->client->dev, "loader: no ACK for block %u (%d, 0x%02x)\n",
+		blk, ret, ack);
+
+	return ret;
+}
+
+static int st_hub_ld_send(struct st_hub *hub, const struct firmware *fw)
+{
+	struct device *dev = &hub->client->dev;
+	size_t off = 0, size, len;
+	unsigned int try;
+	u8 name[ST_HUB_LD_BLK];
+	u8 blk = 1, ack = 0;
+	int ret;
+
+	ret = st_hub_ld_byte(hub, ST_HUB_LD_RECEIVE);
+	if (ret)
+		return ret;
+	fsleep(ST_HUB_LD_STEP_US);
+
+	/* block 0: "name\0size" */
+	len = strscpy(name, ST_HUB_FW_NAME, sizeof(name)) + 1;
+	len += scnprintf(&name[len], sizeof(name) - len, "%zu", fw->size);
+	ret = st_hub_ld_packet(hub, 0, name, len, ST_HUB_LD_BLK);
+	if (ret)
+		return ret;
+
+	while (off < fw->size) {
+		size = fw->size - off >= ST_HUB_LD_BLK_1K ?
+		       ST_HUB_LD_BLK_1K : ST_HUB_LD_BLK;
+		len = min(size, fw->size - off);
+		ret = st_hub_ld_packet(hub, blk, &fw->data[off], len, size);
+		if (ret)
+			return ret;
+		off += len;
+		blk++;
+	}
+
+	for (try = 0; try < ST_HUB_LD_TRIES; try++) {
+		ret = st_hub_ld_byte(hub, ST_HUB_LD_EOT);
+		fsleep(ST_HUB_LD_STEP_US);
+		if (!ret)
+			ret = st_hub_ld_read(hub, &ack);
+		if (!ret && ack == ST_HUB_LD_ACK)
+			break;
+	}
+	if (try == ST_HUB_LD_TRIES) {
+		dev_err(dev, "loader: no ACK for EOT (%d, 0x%02x)\n", ret, ack);
+		return ret ?: -EIO;
+	}
+
+	/* empty block 0 ends the batch */
+	ret = st_hub_ld_packet(hub, 0, NULL, 0, ST_HUB_LD_BLK);
+	if (ret)
+		return ret;
+	fsleep(ST_HUB_LD_STEP_US);
+
+	ret = st_hub_ld_byte(hub, ST_HUB_LD_RUN);
+	if (ret)
+		return ret;
+	msleep(ST_HUB_RUN_SETTLE_MS);
+
+	dev_dbg(dev, "loader: sent %zu bytes in %u blocks\n", fw->size, blk - 1);
+
+	return 0;
+}
+
+/* Reset the MCU into its loader and start the application from RAM. */
+static int st_hub_load(struct st_hub *hub)
+{
+	struct device *dev = &hub->client->dev;
+	u8 ver[2];
+	int ret;
+
+	guard(mutex)(&hub->lock);
+
+	gpiod_set_value_cansleep(hub->wake, 0);
+	gpiod_set_value_cansleep(hub->reset, 1);
+	fsleep(ST_HUB_RESET_US);
+	gpiod_set_value_cansleep(hub->reset, 0);
+	msleep(ST_HUB_RESET_SETTLE_MS);
+
+	ret = st_hub_ld_byte(hub, ST_HUB_LD_VERSION);
+	if (ret)
+		return dev_err_probe(dev, ret, "loader does not answer\n");
+	fsleep(ST_HUB_LD_STEP_US);
+	ret = st_hub_ld_read(hub, &ver[0]);
+	if (!ret)
+		ret = st_hub_ld_read(hub, &ver[1]);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to read the loader version\n");
+
+	dev_info(dev, "loader %02x v%u.%u, loading %zu bytes\n", ver[1],
+		 ver[0] >> 4, ver[0] & 0xf, hub->fw->size);
+
+	ret = st_hub_ld_send(hub, hub->fw);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to load the application\n");
+
+	return 0;
 }
 
 static int st_hub_accel_set_odr(struct st_hub *hub, unsigned int hz)
@@ -356,19 +561,20 @@ static const struct iio_info st_hub_accel_info = {
 	.write_raw = st_hub_accel_write_raw,
 };
 
+static bool st_hub_app_running(struct st_hub *hub)
+{
+	u8 cmd = ST_HUB_GLOBAL_WAI, wai;
+
+	return !st_hub_query(hub, &cmd, 1, &wai, 1) &&
+	       wai == ST_HUB_WAI_LSM6DB0;
+}
+
 static int st_hub_identify(struct st_hub *hub)
 {
 	struct device *dev = &hub->client->dev;
 	u8 cmd[2], data[5];
 	u32 list;
 	int ret;
-
-	cmd[0] = ST_HUB_GLOBAL_WAI;
-	ret = st_hub_query(hub, cmd, 1, data, 1);
-	if (ret || data[0] != ST_HUB_WAI_LSM6DB0)
-		return dev_err_probe(dev, -ENODEV,
-				     "no Who-Am-I from the hub firmware (%d, 0x%02x): it is not running (the MCU may sit in its loader); not loading firmware\n",
-				     ret, ret ? 0 : data[0]);
 
 	cmd[0] = ST_HUB_GLOBAL_LIST;
 	ret = st_hub_query(hub, cmd, 1, data, 4);
@@ -437,10 +643,39 @@ static void st_hub_disable_action(void *data)
 		st_hub_accel_power(hub, false);
 }
 
+static void st_hub_release_fw(void *data)
+{
+	release_firmware(data);
+}
+
+/*
+ * Make sure the application runs: leave it alone if it already answers (a
+ * warm reboot keeps it), else reset the MCU and load it.
+ */
+static int st_hub_start(struct st_hub *hub)
+{
+	struct device *dev = &hub->client->dev;
+
+	if (st_hub_app_running(hub))
+		return 0;
+
+	if (!hub->fw)
+		return -ENOENT;
+
+	if (st_hub_load(hub))
+		return -EIO;
+
+	if (!st_hub_app_running(hub))
+		return dev_err_probe(dev, -EIO,
+				     "application loaded but no Who-Am-I\n");
+
+	return 0;
+}
+
 static int st_hub_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
-	struct gpio_desc *reset;
+	const char *fw_name = ST_HUB_FW_DEFAULT;
 	struct iio_dev *indio_dev;
 	struct st_hub *hub;
 	int ret;
@@ -462,17 +697,37 @@ static int st_hub_probe(struct i2c_client *client)
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to enable vdd\n");
 
-	/*
-	 * Held deasserted, never pulsed: a reset would drop the firmware the
-	 * hub is running, and this driver does not load it back.
-	 */
-	reset = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_LOW);
-	if (IS_ERR(reset))
-		return dev_err_probe(dev, PTR_ERR(reset), "failed to get reset gpio\n");
+	/* claimed deasserted: only pulsed when the application has to be loaded */
+	hub->reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_LOW);
+	if (IS_ERR(hub->reset))
+		return dev_err_probe(dev, PTR_ERR(hub->reset), "failed to get reset gpio\n");
 
 	hub->wake = devm_gpiod_get(dev, "wakeup", GPIOD_OUT_LOW);
 	if (IS_ERR(hub->wake))
 		return dev_err_probe(dev, PTR_ERR(hub->wake), "failed to get wakeup gpio\n");
+
+	device_property_read_string(dev, "firmware-name", &fw_name);
+	ret = firmware_request_nowarn(&hub->fw, fw_name, dev);
+	if (ret) {
+		hub->fw = NULL;
+	} else {
+		ret = devm_add_action_or_reset(dev, st_hub_release_fw,
+					       (void *)hub->fw);
+		if (ret)
+			return ret;
+	}
+
+	ret = st_hub_start(hub);
+	if (ret == -ENOENT) {
+		dev_warn(dev, "sensor hub app %s not found; accelerometer unavailable\n",
+			 fw_name);
+		return -ENODEV;
+	}
+	if (ret)
+		return ret;
+	if (!hub->fw)
+		dev_warn(dev, "sensor hub app %s not found; it cannot be reloaded after a power loss\n",
+			 fw_name);
 
 	ret = st_hub_identify(hub);
 	if (ret)
@@ -515,8 +770,33 @@ static int st_hub_probe(struct i2c_client *client)
 	return devm_iio_device_register(dev, indio_dev);
 }
 
-static DEFINE_RUNTIME_DEV_PM_OPS(st_hub_pm_ops, st_hub_runtime_suspend,
-				 st_hub_runtime_resume, NULL);
+static int st_hub_suspend(struct device *dev)
+{
+	return pm_runtime_force_suspend(dev);
+}
+
+static int st_hub_resume(struct device *dev)
+{
+	struct st_hub *hub = iio_priv(dev_get_drvdata(dev));
+	int ret;
+
+	/* the application is gone if the hub lost power: load it again */
+	if (hub->irq > 0)
+		disable_irq(hub->irq);
+	ret = st_hub_start(hub);
+	if (hub->irq > 0)
+		enable_irq(hub->irq);
+	if (ret)
+		dev_err(dev, "sensor hub application not running after resume (%d)\n",
+			ret);
+
+	return pm_runtime_force_resume(dev);
+}
+
+static const struct dev_pm_ops st_hub_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(st_hub_suspend, st_hub_resume)
+	RUNTIME_PM_OPS(st_hub_runtime_suspend, st_hub_runtime_resume, NULL)
+};
 
 static const struct of_device_id st_hub_of_match[] = {
 	{ .compatible = "st,lsm6db0" },
@@ -535,6 +815,7 @@ static struct i2c_driver st_hub_driver = {
 		.name = "st-sensorhub-accel",
 		.of_match_table = st_hub_of_match,
 		.pm = pm_ptr(&st_hub_pm_ops),
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.probe = st_hub_probe,
 	.id_table = st_hub_id,
