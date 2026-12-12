@@ -41,15 +41,27 @@ properties:
       - const: frameid
 
   clocks:
-    maxItems: 1
+    minItems: 1
+    items:
+      - description: VDE clock
+      - description: BSEV clock (Tegra114 and later)
+
+  clock-names:
+    minItems: 1
+    items:
+      - const: vde
+      - const: bsev
 
   resets:
-    maxItems: 2
+    minItems: 2
+    maxItems: 3
 
   reset-names:
+    minItems: 2
     items:
       - const: vde
       - const: mc
+      - const: bsev
 
   interrupts:
     maxItems: 3
