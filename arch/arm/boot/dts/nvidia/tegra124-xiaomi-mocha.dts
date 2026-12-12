@@ -2578,6 +2578,9 @@
 
 		mmc-hs200-1_8v;
 		non-removable;
+		/* eMMC only: lets the idle host runtime suspend (core DVFS) */
+		no-sdio;
+		no-sd;
 
 		vmmc-supply = <&vdd_hv_sdmmc>;
 		vqmmc-supply = <&vdd_1v8_vio>;
