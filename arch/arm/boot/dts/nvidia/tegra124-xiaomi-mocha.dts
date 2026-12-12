@@ -969,9 +969,13 @@
 		/delete-property/ reg-shift;
 		status = "okay";
 
+		/*
+		 * The +1.36 % skew suits 4 Mbaud only: at the 3 Mbaud the BCM4354 runs at, it moves the UART off
+		 * the exact PLL_P / 8.5 divider and the link breaks right after the patchram download.
+		 */
 		nvidia,adjust-baud-rates = <0 9600 100>,
 					   <9600 115200 200>,
-					   <1000000 4000000 136>;
+					   <3500000 4000000 136>;
 
 		bluetooth {
 			compatible = "brcm,bcm43540-bt";
