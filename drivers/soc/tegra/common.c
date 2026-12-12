@@ -15,6 +15,7 @@
 
 #include <soc/tegra/common.h>
 #include <soc/tegra/fuse.h>
+#include <soc/tegra/pmc.h>
 
 struct kobject *tegra_soc_kobj;
 
@@ -47,7 +48,8 @@ bool soc_is_tegra(void)
 
 static int tegra_core_dev_init_opp_state(struct device *dev)
 {
-	unsigned long rate;
+	unsigned long rate, max_rate;
+	struct dev_pm_opp *opp;
 	struct clk *clk;
 	bool rpm_enabled;
 	int err;
@@ -62,6 +64,22 @@ static int tegra_core_dev_init_opp_state(struct device *dev)
 	if (!rate) {
 		dev_err(dev, "failed to get clk rate\n");
 		return -EINVAL;
+	}
+
+	/*
+	 * The boot loader may leave a clock above the highest OPP (an unused
+	 * SDMMC sits at its 408 MHz reset rate), bring it down to the table.
+	 */
+	max_rate = ULONG_MAX;
+	opp = dev_pm_opp_find_freq_floor(dev, &max_rate);
+	if (!IS_ERR(opp)) {
+		dev_pm_opp_put(opp);
+
+		if (rate > max_rate) {
+			dev_info(dev, "clock %lu Hz above the OPP table, using %lu Hz\n",
+				 rate, max_rate);
+			rate = max_rate;
+		}
 	}
 
 	/*
@@ -97,6 +115,57 @@ static int tegra_core_dev_init_opp_state(struct device *dev)
 	return 0;
 }
 
+static void tegra_core_dev_remove_opp_table(void *data)
+{
+	dev_pm_opp_of_remove_table(data);
+}
+
+/*
+ * Tegra124: core DVFS is opt-in through the device tree and must never cost a
+ * device its probe. If the OPP table can't be set up, drop it (the device then
+ * works with the plain clock as before) and keep the nominal core voltage.
+ */
+static int tegra124_core_dev_init_opp_table(struct device *dev,
+					    struct tegra_core_opp_params *params)
+{
+	int err;
+
+	/* without core DVFS the device keeps its plain clock, as before */
+	if (!tegra_pmc_core_dvfs_enabled())
+		return -ENODEV;
+
+	err = dev_pm_opp_of_add_table(dev);
+	if (err == -ENODEV || err == -EPROBE_DEFER)
+		return err;
+	if (err) {
+		dev_err(dev, "failed to add OPP table: %d\n", err);
+		goto veto;
+	}
+
+	if (params->init_state) {
+		err = tegra_core_dev_init_opp_state(dev);
+		if (err) {
+			dev_pm_opp_of_remove_table(dev);
+			if (err == -EPROBE_DEFER)
+				return err;
+
+			goto veto;
+		}
+	}
+
+	err = devm_add_action_or_reset(dev, tegra_core_dev_remove_opp_table,
+				       dev);
+	if (err)
+		goto veto;
+
+	return 0;
+
+veto:
+	tegra_pmc_core_dvfs_veto(dev, err);
+
+	return -ENODEV;
+}
+
 /**
  * devm_tegra_core_dev_init_opp_table() - initialize OPP table
  * @dev: device for which OPP table is initialized
@@ -110,7 +179,7 @@ static int tegra_core_dev_init_opp_state(struct device *dev)
 int devm_tegra_core_dev_init_opp_table(struct device *dev,
 				       struct tegra_core_opp_params *params)
 {
-	u32 hw_version;
+	u32 hw_version[2];
 	int err;
 	/*
 	 * The clk's connection id to set is NULL and this is a NULL terminated
@@ -130,14 +199,25 @@ int devm_tegra_core_dev_init_opp_table(struct device *dev,
 	};
 
 	if (of_machine_is_compatible("nvidia,tegra20")) {
-		hw_version = BIT(tegra_sku_info.soc_process_id);
-		config.supported_hw = &hw_version;
+		hw_version[0] = BIT(tegra_sku_info.soc_process_id);
+		config.supported_hw = hw_version;
 		config.supported_hw_count = 1;
 	} else if (of_machine_is_compatible("nvidia,tegra30") ||
 		   of_machine_is_compatible("nvidia,tegra114")) {
-		hw_version = BIT(tegra_sku_info.soc_speedo_id);
-		config.supported_hw = &hw_version;
+		hw_version[0] = BIT(tegra_sku_info.soc_speedo_id);
+		config.supported_hw = hw_version;
 		config.supported_hw_count = 1;
+	} else if (of_machine_is_compatible("nvidia,tegra124") &&
+		   !of_machine_is_compatible("nvidia,tegra132")) {
+		/*
+		 * Tegra124 core DVFS limits depend on both the SoC speedo ID
+		 * and the SoC (core) process corner:
+		 * opp-supported-hw = <speedo-id-mask process-id-mask>.
+		 */
+		hw_version[0] = BIT(tegra_sku_info.soc_speedo_id);
+		hw_version[1] = BIT(tegra_sku_info.soc_process_id);
+		config.supported_hw = hw_version;
+		config.supported_hw_count = 2;
 	}
 
 	err = devm_pm_opp_set_config(dev, &config);
@@ -147,11 +227,13 @@ int devm_tegra_core_dev_init_opp_table(struct device *dev,
 	}
 
 	/*
-	 * Tegra124+ doesn't support OPP yet, return early for pre-Tegra124
-	 * case.
+	 * Tegra132+ doesn't support core OPP yet, return early for it.
 	 */
 	if (!config.supported_hw)
 		return -ENODEV;
+
+	if (config.supported_hw_count == 2)
+		return tegra124_core_dev_init_opp_table(dev, params);
 
 	/*
 	 * Older device-trees have an empty OPP table, we will get
