@@ -300,6 +300,7 @@ config SND_SOC_TEGRA_RT5671
 	depends on I2C && GPIOLIB
 	select SND_SOC_TEGRA_MACHINE_DRV
 	select SND_SOC_RT5670
+	imply SND_SOC_TFA989X
 	help
 	  Say Y or M here if you want to add support for SoC audio on Tegra
 	  boards using the RT5671 (ALC5671) codec, such as the Xiaomi Mi Pad.

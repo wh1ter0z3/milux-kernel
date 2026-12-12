@@ -313,16 +313,10 @@ static unsigned int tegra_machine_mclk_rate_cpcap(unsigned int srate)
 	return mclk;
 }
 
-static int tegra_machine_hw_params(struct snd_pcm_substream *substream,
-				   struct snd_pcm_hw_params *params)
+static int tegra_machine_set_clocks(struct snd_soc_card *card,
+				    unsigned int srate, unsigned int mclk)
 {
-	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
-	struct snd_soc_dai *codec_dai = snd_soc_rtd_to_codec(rtd, 0);
-	struct snd_soc_card *card = rtd->card;
 	struct tegra_machine *machine = snd_soc_card_get_drvdata(card);
-	unsigned int srate = params_rate(params);
-	unsigned int mclk = machine->asoc->mclk_rate(srate);
-	unsigned int clk_id = machine->asoc->mclk_id;
 	unsigned int new_baseclock;
 	int err;
 
@@ -387,6 +381,25 @@ static int tegra_machine_hw_params(struct snd_pcm_substream *substream,
 		machine->set_mclk = mclk;
 	}
 
+	return 0;
+}
+
+static int tegra_machine_hw_params(struct snd_pcm_substream *substream,
+				   struct snd_pcm_hw_params *params)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+	struct snd_soc_dai *codec_dai = snd_soc_rtd_to_codec(rtd, 0);
+	struct snd_soc_card *card = rtd->card;
+	struct tegra_machine *machine = snd_soc_card_get_drvdata(card);
+	unsigned int srate = params_rate(params);
+	unsigned int mclk = machine->asoc->mclk_rate(srate);
+	unsigned int clk_id = machine->asoc->mclk_id;
+	int err;
+
+	err = tegra_machine_set_clocks(card, srate, mclk);
+	if (err)
+		return err;
+
 	err = snd_soc_dai_set_sysclk(codec_dai, clk_id, mclk, SND_SOC_CLOCK_IN);
 	if (err < 0) {
 		dev_err(card->dev, "codec_dai clock not set: %d\n", err);
@@ -446,6 +459,51 @@ static int tegra_machine_register_codec(struct device *dev, const char *name)
 				       pdev);
 	if (err)
 		return err;
+
+	return 0;
+}
+
+/*
+ * Speaker amplifiers on a second codec interface ("nvidia,speaker-amps"):
+ * dai_link[1] becomes a codec-to-codec link from the main codec to them.
+ * Without the property the card keeps only its CPU link.
+ */
+static int tegra_machine_parse_amps(struct device *dev,
+				    struct snd_soc_card *card,
+				    struct device_node *np_codec,
+				    const char *amp_dai_name)
+{
+	struct snd_soc_dai_link *link = &card->dai_link[1];
+	struct snd_soc_dai_link_component *amps;
+	struct device_node *np;
+	int i, n, err;
+
+	n = of_count_phandle_with_args(dev->of_node, "nvidia,speaker-amps", NULL);
+	if (n <= 0) {
+		card->num_links = 1;
+		return 0;
+	}
+
+	amps = devm_kcalloc(dev, n, sizeof(*amps), GFP_KERNEL);
+	if (!amps)
+		return -ENOMEM;
+
+	for (i = 0; i < n; i++) {
+		np = of_parse_phandle(dev->of_node, "nvidia,speaker-amps", i);
+		if (!np)
+			return -EINVAL;
+
+		err = devm_add_action_or_reset(dev, tegra_machine_node_release, np);
+		if (err)
+			return err;
+
+		amps[i].of_node = np;
+		amps[i].dai_name = amp_dai_name;
+	}
+
+	link->cpus->of_node = np_codec;
+	link->codecs = amps;
+	link->num_codecs = n;
 
 	return 0;
 }
@@ -547,6 +605,13 @@ int tegra_asoc_machine_probe(struct platform_device *pdev)
 		card->dai_link->cpus->of_node = np_i2s;
 		card->dai_link->codecs->of_node = np_codec;
 		card->dai_link->platforms->of_node = np_i2s;
+
+		if (asoc->amp_dai_name) {
+			err = tegra_machine_parse_amps(dev, card, np_codec,
+						       asoc->amp_dai_name);
+			if (err)
+				return err;
+		}
 	}
 
 	if (asoc->add_common_controls) {
@@ -953,26 +1018,75 @@ SND_SOC_DAILINK_DEFS(rt5671_aif1,
 	DAILINK_COMP_ARRAY(COMP_CODEC(NULL, "rt5670-aif1")),
 	DAILINK_COMP_ARRAY(COMP_EMPTY()));
 
-static struct snd_soc_dai_link tegra_rt5671_dai = {
-	.name = "RT5671",
-	.stream_name = "RT5671 PCM",
-	.init = tegra_asoc_machine_init,
-	.dai_fmt = SND_SOC_DAIFMT_I2S |
-		   SND_SOC_DAIFMT_NB_NF |
-		   SND_SOC_DAIFMT_CBC_CFC,
-	SND_SOC_DAILINK_REG(rt5671_aif1),
+SND_SOC_DAILINK_DEFS(rt5671_aif2,
+	DAILINK_COMP_ARRAY(COMP_CPU("rt5670-aif2")),
+	DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
+static const struct snd_soc_pcm_stream tegra_rt5671_amp_params = {
+	.formats = SNDRV_PCM_FMTBIT_S16_LE,
+	.rate_min = 48000,
+	.rate_max = 48000,
+	.channels_min = 2,
+	.channels_max = 2,
+};
+
+/*
+ * The codec clocks AIF2 from its MCLK, which the CPU link otherwise only sets
+ * up for a stream. Start with MCLK at 256 x 48 kHz, the amplifier link rate.
+ * GPIO_CTRL2/3: the vendor's pin setup for the stereo speakers (undocumented
+ * RT5671 bits); the BCM4354 FM I2S into AIF4 needs it too.
+ */
+static int tegra_rt5671_amp_init(struct snd_soc_pcm_runtime *rtd)
+{
+	struct snd_soc_dai *aif2 = snd_soc_rtd_to_cpu(rtd, 0);
+	int err;
+
+	err = tegra_machine_set_clocks(rtd->card, 48000, 256 * 48000);
+	if (err)
+		return err;
+
+	snd_soc_component_write(aif2->component, 0xc1, 0x8000);
+	snd_soc_component_write(aif2->component, 0xc2, 0x0d00);
+
+	return snd_soc_dai_set_sysclk(aif2, 0, 256 * 48000, SND_SOC_CLOCK_IN);
+}
+
+static struct snd_soc_dai_link tegra_rt5671_dai[] = {
+	{
+		.name = "RT5671",
+		.stream_name = "RT5671 PCM",
+		.init = tegra_asoc_machine_init,
+		.dai_fmt = SND_SOC_DAIFMT_I2S |
+			   SND_SOC_DAIFMT_NB_NF |
+			   SND_SOC_DAIFMT_CBC_CFC,
+		SND_SOC_DAILINK_REG(rt5671_aif1),
+	},
+	{
+		/* the codec's AIF2 clocks the speaker amplifiers */
+		.name = "Speaker Amps",
+		.stream_name = "Speaker Amps",
+		.init = tegra_rt5671_amp_init,
+		.dai_fmt = SND_SOC_DAIFMT_I2S |
+			   SND_SOC_DAIFMT_NB_NF |
+			   SND_SOC_DAIFMT_CBC_CFC,
+		.c2c_params = &tegra_rt5671_amp_params,
+		.num_c2c_params = 1,
+		.ignore_suspend = 1,
+		SND_SOC_DAILINK_REG(rt5671_aif2),
+	},
 };
 
 static struct snd_soc_card snd_soc_tegra_rt5671 = {
 	.components = "codec:rt5671",
-	.dai_link = &tegra_rt5671_dai,
-	.num_links = 1,
+	.dai_link = tegra_rt5671_dai,
+	.num_links = ARRAY_SIZE(tegra_rt5671_dai),
 	.fully_routed = true,
 };
 
 static const struct tegra_asoc_data tegra_rt5671_data = {
 	.mclk_rate = tegra_machine_mclk_rate_256,
 	.card = &snd_soc_tegra_rt5671,
+	.amp_dai_name = "tfa989x-hifi",
 	.add_common_dapm_widgets = true,
 	.add_common_controls = true,
 	.add_common_snd_ops = true,
