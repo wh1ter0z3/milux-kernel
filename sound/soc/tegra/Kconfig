@@ -295,6 +295,15 @@ config SND_SOC_TEGRA_MAX98088
 	  Say Y or M here if you want to add support for SoC audio on Tegra
 	  boards using the MAX98088 codec, such as LG X3.
 
+config SND_SOC_TEGRA_RT5671
+	tristate "SoC Audio support for Tegra boards using an RT5671 codec"
+	depends on I2C && GPIOLIB
+	select SND_SOC_TEGRA_MACHINE_DRV
+	select SND_SOC_RT5670
+	help
+	  Say Y or M here if you want to add support for SoC audio on Tegra
+	  boards using the RT5671 (ALC5671) codec, such as the Xiaomi Mi Pad.
+
 config SND_SOC_TEGRA_RT5677
 	tristate "SoC Audio support for Tegra boards using a RT5677 codec"
 	depends on I2C && GPIOLIB
