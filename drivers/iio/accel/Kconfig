@@ -462,6 +462,18 @@ config IIO_ST_ACCEL_SPI_3AXIS
 	  To compile this driver as a module, choose M here. The module
 	  will be called st_accel_spi.
 
+config IIO_ST_SENSORHUB_ACCEL
+	tristate "STMicroelectronics LSM6DB0 sensor hub accelerometer"
+	depends on I2C
+	help
+	  Say yes here to build support for the accelerometer behind the
+	  STMicroelectronics sensor hub (an STM32 MCU running the LSM6DB0
+	  firmware) found in the Xiaomi Mi Pad 1. The driver talks to the
+	  firmware the hub already runs; it does not load firmware.
+
+	  To compile this driver as a module, choose M here. The module
+	  will be called st_sensorhub_accel.
+
 config IIO_KX022A
 	tristate
 	select IIO_BUFFER
