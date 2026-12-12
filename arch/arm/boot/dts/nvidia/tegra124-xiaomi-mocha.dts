@@ -1140,6 +1140,15 @@
 		rt5671: audio-codec@1c {
 			compatible = "realtek,rt5671";
 			reg = <0x1c>;
+
+			/*
+			 * Jack detection on the codec (JD1, mode 2), its IRQ output on PW2.
+			 * Main and second internal mics: differential MEMS on IN2 and IN4.
+			 */
+			realtek,jd-mode = <2>;
+			headset-gpios = <&gpio TEGRA_GPIO(W, 2) GPIO_ACTIVE_HIGH>;
+			realtek,in2-differential;
+			realtek,in4-differential;
 		};
 
 		tfa9890_r: audio-codec@34 {
@@ -3078,8 +3087,9 @@
 
 		/*
 		 * Headphones: HPOL/HPOR -> MAX97220 (U702), enabled by its SHDN line (PX1, high = on) while the
-		 * headphone path is powered. Headset mic: IN1 with MICBIAS1. Speakers: the two TFA9890s (through
-		 * their DSPs) on the codec's AIF2, linked codec to codec.
+		 * headphone path is powered. Headset mic: IN1 with MICBIAS1. Internal mics: main
+		 * on IN2, second on IN4, both biased by MICBIAS2. Speakers: the two TFA9890s
+		 * (through their DSPs) on the codec's AIF2, linked codec to codec.
 		 */
 		nvidia,audio-routing =
 			"Headphone", "HPOR",
@@ -3088,7 +3098,13 @@
 			"Speakers", "Speaker Right OUT",
 			"Headset Mic", "MICBIAS1",
 			"IN1P", "Headset Mic",
-			"IN1N", "Headset Mic";
+			"IN1N", "Headset Mic",
+			"Internal Mic 1", "MICBIAS2",
+			"IN2P", "Internal Mic 1",
+			"IN2N", "Internal Mic 1",
+			"Internal Mic 2", "MICBIAS2",
+			"IN4P", "Internal Mic 2",
+			"IN4N", "Internal Mic 2";
 
 		nvidia,i2s-controller = <&tegra_i2s0>;
 		nvidia,audio-codec = <&rt5671>;
