@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Accelerometer of the STMicroelectronics sensor hub (LSM6DB0 firmware on an
- * STM32 MCU) found in the Xiaomi Mi Pad 1 (mocha).
+ * Accelerometer, gyroscope and magnetometer of the STMicroelectronics sensor
+ * hub (LSM6DB0 firmware on an STM32 MCU) found in the Xiaomi Mi Pad 1 (mocha).
+ * Each is its own IIO device; they share the hub, whose exchanges are
+ * serialised, and each sensor runs only while it is being read.
  *
  * The hub is an MCU that owns the inertial sensors and speaks a small command
  * protocol over I2C. Its flash holds only a loader: the application runs from
@@ -22,6 +24,10 @@
  *  - a wake line is raised around every exchange; the hub pulses its
  *    interrupt line (rising edge) when it has data ready, and the host
  *    answers by reading the data-ready mask (GLOBAL_DRDY).
+ *  - sensors are addressed by index (0 accelerometer, 1 magnetometer,
+ *    2 gyroscope; the rest are virtual sensors of the hub's fusion). The
+ *    gain (SINGLE_SENSITIVITY) is in micro units of m/s^2, gauss and rad/s
+ *    per LSB, and the hub reports all of them in the Android device frame.
  *
  * Based on the GPL downstream driver:
  * Copyright 2014 STMicroelectronics Inc.
@@ -39,15 +45,17 @@
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
+#include <linux/jiffies.h>
 #include <linux/ktime.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
-#include <linux/pm_runtime.h>
+#include <linux/pm.h>
 #include <linux/property.h>
 #include <linux/regulator/consumer.h>
 #include <linux/unaligned.h>
 #include <linux/units.h>
+#include <linux/workqueue.h>
 
 #include <linux/iio/iio.h>
 
@@ -67,7 +75,12 @@
 #define ST_HUB_WAI_LSM6DB0		0x78
 
 #define ST_HUB_ACCEL_INDEX		0
-#define ST_HUB_ACCEL_PAYLOAD		6
+#define ST_HUB_MAGN_INDEX		1
+#define ST_HUB_GYRO_INDEX		2
+
+/* x, y, z as s16; the magnetometer adds its calibration accuracy */
+#define ST_HUB_AXES_PAYLOAD		6
+#define ST_HUB_MAGN_PAYLOAD		7
 
 #define ST_HUB_MAX_REPLY		8
 
@@ -75,7 +88,8 @@
 #define ST_HUB_WAKE_LOW_US		(10 * USEC_PER_MSEC)
 #define ST_HUB_WAKE_HIGH_US		(20 * USEC_PER_MSEC)
 
-#define ST_HUB_AUTOSUSPEND_MS		2000
+/* a sensor is switched off once it has not been read for this long */
+#define ST_HUB_IDLE_OFF_MS		2000
 
 #define ST_HUB_FW_DEFAULT		"xiaomi/mocha-sensorhub.bin"
 #define ST_HUB_FW_NAME			"lsm6db0"
@@ -99,7 +113,38 @@
 #define ST_HUB_RESET_SETTLE_MS		100
 #define ST_HUB_RUN_SETTLE_MS		200
 
-static const int st_hub_accel_odr_avail[] = { 5, 15, 50, 100 };
+enum st_hub_sensor_id {
+	ST_HUB_ACCEL,
+	ST_HUB_GYRO,
+	ST_HUB_MAGN,
+	ST_HUB_NUM_SENSORS
+};
+
+struct st_hub_sensor_desc {
+	const char *name;
+	const struct iio_chan_spec *channels;
+	unsigned int num_channels;
+	const int *odr_avail;
+	unsigned int num_odr;
+	u8 index;
+	u8 payload;
+};
+
+struct st_hub;
+
+struct st_hub_sensor {
+	struct iio_dev *indio_dev;
+	struct st_hub *hub;
+	const struct st_hub_sensor_desc *desc;
+	/* switches the sensor off once it is left idle */
+	struct delayed_work off_work;
+	/* protects on, enabled_at and odr; held across a whole read */
+	struct mutex lock;
+	ktime_t enabled_at;
+	unsigned int odr;
+	u32 gain;
+	bool on;
+};
 
 struct st_hub {
 	struct i2c_client *client;
@@ -110,9 +155,7 @@ struct st_hub {
 	/* serialises every exchange with the hub, and the wake line */
 	struct mutex lock;
 	struct iio_mount_matrix orientation;
-	ktime_t enabled_at;
-	unsigned int odr;
-	u32 gain;
+	struct st_hub_sensor *sensors[ST_HUB_NUM_SENSORS];
 	int irq;
 	u8 pkt[ST_HUB_LD_HDR + ST_HUB_LD_BLK_1K];
 };
@@ -386,21 +429,48 @@ static int st_hub_load(struct st_hub *hub)
 	return 0;
 }
 
-static int st_hub_accel_set_odr(struct st_hub *hub, unsigned int hz)
+static int st_hub_sensor_set_odr(struct st_hub_sensor *s, unsigned int hz)
 {
 	unsigned int ms = MSEC_PER_SEC / hz;
-	u8 cmd[] = { ST_HUB_SINGLE_SAMPL_FREQ, ST_HUB_ACCEL_INDEX,
+	u8 cmd[] = { ST_HUB_SINGLE_SAMPL_FREQ, s->desc->index,
 		     ms & 0xff, (ms >> 8) & 0xff };
 
-	return st_hub_send(hub, cmd, sizeof(cmd));
+	return st_hub_send(s->hub, cmd, sizeof(cmd));
 }
 
-static int st_hub_accel_power(struct st_hub *hub, bool on)
+static int st_hub_sensor_power(struct st_hub_sensor *s, bool on)
 {
 	u8 cmd[] = { on ? ST_HUB_SINGLE_ENABLE : ST_HUB_SINGLE_DISABLE,
-		     ST_HUB_ACCEL_INDEX };
+		     s->desc->index };
 
-	return st_hub_send(hub, cmd, sizeof(cmd));
+	return st_hub_send(s->hub, cmd, sizeof(cmd));
+}
+
+/* Switch the sensor off; with its lock held. */
+static void st_hub_sensor_off(struct st_hub_sensor *s)
+{
+	if (!s->on)
+		return;
+
+	/* a hub that does not answer has lost the sensor's state anyway */
+	if (st_hub_sensor_power(s, false))
+		dev_dbg(&s->hub->client->dev, "%s: failed to switch off\n",
+			s->desc->name);
+	s->on = false;
+}
+
+static void st_hub_sensor_off_work(struct work_struct *work)
+{
+	struct st_hub_sensor *s = container_of(to_delayed_work(work),
+					       struct st_hub_sensor, off_work);
+
+	guard(mutex)(&s->lock);
+
+	/* read again meanwhile: the read queued a later run */
+	if (delayed_work_pending(&s->off_work))
+		return;
+
+	st_hub_sensor_off(s);
 }
 
 static irqreturn_t st_hub_irq_thread(int irq, void *private)
@@ -422,28 +492,37 @@ static irqreturn_t st_hub_irq_thread(int irq, void *private)
 	return IRQ_HANDLED;
 }
 
-static int st_hub_accel_read_axis(struct st_hub *hub, unsigned int axis,
-				  int *val)
+static int st_hub_sensor_read_axis(struct st_hub_sensor *s, unsigned int axis,
+				   int *val)
 {
-	u8 cmd[] = { ST_HUB_SINGLE_READ, ST_HUB_ACCEL_INDEX };
-	struct device *dev = &hub->client->dev;
-	u8 data[ST_HUB_ACCEL_PAYLOAD];
+	u8 cmd[] = { ST_HUB_SINGLE_READ, s->desc->index };
+	u8 data[ST_HUB_MAX_REPLY];
 	s64 settle_us;
 	int ret;
 
-	ret = pm_runtime_resume_and_get(dev);
-	if (ret)
-		return ret;
+	guard(mutex)(&s->lock);
+
+	if (!s->on) {
+		ret = st_hub_sensor_set_odr(s, s->odr);
+		if (!ret)
+			ret = st_hub_sensor_power(s, true);
+		if (ret)
+			return ret;
+		s->on = true;
+		s->enabled_at = ktime_get();
+	}
 
 	/* downstream waits two sample periods after enabling */
-	settle_us = 2 * USEC_PER_SEC / hub->odr -
-		    ktime_us_delta(ktime_get(), hub->enabled_at);
+	settle_us = 2 * USEC_PER_SEC / s->odr -
+		    ktime_us_delta(ktime_get(), s->enabled_at);
 	if (settle_us > 0)
 		fsleep(settle_us);
 
-	ret = st_hub_query(hub, cmd, sizeof(cmd), data, sizeof(data));
+	ret = st_hub_query(s->hub, cmd, sizeof(cmd), data, s->desc->payload);
 
-	pm_runtime_put_autosuspend(dev);
+	/* (re)arm the switch-off while still holding the lock */
+	mod_delayed_work(system_power_efficient_wq, &s->off_work,
+			 msecs_to_jiffies(ST_HUB_IDLE_OFF_MS));
 
 	if (ret)
 		return ret;
@@ -453,80 +532,83 @@ static int st_hub_accel_read_axis(struct st_hub *hub, unsigned int axis,
 	return IIO_VAL_INT;
 }
 
-static int st_hub_accel_read_raw(struct iio_dev *indio_dev,
-				 struct iio_chan_spec const *chan,
-				 int *val, int *val2, long mask)
+static int st_hub_read_raw(struct iio_dev *indio_dev,
+			   struct iio_chan_spec const *chan,
+			   int *val, int *val2, long mask)
 {
-	struct st_hub *hub = iio_priv(indio_dev);
+	struct st_hub_sensor *s = iio_priv(indio_dev);
 
 	switch (mask) {
 	case IIO_CHAN_INFO_RAW:
-		return st_hub_accel_read_axis(hub, chan->address, val);
+		return st_hub_sensor_read_axis(s, chan->address, val);
 	case IIO_CHAN_INFO_SCALE:
-		/* the hub reports micro m/s^2 per LSB */
-		*val = hub->gain / MICRO;
-		*val2 = hub->gain % MICRO;
+		/* the hub reports micro m/s^2, gauss or rad/s per LSB */
+		*val = s->gain / MICRO;
+		*val2 = s->gain % MICRO;
 		return IIO_VAL_INT_PLUS_MICRO;
 	case IIO_CHAN_INFO_SAMP_FREQ:
-		*val = hub->odr;
+		*val = s->odr;
 		return IIO_VAL_INT;
 	default:
 		return -EINVAL;
 	}
 }
 
-static int st_hub_accel_read_avail(struct iio_dev *indio_dev,
-				   struct iio_chan_spec const *chan,
-				   const int **vals, int *type, int *length,
-				   long mask)
+static int st_hub_read_avail(struct iio_dev *indio_dev,
+			     struct iio_chan_spec const *chan,
+			     const int **vals, int *type, int *length,
+			     long mask)
 {
+	struct st_hub_sensor *s = iio_priv(indio_dev);
+
 	switch (mask) {
 	case IIO_CHAN_INFO_SAMP_FREQ:
-		*vals = st_hub_accel_odr_avail;
+		*vals = s->desc->odr_avail;
 		*type = IIO_VAL_INT;
-		*length = ARRAY_SIZE(st_hub_accel_odr_avail);
+		*length = s->desc->num_odr;
 		return IIO_AVAIL_LIST;
 	default:
 		return -EINVAL;
 	}
 }
 
-static int st_hub_accel_write_raw(struct iio_dev *indio_dev,
-				  struct iio_chan_spec const *chan,
-				  int val, int val2, long mask)
+static int st_hub_write_raw(struct iio_dev *indio_dev,
+			    struct iio_chan_spec const *chan,
+			    int val, int val2, long mask)
 {
-	struct st_hub *hub = iio_priv(indio_dev);
-	struct device *dev = &hub->client->dev;
+	struct st_hub_sensor *s = iio_priv(indio_dev);
 	unsigned int i;
-	int ret = 0;
+	int ret;
 
 	if (mask != IIO_CHAN_INFO_SAMP_FREQ)
 		return -EINVAL;
 
-	for (i = 0; i < ARRAY_SIZE(st_hub_accel_odr_avail); i++)
-		if (val == st_hub_accel_odr_avail[i] && !val2)
+	for (i = 0; i < s->desc->num_odr; i++)
+		if (val == s->desc->odr_avail[i] && !val2)
 			break;
-	if (i == ARRAY_SIZE(st_hub_accel_odr_avail))
+	if (i == s->desc->num_odr)
 		return -EINVAL;
 
-	/* applied now if the sensor runs, else on the next enable */
-	if (pm_runtime_get_if_active(dev) > 0) {
-		ret = st_hub_accel_set_odr(hub, val);
-		pm_runtime_put_autosuspend(dev);
-	}
-	if (!ret)
-		hub->odr = val;
+	guard(mutex)(&s->lock);
 
-	return ret;
+	/* applied now if the sensor runs, else on the next enable */
+	if (s->on) {
+		ret = st_hub_sensor_set_odr(s, val);
+		if (ret)
+			return ret;
+	}
+	s->odr = val;
+
+	return 0;
 }
 
 static const struct iio_mount_matrix *
 st_hub_get_mount_matrix(const struct iio_dev *indio_dev,
 			const struct iio_chan_spec *chan)
 {
-	struct st_hub *hub = iio_priv(indio_dev);
+	struct st_hub_sensor *s = iio_priv(indio_dev);
 
-	return &hub->orientation;
+	return &s->hub->orientation;
 }
 
 static const struct iio_chan_spec_ext_info st_hub_ext_info[] = {
@@ -534,9 +616,9 @@ static const struct iio_chan_spec_ext_info st_hub_ext_info[] = {
 	{ }
 };
 
-#define ST_HUB_ACCEL_CHANNEL(axis, idx)					\
+#define ST_HUB_CHANNEL(_type, axis, idx, _ext_info)			\
 {									\
-	.type = IIO_ACCEL,						\
+	.type = _type,							\
 	.modified = 1,							\
 	.channel2 = IIO_MOD_##axis,					\
 	.address = idx,							\
@@ -545,20 +627,73 @@ static const struct iio_chan_spec_ext_info st_hub_ext_info[] = {
 	.info_mask_shared_by_all = BIT(IIO_CHAN_INFO_SAMP_FREQ),	\
 	.info_mask_shared_by_all_available =				\
 		BIT(IIO_CHAN_INFO_SAMP_FREQ),				\
-	.ext_info = st_hub_ext_info,					\
+	.ext_info = _ext_info,						\
 	.scan_index = -1,						\
 }
 
+/*
+ * The mount matrix of the device tree is the accelerometer's alone: the hub
+ * reports specific force (+1 g on the axis pointing up) where iio-sensor-proxy
+ * wants the gravity vector, so it is a sign flip of every axis rather than a
+ * rotation. Angular rate and magnetic field come in the Android device frame,
+ * which is the board's own, so they carry no matrix (identity).
+ */
 static const struct iio_chan_spec st_hub_accel_channels[] = {
-	ST_HUB_ACCEL_CHANNEL(X, 0),
-	ST_HUB_ACCEL_CHANNEL(Y, 1),
-	ST_HUB_ACCEL_CHANNEL(Z, 2),
+	ST_HUB_CHANNEL(IIO_ACCEL, X, 0, st_hub_ext_info),
+	ST_HUB_CHANNEL(IIO_ACCEL, Y, 1, st_hub_ext_info),
+	ST_HUB_CHANNEL(IIO_ACCEL, Z, 2, st_hub_ext_info),
 };
 
-static const struct iio_info st_hub_accel_info = {
-	.read_raw = st_hub_accel_read_raw,
-	.read_avail = st_hub_accel_read_avail,
-	.write_raw = st_hub_accel_write_raw,
+static const struct iio_chan_spec st_hub_gyro_channels[] = {
+	ST_HUB_CHANNEL(IIO_ANGL_VEL, X, 0, NULL),
+	ST_HUB_CHANNEL(IIO_ANGL_VEL, Y, 1, NULL),
+	ST_HUB_CHANNEL(IIO_ANGL_VEL, Z, 2, NULL),
+};
+
+static const struct iio_chan_spec st_hub_magn_channels[] = {
+	ST_HUB_CHANNEL(IIO_MAGN, X, 0, NULL),
+	ST_HUB_CHANNEL(IIO_MAGN, Y, 1, NULL),
+	ST_HUB_CHANNEL(IIO_MAGN, Z, 2, NULL),
+};
+
+static const int st_hub_accel_odr_avail[] = { 5, 15, 50, 100 };
+static const int st_hub_gyro_odr_avail[] = { 5, 15, 50, 200 };
+static const int st_hub_magn_odr_avail[] = { 5, 15, 50, 100 };
+
+static const struct st_hub_sensor_desc st_hub_sensor_descs[] = {
+	[ST_HUB_ACCEL] = {
+		.name = "lsm6db0_accel",
+		.channels = st_hub_accel_channels,
+		.num_channels = ARRAY_SIZE(st_hub_accel_channels),
+		.odr_avail = st_hub_accel_odr_avail,
+		.num_odr = ARRAY_SIZE(st_hub_accel_odr_avail),
+		.index = ST_HUB_ACCEL_INDEX,
+		.payload = ST_HUB_AXES_PAYLOAD,
+	},
+	[ST_HUB_GYRO] = {
+		.name = "lsm6db0_gyro",
+		.channels = st_hub_gyro_channels,
+		.num_channels = ARRAY_SIZE(st_hub_gyro_channels),
+		.odr_avail = st_hub_gyro_odr_avail,
+		.num_odr = ARRAY_SIZE(st_hub_gyro_odr_avail),
+		.index = ST_HUB_GYRO_INDEX,
+		.payload = ST_HUB_AXES_PAYLOAD,
+	},
+	[ST_HUB_MAGN] = {
+		.name = "lsm6db0_magn",
+		.channels = st_hub_magn_channels,
+		.num_channels = ARRAY_SIZE(st_hub_magn_channels),
+		.odr_avail = st_hub_magn_odr_avail,
+		.num_odr = ARRAY_SIZE(st_hub_magn_odr_avail),
+		.index = ST_HUB_MAGN_INDEX,
+		.payload = ST_HUB_MAGN_PAYLOAD,
+	},
+};
+
+static const struct iio_info st_hub_info = {
+	.read_raw = st_hub_read_raw,
+	.read_avail = st_hub_read_avail,
+	.write_raw = st_hub_write_raw,
 };
 
 static bool st_hub_app_running(struct st_hub *hub)
@@ -569,78 +704,134 @@ static bool st_hub_app_running(struct st_hub *hub)
 	       wai == ST_HUB_WAI_LSM6DB0;
 }
 
-static int st_hub_identify(struct st_hub *hub)
+static int st_hub_identify(struct st_hub *hub, u32 *list)
 {
 	struct device *dev = &hub->client->dev;
-	u8 cmd[2], data[5];
-	u32 list;
+	u8 cmd, data[5];
 	int ret;
 
-	cmd[0] = ST_HUB_GLOBAL_LIST;
-	ret = st_hub_query(hub, cmd, 1, data, 4);
+	cmd = ST_HUB_GLOBAL_LIST;
+	ret = st_hub_query(hub, &cmd, 1, data, 4);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to read the sensor list\n");
 
-	list = get_unaligned_le32(data);
-	if (!(list & BIT(ST_HUB_ACCEL_INDEX)))
-		return dev_err_probe(dev, -ENODEV,
-				     "hub has no accelerometer (list 0x%08x)\n",
-				     list);
+	*list = get_unaligned_le32(data);
 
-	cmd[0] = ST_HUB_SINGLE_SENSITIVITY;
-	cmd[1] = ST_HUB_ACCEL_INDEX;
-	ret = st_hub_query(hub, cmd, 2, data, 4);
-	if (ret)
-		return dev_err_probe(dev, ret, "failed to read the accelerometer gain\n");
-
-	hub->gain = get_unaligned_le32(data);
-	if (!hub->gain)
-		return dev_err_probe(dev, -EINVAL, "accelerometer gain is zero\n");
-
-	cmd[0] = ST_HUB_GLOBAL_FIRMWARE_VERSION;
-	ret = st_hub_query(hub, cmd, 1, data, 5);
+	cmd = ST_HUB_GLOBAL_FIRMWARE_VERSION;
+	ret = st_hub_query(hub, &cmd, 1, data, 5);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to read the firmware version\n");
 
-	dev_info(dev, "firmware %c%c%u.%u.%u, sensors 0x%08x, accel gain %u\n",
+	dev_info(dev, "firmware %c%c%u.%u.%u, sensors 0x%08x\n",
 		 isprint(data[0]) ? data[0] : '?',
 		 isprint(data[1]) ? data[1] : '?',
-		 data[2], data[3], data[4], list, hub->gain);
+		 data[2], data[3], data[4], *list);
 
 	return 0;
 }
 
-static int st_hub_runtime_suspend(struct device *dev)
+static int st_hub_read_gain(struct st_hub *hub, u8 index, u32 *gain)
 {
-	struct st_hub *hub = iio_priv(dev_get_drvdata(dev));
-
-	return st_hub_accel_power(hub, false);
-}
-
-static int st_hub_runtime_resume(struct device *dev)
-{
-	struct st_hub *hub = iio_priv(dev_get_drvdata(dev));
+	u8 cmd[] = { ST_HUB_SINGLE_SENSITIVITY, index };
+	u8 data[4];
 	int ret;
 
-	ret = st_hub_accel_set_odr(hub, hub->odr);
+	ret = st_hub_query(hub, cmd, sizeof(cmd), data, sizeof(data));
 	if (ret)
 		return ret;
 
-	ret = st_hub_accel_power(hub, true);
-	if (ret)
-		return ret;
+	*gain = get_unaligned_le32(data);
 
-	hub->enabled_at = ktime_get();
-
-	return 0;
+	return *gain ? 0 : -EINVAL;
 }
 
-static void st_hub_disable_action(void *data)
+/*
+ * Set up one sensor: NULL if the hub does not have it (the accelerometer is
+ * required), else switched off and ready to be registered.
+ */
+static struct st_hub_sensor *st_hub_sensor_init(struct st_hub *hub,
+						enum st_hub_sensor_id id,
+						u32 list)
 {
-	struct st_hub *hub = data;
+	const struct st_hub_sensor_desc *desc = &st_hub_sensor_descs[id];
+	struct device *dev = &hub->client->dev;
+	struct iio_dev *indio_dev;
+	struct st_hub_sensor *s;
+	u32 gain;
+	int ret;
 
-	if (!pm_runtime_status_suspended(&hub->client->dev))
-		st_hub_accel_power(hub, false);
+	if (!(list & BIT(desc->index))) {
+		if (id == ST_HUB_ACCEL)
+			return ERR_PTR(dev_err_probe(dev, -ENODEV,
+						     "hub has no accelerometer\n"));
+		dev_info(dev, "hub has no sensor %u, %s left out\n",
+			 desc->index, desc->name);
+		return NULL;
+	}
+
+	ret = st_hub_read_gain(hub, desc->index, &gain);
+	if (ret) {
+		if (id == ST_HUB_ACCEL)
+			return ERR_PTR(dev_err_probe(dev, ret,
+						     "no accelerometer gain\n"));
+		dev_warn(dev, "no gain for sensor %u (%d), %s left out\n",
+			 desc->index, ret, desc->name);
+		return NULL;
+	}
+
+	indio_dev = devm_iio_device_alloc(dev, sizeof(*s));
+	if (!indio_dev)
+		return ERR_PTR(-ENOMEM);
+
+	s = iio_priv(indio_dev);
+	s->indio_dev = indio_dev;
+	s->hub = hub;
+	s->desc = desc;
+	s->gain = gain;
+	s->odr = desc->odr_avail[1];
+	INIT_DELAYED_WORK(&s->off_work, st_hub_sensor_off_work);
+
+	ret = devm_mutex_init(dev, &s->lock);
+	if (ret)
+		return ERR_PTR(ret);
+
+	/* an earlier kernel may have left the sensor running */
+	ret = st_hub_sensor_power(s, false);
+	if (ret)
+		return ERR_PTR(dev_err_probe(dev, ret, "failed to stop %s\n",
+					     desc->name));
+
+	indio_dev->name = desc->name;
+	indio_dev->info = &st_hub_info;
+	indio_dev->modes = INDIO_DIRECT_MODE;
+	indio_dev->channels = desc->channels;
+	indio_dev->num_channels = desc->num_channels;
+
+	dev_dbg(dev, "%s: sensor %u, gain %u\n", desc->name, desc->index, gain);
+
+	return s;
+}
+
+/* Stop the idle timers and switch every sensor off. */
+static void st_hub_sensors_off(struct st_hub *hub)
+{
+	struct st_hub_sensor *s;
+	unsigned int i;
+
+	for (i = 0; i < ST_HUB_NUM_SENSORS; i++) {
+		s = hub->sensors[i];
+		if (!s)
+			continue;
+
+		cancel_delayed_work_sync(&s->off_work);
+		scoped_guard(mutex, &s->lock)
+			st_hub_sensor_off(s);
+	}
+}
+
+static void st_hub_sensors_off_action(void *data)
+{
+	st_hub_sensors_off(data);
 }
 
 static void st_hub_release_fw(void *data)
@@ -676,18 +867,18 @@ static int st_hub_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
 	const char *fw_name = ST_HUB_FW_DEFAULT;
-	struct iio_dev *indio_dev;
+	struct st_hub_sensor *s;
 	struct st_hub *hub;
+	unsigned int i;
+	u32 list;
 	int ret;
 
-	indio_dev = devm_iio_device_alloc(dev, sizeof(*hub));
-	if (!indio_dev)
+	hub = devm_kzalloc(dev, sizeof(*hub), GFP_KERNEL);
+	if (!hub)
 		return -ENOMEM;
 
-	hub = iio_priv(indio_dev);
 	hub->client = client;
-	hub->odr = st_hub_accel_odr_avail[1];
-	i2c_set_clientdata(client, indio_dev);
+	i2c_set_clientdata(client, hub);
 
 	ret = devm_mutex_init(dev, &hub->lock);
 	if (ret)
@@ -719,7 +910,7 @@ static int st_hub_probe(struct i2c_client *client)
 
 	ret = st_hub_start(hub);
 	if (ret == -ENOENT) {
-		dev_warn(dev, "sensor hub app %s not found; accelerometer unavailable\n",
+		dev_warn(dev, "sensor hub app %s not found; sensors unavailable\n",
 			 fw_name);
 		return -ENODEV;
 	}
@@ -729,18 +920,20 @@ static int st_hub_probe(struct i2c_client *client)
 		dev_warn(dev, "sensor hub app %s not found; it cannot be reloaded after a power loss\n",
 			 fw_name);
 
-	ret = st_hub_identify(hub);
+	ret = st_hub_identify(hub, &list);
 	if (ret)
 		return ret;
-
-	/* an earlier kernel may have left the accelerometer running */
-	ret = st_hub_accel_power(hub, false);
-	if (ret)
-		return dev_err_probe(dev, ret, "failed to stop the accelerometer\n");
 
 	ret = iio_read_mount_matrix(dev, &hub->orientation);
 	if (ret)
 		return ret;
+
+	for (i = 0; i < ST_HUB_NUM_SENSORS; i++) {
+		s = st_hub_sensor_init(hub, i, list);
+		if (IS_ERR(s))
+			return PTR_ERR(s);
+		hub->sensors[i] = s;
+	}
 
 	if (client->irq > 0) {
 		ret = devm_request_threaded_irq(dev, client->irq, NULL,
@@ -751,36 +944,41 @@ static int st_hub_probe(struct i2c_client *client)
 		hub->irq = client->irq;
 	}
 
-	pm_runtime_set_autosuspend_delay(dev, ST_HUB_AUTOSUSPEND_MS);
-	pm_runtime_use_autosuspend(dev);
-	ret = devm_pm_runtime_enable(dev);
+	/* switches the sensors off again once their IIO devices are gone */
+	ret = devm_add_action_or_reset(dev, st_hub_sensors_off_action, hub);
 	if (ret)
 		return ret;
 
-	ret = devm_add_action_or_reset(dev, st_hub_disable_action, hub);
-	if (ret)
-		return ret;
+	for (i = 0; i < ST_HUB_NUM_SENSORS; i++) {
+		s = hub->sensors[i];
+		if (!s)
+			continue;
 
-	indio_dev->name = "lsm6db0_accel";
-	indio_dev->info = &st_hub_accel_info;
-	indio_dev->modes = INDIO_DIRECT_MODE;
-	indio_dev->channels = st_hub_accel_channels;
-	indio_dev->num_channels = ARRAY_SIZE(st_hub_accel_channels);
+		ret = devm_iio_device_register(dev, s->indio_dev);
+		if (ret)
+			return dev_err_probe(dev, ret, "failed to register %s\n",
+					     s->desc->name);
+	}
 
-	return devm_iio_device_register(dev, indio_dev);
+	return 0;
 }
 
 static int st_hub_suspend(struct device *dev)
 {
-	return pm_runtime_force_suspend(dev);
+	st_hub_sensors_off(dev_get_drvdata(dev));
+
+	return 0;
 }
 
 static int st_hub_resume(struct device *dev)
 {
-	struct st_hub *hub = iio_priv(dev_get_drvdata(dev));
+	struct st_hub *hub = dev_get_drvdata(dev);
 	int ret;
 
-	/* the application is gone if the hub lost power: load it again */
+	/*
+	 * The application is gone if the hub lost power: load it again. The
+	 * sensors are off and switched on again by their next read.
+	 */
 	if (hub->irq > 0)
 		disable_irq(hub->irq);
 	ret = st_hub_start(hub);
@@ -790,13 +988,10 @@ static int st_hub_resume(struct device *dev)
 		dev_err(dev, "sensor hub application not running after resume (%d)\n",
 			ret);
 
-	return pm_runtime_force_resume(dev);
+	return 0;
 }
 
-static const struct dev_pm_ops st_hub_pm_ops = {
-	SYSTEM_SLEEP_PM_OPS(st_hub_suspend, st_hub_resume)
-	RUNTIME_PM_OPS(st_hub_runtime_suspend, st_hub_runtime_resume, NULL)
-};
+static DEFINE_SIMPLE_DEV_PM_OPS(st_hub_pm_ops, st_hub_suspend, st_hub_resume);
 
 static const struct of_device_id st_hub_of_match[] = {
 	{ .compatible = "st,lsm6db0" },
@@ -814,7 +1009,7 @@ static struct i2c_driver st_hub_driver = {
 	.driver = {
 		.name = "st-sensorhub-accel",
 		.of_match_table = st_hub_of_match,
-		.pm = pm_ptr(&st_hub_pm_ops),
+		.pm = pm_sleep_ptr(&st_hub_pm_ops),
 		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.probe = st_hub_probe,
@@ -822,5 +1017,5 @@ static struct i2c_driver st_hub_driver = {
 };
 module_i2c_driver(st_hub_driver);
 
-MODULE_DESCRIPTION("STMicroelectronics LSM6DB0 sensor hub accelerometer");
+MODULE_DESCRIPTION("STMicroelectronics LSM6DB0 sensor hub accel, gyro and magnetometer");
 MODULE_LICENSE("GPL");
