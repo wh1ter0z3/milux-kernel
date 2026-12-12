@@ -625,7 +625,7 @@ int tegra_asoc_machine_probe(struct platform_device *pdev)
 		card->num_dapm_widgets = ARRAY_SIZE(tegra_machine_dapm_widgets);
 	}
 
-	if (asoc->add_common_snd_ops)
+	if (asoc->add_common_snd_ops && !card->dai_link->ops)
 		card->dai_link->ops = &tegra_machine_snd_ops;
 
 	if (!card->owner)
@@ -1096,11 +1096,28 @@ static int tegra_rt5671_amp_init(struct snd_soc_pcm_runtime *rtd)
 	return snd_soc_dai_set_sysclk(aif2, 0, 256 * 48000, SND_SOC_CLOCK_IN);
 }
 
+/*
+ * The codec clocks AIF1 and the AIF2 speaker link from one system clock, and
+ * the speaker link runs at 48 kHz: keep the CPU stream at 48 kHz as well, so
+ * 44.1 kHz streams are resampled in userspace instead of silencing the speakers.
+ */
+static int tegra_rt5671_startup(struct snd_pcm_substream *substream)
+{
+	return snd_pcm_hw_constraint_single(substream->runtime,
+					    SNDRV_PCM_HW_PARAM_RATE, 48000);
+}
+
+static const struct snd_soc_ops tegra_rt5671_ops = {
+	.startup = tegra_rt5671_startup,
+	.hw_params = tegra_machine_hw_params,
+};
+
 static struct snd_soc_dai_link tegra_rt5671_dai[] = {
 	{
 		.name = "RT5671",
 		.stream_name = "RT5671 PCM",
 		.init = tegra_rt5671_init,
+		.ops = &tegra_rt5671_ops,
 		.dai_fmt = SND_SOC_DAIFMT_I2S |
 			   SND_SOC_DAIFMT_NB_NF |
 			   SND_SOC_DAIFMT_CBC_CFC,
