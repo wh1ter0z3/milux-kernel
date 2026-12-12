@@ -1567,6 +1567,7 @@ static void bcm_serdev_remove(struct serdev_device *serdev)
 #ifdef CONFIG_OF
 static struct bcm_device_data bcm4354_device_data = {
 	.no_early_set_baudrate = true,
+	.drive_rts_on_open = true,
 };
 
 static struct bcm_device_data bcm43438_device_data = {
