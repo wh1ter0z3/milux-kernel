@@ -6,6 +6,7 @@
 #include <linux/clk.h>
 #include <linux/export.h>
 #include <linux/gpio/consumer.h>
+#include <linux/input.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -1030,11 +1031,55 @@ static const struct snd_soc_pcm_stream tegra_rt5671_amp_params = {
 	.channels_max = 2,
 };
 
+static struct snd_soc_jack tegra_rt5671_headset_jack;
+
+/*
+ * The codec detects the headset itself (IRQ on its GPIO1). The jack is only
+ * reported, with no DAPM pins: the FM radio uses the headphone cable as its
+ * antenna and may still play on the speakers, so userspace picks the output.
+ */
+static int tegra_rt5671_init(struct snd_soc_pcm_runtime *rtd)
+{
+	struct snd_soc_component *codec = snd_soc_rtd_to_codec(rtd, 0)->component;
+	struct snd_soc_jack *jack = &tegra_rt5671_headset_jack;
+	int err;
+
+	err = tegra_asoc_machine_init(rtd);
+	if (err)
+		return err;
+
+	err = snd_soc_card_jack_new_pins(rtd->card, "Headset",
+					 SND_JACK_HEADSET | SND_JACK_BTN_0 |
+					 SND_JACK_BTN_1 | SND_JACK_BTN_2,
+					 jack, NULL, 0);
+	if (err)
+		return err;
+
+	err = snd_jack_add_new_kctl(jack->jack, "Headphone", SND_JACK_HEADPHONE);
+	if (err)
+		return err;
+
+	err = snd_jack_add_new_kctl(jack->jack, "Headset Mic", SND_JACK_MICROPHONE);
+	if (err)
+		return err;
+
+	snd_jack_set_key(jack->jack, SND_JACK_BTN_0, KEY_PLAYPAUSE);
+	snd_jack_set_key(jack->jack, SND_JACK_BTN_1, KEY_VOLUMEUP);
+	snd_jack_set_key(jack->jack, SND_JACK_BTN_2, KEY_VOLUMEDOWN);
+
+	err = snd_soc_component_set_jack(codec, jack, NULL);
+	if (err)
+		dev_warn(rtd->dev, "no headset detection: %d\n", err);
+
+	return 0;
+}
+
 /*
  * The codec clocks AIF2 from its MCLK, which the CPU link otherwise only sets
  * up for a stream. Start with MCLK at 256 x 48 kHz, the amplifier link rate.
  * GPIO_CTRL2/3: the vendor's pin setup for the stereo speakers (undocumented
- * RT5671 bits); the BCM4354 FM I2S into AIF4 needs it too.
+ * RT5671 bits); the BCM4354 FM I2S into AIF4 needs it too. GPIO_CTRL2 also
+ * holds the codec IRQ pin direction, which the codec driver sets up.
  */
 static int tegra_rt5671_amp_init(struct snd_soc_pcm_runtime *rtd)
 {
@@ -1045,7 +1090,7 @@ static int tegra_rt5671_amp_init(struct snd_soc_pcm_runtime *rtd)
 	if (err)
 		return err;
 
-	snd_soc_component_write(aif2->component, 0xc1, 0x8000);
+	snd_soc_component_update_bits(aif2->component, 0xc1, 0x8000, 0x8000);
 	snd_soc_component_write(aif2->component, 0xc2, 0x0d00);
 
 	return snd_soc_dai_set_sysclk(aif2, 0, 256 * 48000, SND_SOC_CLOCK_IN);
@@ -1055,7 +1100,7 @@ static struct snd_soc_dai_link tegra_rt5671_dai[] = {
 	{
 		.name = "RT5671",
 		.stream_name = "RT5671 PCM",
-		.init = tegra_asoc_machine_init,
+		.init = tegra_rt5671_init,
 		.dai_fmt = SND_SOC_DAIFMT_I2S |
 			   SND_SOC_DAIFMT_NB_NF |
 			   SND_SOC_DAIFMT_CBC_CFC,
