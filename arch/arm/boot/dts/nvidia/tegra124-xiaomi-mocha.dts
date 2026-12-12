@@ -1495,7 +1495,10 @@
 					vdd_core: smps7 {
 						regulator-name = "vdd_core";
 						regulator-min-microvolt = <700000>;
-						regulator-max-microvolt = <1400000>;
+						/* nominal core voltage, never above it */
+						regulator-max-microvolt = <1150000>;
+						/* SMPS7 has no slew control, wait for the output on the way up */
+						regulator-settling-time-up-us = <100>;
 						regulator-always-on;
 						regulator-boot-on;
 						ti,roof-floor = <3>;
@@ -3062,11 +3065,12 @@
 	};
 };
 #include "tegra124-xiaomi-mocha-emc-ram3.dtsi"
+#include "tegra124-core-dvfs.dtsi"
 
 /*
- * H.264 decoder. Mainline has no core DVFS on Tegra124 and vdd_core stays where the
- * bootloader left it, so run the VDE from PLL_P at 272 MHz (the vendor table allows
- * 276-288 MHz at 900 mV) instead of the 600 MHz from PLL_C3 the clock driver sets.
+ * H.264 decoder. Run the VDE from PLL_P at 272 MHz (the vendor table allows
+ * 276-288 MHz at 900 mV) instead of the 600 MHz from PLL_C3 the clock driver sets,
+ * which no core voltage allows. With core DVFS it votes for 900 mV while it runs.
  */
 &vde {
 	assigned-clocks = <&tegra_car TEGRA124_CLK_VDE>;
