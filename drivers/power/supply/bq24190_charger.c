@@ -579,11 +579,18 @@ static int bq24190_start_otg_boost(struct bq24190_dev_info *bdi)
 				 BQ24190_REG_POC_CHG_CONFIG_MASK,
 				 BQ24190_REG_POC_CHG_CONFIG_SHIFT,
 				 BQ24190_REG_POC_CHG_CONFIG_OTG);
-	if (ret < 0)
+	if (ret < 0) {
 		bdi->otg_vbus_enabled = false;
+		return ret;
+	}
 
-	return ret;
+	/* boosting: nothing is attached as an input (the chip may not raise INT for this) */
+	extcon_set_state_sync(bdi->edev, EXTCON_USB, false);
+
+	return 0;
 }
+
+static int bq24190_configure_usb_otg(struct bq24190_dev_info *bdi, u8 ss_reg);
 
 static int bq24190_set_otg_vbus(struct bq24190_dev_info *bdi, bool enable)
 {
@@ -600,8 +607,13 @@ static int bq24190_set_otg_vbus(struct bq24190_dev_info *bdi, bool enable)
 	if (enable) {
 		ret = bq24190_start_otg_boost(bdi);
 	} else {
+		u8 ss_reg;
+
 		bdi->otg_vbus_enabled = false;
 		ret = bq24190_charger_set_charge_type(bdi, &val);
+		/* VBUS_STAT may still read OTG (no input) here; a real input raises INT */
+		if (!bq24190_read(bdi, BQ24190_REG_SS, &ss_reg))
+			bq24190_configure_usb_otg(bdi, ss_reg);
 	}
 
 	pm_runtime_put_autosuspend(bdi->dev);
@@ -739,9 +751,8 @@ static int bq24190_vbus_set_current_limit(struct regulator_dev *dev, int min_uA,
 		return -EINVAL;
 
 	bdi->otg_boost_lim = lim;
-	if (!bdi->otg_vbus_enabled)
-		return 0;
 
+	/* written now too, so that REG01 reads the same before and after a boost */
 	ret = pm_runtime_resume_and_get(bdi->dev);
 	if (ret < 0)
 		return ret;
@@ -945,6 +956,15 @@ static int bq24190_set_config(struct bq24190_dev_info *bdi)
 					    bq24190_cvc_vreg_values,
 					    ARRAY_SIZE(bq24190_cvc_vreg_values),
 					    bdi->vreg);
+		if (ret < 0)
+			return ret;
+	}
+
+	if (bdi->otg_boost_lim) {
+		ret = bq24190_write_mask(bdi, BQ24190_REG_POC,
+					 BQ24190_REG_POC_BOOST_LIM_MASK,
+					 BQ24190_REG_POC_BOOST_LIM_SHIFT,
+					 bdi->otg_boost_lim > 500000);
 		if (ret < 0)
 			return ret;
 	}
@@ -1966,6 +1986,21 @@ static void bq24190_check_status(struct bq24190_dev_info *bdi)
 		if ((f_reg & BQ24190_REG_F_BOOST_FAULT_MASK) && bdi->otg_vbus_enabled &&
 		    bdi->info->set_otg_vbus) {
 			dev_warn(bdi->dev, "OTG boost fault, VBUS boost stopped\n");
+			bdi->info->set_otg_vbus(bdi, false);
+		}
+	}
+
+	/*
+	 * An external source showed up at VBUS while boosting (the chip only reports it once
+	 * the source is above 5.3 V, as a boost fault, or after leaving boost): stop the boost.
+	 */
+	if (bdi->otg_vbus_enabled && bdi->info->set_otg_vbus &&
+	    (ss_reg & BQ24190_REG_SS_PG_STAT_MASK)) {
+		u8 vbus_stat = (ss_reg & BQ24190_REG_SS_VBUS_STAT_MASK) >>
+			       BQ24190_REG_SS_VBUS_STAT_SHIFT;
+
+		if (vbus_stat == 0x1 || vbus_stat == 0x2) {
+			dev_warn(bdi->dev, "external VBUS while boosting, OTG boost stopped\n");
 			bdi->info->set_otg_vbus(bdi, false);
 		}
 	}

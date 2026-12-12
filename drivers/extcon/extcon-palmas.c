@@ -44,70 +44,76 @@ static irqreturn_t palmas_vbus_irq_handler(int irq, void *_palmas_usb)
 	struct extcon_dev *edev = palmas_usb->edev;
 	unsigned int vbus_line_state;
 
-	palmas_read(palmas_usb->palmas, PALMAS_INTERRUPT_BASE,
-		PALMAS_INT3_LINE_STATE, &vbus_line_state);
+	bool vbus;
 
-	if (vbus_line_state & PALMAS_INT3_LINE_STATE_VBUS) {
-		if (palmas_usb->linkstat != PALMAS_USB_STATE_VBUS) {
-			palmas_usb->linkstat = PALMAS_USB_STATE_VBUS;
-			extcon_set_state_sync(edev, EXTCON_USB, true);
-			dev_dbg(palmas_usb->dev, "USB cable is attached\n");
-		} else {
-			dev_dbg(palmas_usb->dev,
-				"Spurious connect event detected\n");
-		}
-	} else if (!(vbus_line_state & PALMAS_INT3_LINE_STATE_VBUS)) {
-		if (palmas_usb->linkstat == PALMAS_USB_STATE_VBUS) {
-			palmas_usb->linkstat = PALMAS_USB_STATE_DISCONNECT;
-			extcon_set_state_sync(edev, EXTCON_USB, false);
-			dev_dbg(palmas_usb->dev, "USB cable is detached\n");
-		} else {
-			dev_dbg(palmas_usb->dev,
-				"Spurious disconnect event detected\n");
-		}
-	}
+	if (palmas_read(palmas_usb->palmas, PALMAS_INTERRUPT_BASE,
+			PALMAS_INT3_LINE_STATE, &vbus_line_state))
+		return IRQ_HANDLED;
+
+	/*
+	 * Follow the VBUS level. The ID handler used to share linkstat with this one,
+	 * so a VBUS edge (the OTG boost coming up) made the next ID change look
+	 * spurious, and the reverse; extcon drops unchanged states by itself.
+	 */
+	vbus = vbus_line_state & PALMAS_INT3_LINE_STATE_VBUS;
+	palmas_usb->linkstat = vbus ? PALMAS_USB_STATE_VBUS : PALMAS_USB_STATE_DISCONNECT;
+	extcon_set_state_sync(edev, EXTCON_USB, vbus);
+	dev_dbg(palmas_usb->dev, "VBUS %s\n", vbus ? "present" : "absent");
 
 	return IRQ_HANDLED;
 }
 
+/* ID re-check period while an A plug (OTG adapter) is in: a lost edge must not leave the boost on */
+#define PALMAS_ID_POLL_MS	1000
+#define PALMAS_ID_DEBOUNCE_MS	50
+
+static void palmas_id_update(struct work_struct *work)
+{
+	struct palmas_usb *palmas_usb = container_of(to_delayed_work(work),
+						     struct palmas_usb, id_work);
+	unsigned int id_src;
+	bool host;
+
+	if (palmas_read(palmas_usb->palmas, PALMAS_USB_OTG_BASE,
+			PALMAS_USB_ID_INT_SRC, &id_src))
+		return;
+
+	/* only a grounded ID is an A plug; float and the ACA resistances are not */
+	host = id_src & PALMAS_USB_ID_INT_SRC_ID_GND;
+	extcon_set_state_sync(palmas_usb->edev, EXTCON_USB_HOST, host);
+	dev_dbg(palmas_usb->dev, "ID 0x%02x: USB-HOST %d\n", id_src, host);
+
+	if (host)
+		queue_delayed_work(system_power_efficient_wq, &palmas_usb->id_work,
+				   msecs_to_jiffies(PALMAS_ID_POLL_MS));
+}
+
+/* clear every latched ID event, or the ID interrupt is not raised again */
+static void palmas_id_clear_latch(struct palmas_usb *palmas_usb)
+{
+	unsigned int set;
+
+	if (palmas_read(palmas_usb->palmas, PALMAS_USB_OTG_BASE,
+			PALMAS_USB_ID_INT_LATCH_SET, &set))
+		return;
+
+	if (set)
+		palmas_write(palmas_usb->palmas, PALMAS_USB_OTG_BASE,
+			     PALMAS_USB_ID_INT_LATCH_CLR, set);
+}
+
+/*
+ * The latch only says that some ID edge happened: clear all of it (a GND latch
+ * left set kept the interrupt from firing for the FLOAT edge on unplug, leaving
+ * USB-HOST and the OTG boost on) and decide from the debounced ID level.
+ */
 static irqreturn_t palmas_id_irq_handler(int irq, void *_palmas_usb)
 {
-	unsigned int set, id_src;
 	struct palmas_usb *palmas_usb = _palmas_usb;
-	struct extcon_dev *edev = palmas_usb->edev;
 
-	palmas_read(palmas_usb->palmas, PALMAS_USB_OTG_BASE,
-		PALMAS_USB_ID_INT_LATCH_SET, &set);
-	palmas_read(palmas_usb->palmas, PALMAS_USB_OTG_BASE,
-		PALMAS_USB_ID_INT_SRC, &id_src);
-
-	if ((set & PALMAS_USB_ID_INT_SRC_ID_GND) &&
-				(id_src & PALMAS_USB_ID_INT_SRC_ID_GND)) {
-		palmas_write(palmas_usb->palmas, PALMAS_USB_OTG_BASE,
-			PALMAS_USB_ID_INT_LATCH_CLR,
-			PALMAS_USB_ID_INT_EN_HI_CLR_ID_GND);
-		palmas_usb->linkstat = PALMAS_USB_STATE_ID;
-		extcon_set_state_sync(edev, EXTCON_USB_HOST, true);
-		dev_dbg(palmas_usb->dev, "USB-HOST cable is attached\n");
-	} else if ((set & PALMAS_USB_ID_INT_SRC_ID_FLOAT) &&
-				(id_src & PALMAS_USB_ID_INT_SRC_ID_FLOAT)) {
-		palmas_write(palmas_usb->palmas, PALMAS_USB_OTG_BASE,
-			PALMAS_USB_ID_INT_LATCH_CLR,
-			PALMAS_USB_ID_INT_EN_HI_CLR_ID_FLOAT);
-		palmas_usb->linkstat = PALMAS_USB_STATE_DISCONNECT;
-		extcon_set_state_sync(edev, EXTCON_USB_HOST, false);
-		dev_dbg(palmas_usb->dev, "USB-HOST cable is detached\n");
-	} else if ((palmas_usb->linkstat == PALMAS_USB_STATE_ID) &&
-				(!(set & PALMAS_USB_ID_INT_SRC_ID_GND))) {
-		palmas_usb->linkstat = PALMAS_USB_STATE_DISCONNECT;
-		extcon_set_state_sync(edev, EXTCON_USB_HOST, false);
-		dev_dbg(palmas_usb->dev, "USB-HOST cable is detached\n");
-	} else if ((palmas_usb->linkstat == PALMAS_USB_STATE_DISCONNECT) &&
-				(id_src & PALMAS_USB_ID_INT_SRC_ID_GND)) {
-		palmas_usb->linkstat = PALMAS_USB_STATE_ID;
-		extcon_set_state_sync(edev, EXTCON_USB_HOST, true);
-		dev_dbg(palmas_usb->dev, "USB-HOST cable is attached\n");
-	}
+	palmas_id_clear_latch(palmas_usb);
+	mod_delayed_work(system_power_efficient_wq, &palmas_usb->id_work,
+			 msecs_to_jiffies(PALMAS_ID_DEBOUNCE_MS));
 
 	return IRQ_HANDLED;
 }
@@ -167,7 +173,8 @@ static void palmas_enable_irq(struct palmas_usb *palmas_usb)
 	/* cold plug for host mode needs this delay */
 	if (palmas_usb->enable_id_detection) {
 		msleep(30);
-		palmas_id_irq_handler(palmas_usb->id_irq, palmas_usb);
+		palmas_id_clear_latch(palmas_usb);
+		palmas_id_update(&palmas_usb->id_work.work);
 	}
 }
 
@@ -240,6 +247,12 @@ static int palmas_usb_probe(struct platform_device *pdev)
 	status = devm_delayed_work_autocancel(&pdev->dev,
 					      &palmas_usb->wq_detectid,
 					      palmas_gpio_id_detect);
+	if (status)
+		return status;
+
+	status = devm_delayed_work_autocancel(&pdev->dev,
+					      &palmas_usb->id_work,
+					      palmas_id_update);
 	if (status)
 		return status;
 
@@ -400,6 +413,8 @@ static int palmas_usb_resume(struct device *dev)
 	if (palmas_usb->enable_gpio_vbus_detection)
 		palmas_vbus_irq_handler(palmas_usb->gpio_vbus_irq, palmas_usb);
 	palmas_gpio_id_detect(&palmas_usb->wq_detectid.work);
+	if (palmas_usb->enable_id_detection)
+		mod_delayed_work(system_power_efficient_wq, &palmas_usb->id_work, 0);
 
 	return 0;
 };

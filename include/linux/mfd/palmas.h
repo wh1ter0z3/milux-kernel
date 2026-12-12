@@ -572,6 +572,7 @@ struct palmas_usb {
 	struct gpio_desc *vbus_gpiod;
 	unsigned long sw_debounce_jiffies;
 	struct delayed_work wq_detectid;
+	struct delayed_work id_work;		/* ID comparator: debounce and re-check */
 
 	enum palmas_usb_state linkstat;
 	int wakeup;
