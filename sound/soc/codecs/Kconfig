@@ -2317,7 +2317,9 @@ config SND_SOC_TFA9890_DSP
 	  CoolFlux DSP (speaker protection, preset, equalizer), configured
 	  from the stock parameter files as on the Xiaomi Mi Pad. It binds
 	  the "nxp,tfa9890" nodes that have an "nxp,firmware-prefix"; the
-	  others are left to SND_SOC_TFA989X, which bypasses the DSP.
+	  others are left to SND_SOC_TFA989X, which bypasses the DSP. Without
+	  the stock files, or when the DSP cannot be used, it bypasses the
+	  DSP itself.
 
 config SND_SOC_TLV320ADC3XXX
 	tristate "Texas Instruments TLV320ADC3001/3101 audio ADC"

@@ -22,6 +22,15 @@
  * The DSP needs the I2S clocks, so it is configured once a stream has
  * started, from a work, and the amplifier stays off until it is.
  *
+ * When the DSP cannot be used, the amplifier plays in DSP bypass as tfa989x
+ * runs it: its own I2S channel straight to the amplifier, the DSP off, the
+ * boost in follower mode. For the rest of the boot if a file is missing (or
+ * fails to load) or the calibration check refuses the DSP; for the stream
+ * if the DSP does not configure, and for the rest of the boot after
+ * TFA_DSP_FAILURES such failures or crashes in a row. In bypass the "DSP
+ * Profile" control does nothing, "Digital Volume" (a DSP gain) likely not
+ * either; the read-only "DSP Mode" control says which mode is in use.
+ *
  * The amplifier's MTP holds the speaker calibration (Re0) the factory or
  * the stock software measured. It is only ever read: Xiaomi's one-time
  * calibration ("Recalibrate" and enabling MTPOTC), which writes MTP, is not
@@ -83,6 +92,7 @@
 #define  TFA_SYS_CTRL_AMPE		BIT(3)
 #define  TFA_SYS_CTRL_DCA		BIT(4)
 #define  TFA_SYS_CTRL_SBSL		BIT(5)
+#define  TFA_SYS_CTRL_AMPC		BIT(6)		/* amplifier by the DSP */
 #define  TFA_SYS_CTRL_DCCV		GENMASK(10, 9)	/* coil value */
 #define  TFA_SYS_CTRL_ISEL		BIT(13)		/* input interface */
 #define TFA_I2S_SEL_REG			0x0a
@@ -90,9 +100,11 @@
 #define  TFA_I2S_SEL_DORS		GENMASK(5, 3)	/* data out right */
 #define  TFA_I2S_SEL_SPKL		GENMASK(8, 6)	/* inductance */
 #define  TFA_I2S_SEL_SPKR		GENMASK(10, 9)	/* impedance */
+#define  TFA_I2S_SEL_DCFG		GENMASK(14, 11)	/* DCDC compensation */
 #define TFA_MTPKEY2_REG			0x0b
 #define TFA_INTERRUPT_REG		0x0f
 #define TFA_HIDE_UNHIDE_KEY		0x40
+#define TFA_CURRENTSENSE2		0x47
 #define TFA_CURRENTSENSE4		0x49
 #define  TFA_CURRENTSENSE4_CLKGATE_DIS	BIT(2)
 #define TFA_PLL_TUNE			0x59
@@ -135,6 +147,8 @@
 #define TFA_STOCK_DCCV			1	/* 1 uH */
 #define TFA_STOCK_SPKL			3	/* 39 uH */
 #define TFA_STOCK_SPKR			0	/* impedance: auto */
+#define TFA_CHSA_LEFT			0
+#define TFA_CHSA_RIGHT			1
 #define TFA_CHSA_DSP			2
 #define TFA_I2SDOC_DSP			0
 /* Output Channel Mux: Current, Gain, AEC */
@@ -176,9 +190,15 @@ enum tfa_mute {
 	TFA_MUTE_AMPLIFIER,
 };
 
+/* DSP bypass, as tfa989x: speaker 8 ohm, current sense setting */
+#define TFA_BYPASS_SPKR			3
+#define TFA_BYPASS_CURRENTSENSE2	0x7be1
+
 /* A failed start is retried after 10 ms, doubling, this many times */
 #define TFA_START_RETRIES		8
 #define TFA_MONITOR_MS			5000
+/* DSP failures in a row (no good monitor check between) before bypass */
+#define TFA_DSP_FAILURES		3
 
 struct tfa9890 {
 	struct device *dev;
@@ -205,12 +225,25 @@ struct tfa9890 {
 	unsigned int start_tries;
 
 	/*
-	 * The amplifier plays while DAPM wants it (amp_wanted) and the DSP is
-	 * configured (dsp_ready); a stream is between unmute and mute.
+	 * The amplifier plays while DAPM wants it (amp_wanted) and the chip is
+	 * configured (ready): the DSP, or the bypass; a stream is between
+	 * unmute and mute.
 	 */
 	bool streaming;
 	bool amp_wanted;
-	bool dsp_ready;
+	bool ready;
+
+	/*
+	 * The chip is set up for DSP bypass; wanted for this stream
+	 * (stream_bypass) or for the boot (dsp_disabled).
+	 */
+	bool bypass;
+	bool stream_bypass;
+	bool dsp_disabled;
+	unsigned int dsp_failures;
+	/* the DSP mode's I2S_SEL DCFG/SPKR and SYS_CTRL AMPC, for going back */
+	unsigned int dsp_i2s_sel;
+	unsigned int dsp_sys_ctrl;
 
 	bool dsp_crash;
 	unsigned int pilot_tone;
@@ -391,6 +424,13 @@ static int tfa_mute(struct tfa9890 *tfa, enum tfa_mute mute)
 
 	switch (mute) {
 	case TFA_MUTE_OFF:
+		/* in bypass, the amplifier alone: no DSP, boost a follower */
+		if (tfa->bypass)
+			return regmap_update_bits(map, TFA_SYS_CTRL,
+						  TFA_SYS_CTRL_DCA |
+						  TFA_SYS_CTRL_AMPE,
+						  TFA_SYS_CTRL_AMPE);
+
 		/*
 		 * The amplifier, its boost still in follower mode, then the
 		 * boost, then the DSP soft mute (a 1 ms ramp) lifted.
@@ -449,22 +489,157 @@ static int tfa_mute(struct tfa9890 *tfa, enum tfa_mute mute)
 	return -EINVAL;
 }
 
-/* Put the amplifier where amp_wanted says, once the DSP is configured */
+/* Put the amplifier where amp_wanted says, once the chip is configured */
 static void tfa_amp_update(struct tfa9890 *tfa)
 {
-	if (!tfa->dsp_ready)
+	if (!tfa->ready)
 		return;
 
 	tfa_mute(tfa, tfa->amp_wanted ? TFA_MUTE_OFF : TFA_MUTE_AMPLIFIER);
 }
 
-static void tfa_set_dsp_ready(struct tfa9890 *tfa, bool ready)
+static void tfa_set_ready(struct tfa9890 *tfa, bool ready)
 {
-	tfa->dsp_ready = ready;
+	tfa->ready = ready;
 	if (ready)
 		tfa_amp_update(tfa);
 	else
 		tfa_mute(tfa, TFA_MUTE_AMPLIFIER);
+}
+
+/* Bypass: the amplifier input is this side's I2S channel, as the mux says */
+static unsigned int tfa_bypass_chsa(struct tfa9890 *tfa)
+{
+	unsigned int i2sreg;
+
+	if (regmap_read(tfa->regmap, TFA_I2SREG, &i2sreg))
+		i2sreg = FIELD_PREP(TFA_I2SREG_CHS12, tfa->chs12);
+
+	/* Mono has no bypass equivalent: the left channel then */
+	return FIELD_GET(TFA_I2SREG_CHS12, i2sreg) == TFA_CHS12_RIGHT ?
+	       TFA_CHSA_RIGHT : TFA_CHSA_LEFT;
+}
+
+/*
+ * DSP bypass, tfa989x's: the amplifier from I2S, DCDC compensation off, the
+ * speaker 8 ohm, the DSP off and not configured, the boost in follower mode
+ * (DCA stays clear: tfa_mute() leaves it so) and the amplifier under I2C
+ * control (AMPC). The PLL tuning tfa989x sets (0x59 bits 0-1) is in the
+ * stock value tfa9890_specific() keeps written; the current sense setting
+ * is lost at every I2C reset, so it is written each time. The boost voltage
+ * and coil current stay the stock ones.
+ */
+static int tfa_setup_bypass(struct tfa9890 *tfa)
+{
+	struct regmap *map = tfa->regmap;
+	unsigned int chsa = tfa_bypass_chsa(tfa);
+	int ret;
+
+	tfa_set_ready(tfa, false);
+
+	ret = regmap_clear_bits(map, TFA_SYS_CTRL,
+				TFA_SYS_CTRL_CFE | TFA_SYS_CTRL_SBSL |
+				TFA_SYS_CTRL_DCA | TFA_SYS_CTRL_AMPC);
+	if (ret)
+		return ret;
+
+	ret = regmap_update_bits(map, TFA_I2SREG, TFA_I2SREG_CHSA,
+				 FIELD_PREP(TFA_I2SREG_CHSA, chsa));
+	if (ret)
+		return ret;
+
+	ret = regmap_update_bits(map, TFA_I2S_SEL_REG,
+				 TFA_I2S_SEL_DCFG | TFA_I2S_SEL_SPKR,
+				 FIELD_PREP(TFA_I2S_SEL_SPKR, TFA_BYPASS_SPKR));
+	if (ret)
+		return ret;
+
+	ret = regmap_write(map, TFA_CURRENTSENSE2, TFA_BYPASS_CURRENTSENSE2);
+	if (ret)
+		return ret;
+
+	/* no DSP to lift its soft mute later */
+	ret = regmap_clear_bits(map, TFA_AUDIO_CTR, TFA_AUDIO_CTR_CFSM);
+	if (ret)
+		return ret;
+
+	if (!tfa->bypass)
+		dev_info(tfa->dev, "DSP bypass, amplifier on the I2S %s channel\n",
+			 chsa == TFA_CHSA_RIGHT ? "right" : "left");
+	tfa->bypass = true;
+
+	return 0;
+}
+
+/*
+ * Back from bypass to the DSP mode's settings, then an I2C reset for the
+ * rest (the current sense setting) and a full download.
+ */
+static int tfa_setup_dsp(struct tfa9890 *tfa)
+{
+	struct regmap *map = tfa->regmap;
+	int ret, id;
+
+	tfa_set_ready(tfa, false);
+
+	ret = regmap_update_bits(map, TFA_I2SREG, TFA_I2SREG_CHSA,
+				 FIELD_PREP(TFA_I2SREG_CHSA, TFA_CHSA_DSP));
+	if (ret)
+		return ret;
+
+	ret = regmap_update_bits(map, TFA_I2S_SEL_REG,
+				 TFA_I2S_SEL_DCFG | TFA_I2S_SEL_SPKR,
+				 tfa->dsp_i2s_sel);
+	if (ret)
+		return ret;
+
+	ret = regmap_update_bits(map, TFA_SYS_CTRL,
+				 TFA_SYS_CTRL_CFE | TFA_SYS_CTRL_AMPC,
+				 TFA_SYS_CTRL_CFE | tfa->dsp_sys_ctrl);
+	if (ret)
+		return ret;
+
+	ret = tfa_reset(tfa);
+	if (ret)
+		return ret;
+
+	for (id = 0; id < TFA_FW_NUMBER; id++)
+		tfa->fw_chg[id] = true;
+	tfa->bypass = false;
+	dev_info(tfa->dev, "leaving DSP bypass\n");
+
+	return 0;
+}
+
+/* Play in bypass, setting it up if not yet; the amplifier stays off if not */
+static void tfa_start_bypass(struct tfa9890 *tfa)
+{
+	int ret;
+
+	if (tfa->bypass && tfa->ready)
+		return;
+
+	ret = tfa_setup_bypass(tfa);
+	if (ret) {
+		dev_err(tfa->dev,
+			"DSP bypass failed (%d), amplifier off until the next stream\n",
+			ret);
+		return;
+	}
+
+	tfa_set_ready(tfa, true);
+}
+
+/* The DSP failed to configure or crashed: give it up after a few in a row */
+static void tfa_dsp_failed(struct tfa9890 *tfa)
+{
+	if (++tfa->dsp_failures < TFA_DSP_FAILURES || tfa->dsp_disabled)
+		return;
+
+	dev_warn(tfa->dev,
+		 "DSP failed %u times in a row, using DSP bypass until reboot\n",
+		 tfa->dsp_failures);
+	tfa->dsp_disabled = true;
 }
 
 /*
@@ -488,18 +663,19 @@ static int tfa_check_calibration(struct tfa9890 *tfa, bool *calibrated)
 		return 0;
 
 	if (mtp & TFA_MTP_SPKR_CAL_MTPOTC) {
-		dev_err(tfa->dev,
-			"not calibrated and one-time calibration armed (MTP %#06x): that would write MTP, not starting the DSP\n",
-			mtp);
+		dev_warn(tfa->dev,
+			 "not calibrated and one-time calibration armed (MTP %#06x): that would write MTP, using DSP bypass\n",
+			 mtp);
 		return -EPERM;
 	}
 
 	/*
-	 * Without a stored calibration, run nothing: a misread or an unknown
-	 * MTP state must never end in a calibration. Use the bypass driver.
+	 * Without a stored calibration, run no DSP: a misread or an unknown
+	 * MTP state must never end in a calibration. Bypass it instead.
 	 */
-	dev_err(tfa->dev,
-		"not calibrated (MTP %#06x): not starting the DSP\n", mtp);
+	dev_warn(tfa->dev,
+		 "not calibrated (MTP %#06x): not starting the DSP, using DSP bypass\n",
+		 mtp);
 	return -EPERM;
 }
 
@@ -663,8 +839,8 @@ static bool tfa_fw_pending(struct tfa9890 *tfa)
 }
 
 /*
- * Load what is not loaded yet; a missing file is not retried until the
- * next stream start.
+ * Load what is not loaded yet. A file that does not load means bypass for
+ * the boot (the caller's), so it is said once, here.
  */
 static int tfa_request_firmware(struct tfa9890 *tfa)
 {
@@ -674,11 +850,12 @@ static int tfa_request_firmware(struct tfa9890 *tfa)
 		if (tfa->fw[id])
 			continue;
 
-		ret = request_firmware(&tfa->fw[id], tfa->fw_name[id],
-				       tfa->dev);
+		ret = firmware_request_nowarn(&tfa->fw[id], tfa->fw_name[id],
+					      tfa->dev);
 		if (ret) {
-			dev_err(tfa->dev, "cannot load %s: %d\n",
-				tfa->fw_name[id], ret);
+			dev_warn(tfa->dev,
+				 "stock DSP files not found (%s: %d), using DSP bypass\n",
+				 tfa->fw_name[id], ret);
 			tfa->fw[id] = NULL;
 			return ret;
 		}
@@ -704,7 +881,7 @@ static int tfa_download(struct tfa9890 *tfa)
 	if (ret)
 		return ret;
 
-	tfa->dsp_ready = false;
+	tfa->ready = false;
 	ret = tfa_mute(tfa, TFA_MUTE_DIGITAL);
 	if (ret)
 		return ret;
@@ -800,8 +977,8 @@ static void tfa_start_work(struct work_struct *work)
 {
 	struct tfa9890 *tfa = container_of(to_delayed_work(work),
 					   struct tfa9890, start_work);
+	bool dsp_failure = false;
 	unsigned int delay;
-	bool fatal = false;
 	int ret;
 
 	mutex_lock(&tfa->lock);
@@ -813,36 +990,62 @@ static void tfa_start_work(struct work_struct *work)
 	if (ret)
 		goto retry;
 
-	if (tfa_fw_pending(tfa)) {
-		ret = tfa_request_firmware(tfa);
-		if (ret) {
-			fatal = true;
-			goto retry;
-		}
+	if (tfa->dsp_disabled || tfa->stream_bypass) {
+		tfa_start_bypass(tfa);
+		goto out;
+	}
 
-		ret = tfa_download(tfa);
-		if (ret == -EPERM)
-			fatal = true;
+	if (tfa->bypass) {
+		ret = tfa_setup_dsp(tfa);
 		if (ret)
 			goto retry;
 	}
 
+	if (tfa_fw_pending(tfa)) {
+		ret = tfa_request_firmware(tfa);
+		if (ret) {
+			/* the files will not appear: not retried this boot */
+			tfa->dsp_disabled = true;
+			tfa_start_bypass(tfa);
+			goto out;
+		}
+
+		ret = tfa_download(tfa);
+		if (ret == -EPERM) {
+			/* the calibration will not change either */
+			tfa->dsp_disabled = true;
+			tfa_start_bypass(tfa);
+			goto out;
+		}
+		if (ret) {
+			dsp_failure = true;
+			goto retry;
+		}
+	}
+
 	tfa->start_tries = 0;
-	tfa_set_dsp_ready(tfa, true);
+	tfa_set_ready(tfa, true);
 	goto out;
 
 retry:
-	if (!fatal && tfa->start_tries < TFA_START_RETRIES) {
+	if (tfa->start_tries < TFA_START_RETRIES) {
 		delay = 10 << tfa->start_tries++;
 		dev_dbg(tfa->dev, "start failed (%d), retry in %u ms\n",
 			ret, delay);
 		queue_delayed_work(tfa->wq, &tfa->start_work,
 				   msecs_to_jiffies(delay));
+	} else if (dsp_failure) {
+		dev_warn(tfa->dev,
+			 "DSP start failed (%d), using DSP bypass for this stream\n",
+			 ret);
+		tfa_dsp_failed(tfa);
+		tfa->stream_bypass = true;
+		tfa_start_bypass(tfa);
 	} else {
 		dev_err(tfa->dev,
 			"start failed (%d), amplifier off until the next stream\n",
 			ret);
-		tfa_set_dsp_ready(tfa, false);
+		tfa_set_ready(tfa, false);
 	}
 out:
 	mutex_unlock(&tfa->lock);
@@ -859,19 +1062,25 @@ static void tfa_monitor_work(struct work_struct *work)
 
 	if (!tfa->streaming)
 		goto unlock;
-	if (!tfa->dsp_ready)
+	if (!tfa->ready)
 		goto requeue;
 
 	ret = regmap_read(tfa->regmap, TFA_STATUSREG, &status);
 	if (ret)
 		goto read_failed;
 
-	if (!(status & (TFA_STATUS_ACS | TFA_STATUS_WDS | TFA_STATUS_OCDS))) {
+	if (tfa->bypass) {
+		/* no DSP to watch: only the over current */
+		status &= TFA_STATUS_OCDS;
+	} else if (!(status & (TFA_STATUS_ACS | TFA_STATUS_WDS |
+			     TFA_STATUS_OCDS))) {
 		ret = tfa_read_dsp(tfa, TFA_DSP_CRASH_WORD, &val);
 		if (ret)
 			goto read_failed;
 		if (val == TFA_DSP_CRASH_VALUE)
 			status |= TFA_STATUS_WDS;
+		else
+			tfa->dsp_failures = 0;
 	}
 
 	if (status & (TFA_STATUS_ACS | TFA_STATUS_WDS)) {
@@ -881,7 +1090,8 @@ static void tfa_monitor_work(struct work_struct *work)
 		if (!tfa_read_dsp(tfa, TFA_DSP_PILOT_TONE, &val))
 			tfa->pilot_tone = val;
 
-		tfa_set_dsp_ready(tfa, false);
+		tfa_dsp_failed(tfa);
+		tfa_set_ready(tfa, false);
 		ret = tfa_reset(tfa);
 		if (ret)
 			dev_err(tfa->dev, "reset failed: %d\n", ret);
@@ -893,7 +1103,7 @@ static void tfa_monitor_work(struct work_struct *work)
 	} else if (status & TFA_STATUS_OCDS) {
 		dev_err(tfa->dev, "over current (status %#06x), repowering\n",
 			status);
-		tfa_set_dsp_ready(tfa, false);
+		tfa_set_ready(tfa, false);
 		regmap_set_bits(tfa->regmap, TFA_SYS_CTRL, TFA_SYS_CTRL_PWDN);
 		usleep_range(5000, 6000);
 		regmap_clear_bits(tfa->regmap, TFA_SYS_CTRL, TFA_SYS_CTRL_PWDN);
@@ -937,13 +1147,40 @@ static int tfa_amp_event(struct snd_soc_dapm_widget *w,
 	return 0;
 }
 
+/*
+ * The DSP input channel; in bypass the amplifier's (CHSA) follows it, Mono
+ * as Left.
+ */
+static int tfa_amp_input_put(struct snd_kcontrol *kcontrol,
+			     struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component =
+		snd_soc_dapm_kcontrol_to_component(kcontrol);
+	struct tfa9890 *tfa = snd_soc_component_get_drvdata(component);
+	int ret;
+
+	ret = snd_soc_dapm_put_enum_double(kcontrol, ucontrol);
+	if (ret < 0)
+		return ret;
+
+	mutex_lock(&tfa->lock);
+	if (tfa->bypass)
+		regmap_update_bits(tfa->regmap, TFA_I2SREG, TFA_I2SREG_CHSA,
+				   FIELD_PREP(TFA_I2SREG_CHSA,
+					      tfa_bypass_chsa(tfa)));
+	mutex_unlock(&tfa->lock);
+
+	return ret;
+}
+
 static const char * const tfa_chs12_text[] = { "Left", "Right", "Mono" };
 static const unsigned int tfa_chs12_values[] = { 1, 2, 3 };
 static SOC_VALUE_ENUM_SINGLE_DECL(tfa_chs12_enum, TFA_I2SREG,
 				  TFA_I2SREG_CHS12_SHIFT, 0x3,
 				  tfa_chs12_text, tfa_chs12_values);
 static const struct snd_kcontrol_new tfa_chs12_mux =
-	SOC_DAPM_ENUM("Amp Input", tfa_chs12_enum);
+	SOC_DAPM_ENUM_EXT("Amp Input", tfa_chs12_enum,
+			  snd_soc_dapm_get_enum_double, tfa_amp_input_put);
 
 static const struct snd_soc_dapm_widget tfa_dapm_widgets[] = {
 	SND_SOC_DAPM_AIF_IN("AIFINL", "HiFi Playback", 0, SND_SOC_NOPM, 0, 0),
@@ -996,6 +1233,7 @@ static int tfa_profile_put(struct snd_kcontrol *kcontrol,
 	}
 
 	tfa->profile = profile;
+	/* in bypass, kept for when the DSP runs again: nothing to load now */
 	tfa->fw_name[TFA_FW_PRESET] = tfa->profile_preset[profile];
 	tfa->fw_name[TFA_FW_EQUALIZER] = tfa->profile_eq[profile];
 	release_firmware(tfa->fw[TFA_FW_PRESET]);
@@ -1003,7 +1241,7 @@ static int tfa_profile_put(struct snd_kcontrol *kcontrol,
 	tfa->fw[TFA_FW_PRESET] = NULL;
 	tfa->fw[TFA_FW_EQUALIZER] = NULL;
 
-	streaming = tfa->streaming;
+	streaming = tfa->streaming && !tfa->bypass;
 	if (streaming)
 		tfa->start_tries = 0;
 	mutex_unlock(&tfa->lock);
@@ -1017,6 +1255,22 @@ static int tfa_profile_put(struct snd_kcontrol *kcontrol,
 static const char * const tfa_profile_text[] = { "Music", "Voice" };
 static SOC_ENUM_SINGLE_EXT_DECL(tfa_profile_enum, tfa_profile_text);
 
+static int tfa_mode_get(struct snd_kcontrol *kcontrol,
+			struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct tfa9890 *tfa = snd_soc_component_get_drvdata(component);
+
+	mutex_lock(&tfa->lock);
+	ucontrol->value.enumerated.item[0] = tfa->bypass;
+	mutex_unlock(&tfa->lock);
+
+	return 0;
+}
+
+static const char * const tfa_mode_text[] = { "DSP", "Bypass" };
+static SOC_ENUM_SINGLE_EXT_DECL(tfa_mode_enum, tfa_mode_text);
+
 static const DECLARE_TLV_DB_SCALE(tfa_vol_tlv, -12750, 50, 0);
 
 static const struct snd_kcontrol_new tfa_controls[] = {
@@ -1024,6 +1278,16 @@ static const struct snd_kcontrol_new tfa_controls[] = {
 		       0xff, 1, tfa_vol_tlv),
 	SOC_ENUM_EXT("DSP Profile", tfa_profile_enum,
 		     tfa_profile_get, tfa_profile_put),
+	{
+		/* read only: the mode in use, DSP until a fallback */
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.name = "DSP Mode",
+		.access = SNDRV_CTL_ELEM_ACCESS_READ |
+			  SNDRV_CTL_ELEM_ACCESS_VOLATILE,
+		.info = snd_soc_info_enum_double,
+		.get = tfa_mode_get,
+		.private_value = (unsigned long)&tfa_mode_enum,
+	},
 };
 
 static const struct snd_soc_component_driver tfa_component = {
@@ -1132,7 +1396,7 @@ static int tfa_mute_stream(struct snd_soc_dai *dai, int mute, int stream)
 		tfa_stop_works(tfa);
 
 		mutex_lock(&tfa->lock);
-		tfa_set_dsp_ready(tfa, false);
+		tfa_set_ready(tfa, false);
 		regmap_set_bits(tfa->regmap, TFA_SYS_CTRL, TFA_SYS_CTRL_PWDN);
 		mutex_unlock(&tfa->lock);
 		usleep_range(5000, 6000);
@@ -1141,6 +1405,8 @@ static int tfa_mute_stream(struct snd_soc_dai *dai, int mute, int stream)
 		mutex_lock(&tfa->lock);
 		tfa->streaming = true;
 		tfa->start_tries = 0;
+		/* a DSP that failed the last stream gets another chance */
+		tfa->stream_bypass = false;
 		regmap_clear_bits(tfa->regmap, TFA_SYS_CTRL, TFA_SYS_CTRL_PWDN);
 		mutex_unlock(&tfa->lock);
 
@@ -1497,6 +1763,16 @@ static int tfa_i2c_probe(struct i2c_client *i2c)
 	if (ret)
 		return dev_err_probe(dev, ret, "init failed\n");
 
+	/* the DSP mode's values of what the bypass changes, for going back */
+	ret = regmap_read(tfa->regmap, TFA_I2S_SEL_REG, &val);
+	if (ret)
+		return ret;
+	tfa->dsp_i2s_sel = val & (TFA_I2S_SEL_DCFG | TFA_I2S_SEL_SPKR);
+	ret = regmap_read(tfa->regmap, TFA_SYS_CTRL, &val);
+	if (ret)
+		return ret;
+	tfa->dsp_sys_ctrl = val & TFA_SYS_CTRL_AMPC;
+
 	/* the reset reloads the MTP copy: MTP reads 0 until it is done */
 	ret = regmap_read_poll_timeout(tfa->regmap, TFA_STATUSREG, val,
 				       !(val & TFA_STATUS_MTPB), 1000, 50000);
@@ -1537,7 +1813,7 @@ static void tfa_i2c_shutdown(struct i2c_client *i2c)
 	tfa_stop_works(tfa);
 
 	mutex_lock(&tfa->lock);
-	tfa_set_dsp_ready(tfa, false);
+	tfa_set_ready(tfa, false);
 	regmap_set_bits(tfa->regmap, TFA_SYS_CTRL, TFA_SYS_CTRL_PWDN);
 	mutex_unlock(&tfa->lock);
 }
