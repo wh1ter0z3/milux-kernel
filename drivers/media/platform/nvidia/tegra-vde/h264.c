@@ -45,6 +45,9 @@ struct tegra_vde_h264_decoder_ctx {
 	unsigned int second_chroma_qp_index_offset;
 	unsigned int monochrome;
 	unsigned int tool_mode;
+	unsigned int frame_mbs_only_flag;
+	unsigned int delta_pic_order_always_zero_flag;
+	unsigned int redundant_pic_cnt_present_flag;
 };
 
 struct h264_reflists {
@@ -206,6 +209,20 @@ static void tegra_vde_setup_iram_entry(struct tegra_vde *vde,
 	iram_tables[0x20 * table + row * 2 + 1] = value2;
 }
 
+/*
+ * Bit 25 of a reference list entry: Tegra20/30 clear it for B frames.
+ * Tegra124 needs it set for every reference frame, otherwise prediction
+ * from a B frame used as reference (B-pyramid) goes wrong.
+ */
+static u32 tegra_vde_ref_flag(struct tegra_vde *vde,
+			      struct tegra_video_frame *frame)
+{
+	if (vde->soc->supports_high_profile)
+		return 1;
+
+	return !(frame->flags & FLAG_B_FRAME);
+}
+
 static void tegra_vde_setup_iram_tables(struct tegra_vde *vde,
 					struct tegra_video_frame *dpb_frames,
 					unsigned int ref_frames_nb,
@@ -225,7 +242,7 @@ static void tegra_vde_setup_iram_tables(struct tegra_vde *vde,
 			aux_addr = frame->aux_addr;
 
 			value  = (i + 1) << 26;
-			value |= !(frame->flags & FLAG_B_FRAME) << 25;
+			value |= tegra_vde_ref_flag(vde, frame) << 25;
 			value |= 1 << 24;
 			value |= frame->frame_num;
 		} else {
@@ -255,7 +272,7 @@ static void tegra_vde_setup_iram_tables(struct tegra_vde *vde,
 		aux_addr = frame->aux_addr;
 
 		value  = (k + 1) << 26;
-		value |= !(frame->flags & FLAG_B_FRAME) << 25;
+		value |= tegra_vde_ref_flag(vde, frame) << 25;
 		value |= 1 << 24;
 		value |= frame->frame_num;
 
@@ -268,7 +285,7 @@ static void tegra_vde_setup_iram_tables(struct tegra_vde *vde,
 		aux_addr = frame->aux_addr;
 
 		value  = (k + 1) << 26;
-		value |= !(frame->flags & FLAG_B_FRAME) << 25;
+		value |= tegra_vde_ref_flag(vde, frame) << 25;
 		value |= 1 << 24;
 		value |= frame->frame_num;
 
@@ -394,11 +411,22 @@ static int tegra_vde_setup_hw_context(struct tegra_vde *vde,
 	 * Coding tool mode: 0 baseline, 1 main, 2 high (8x8 transform or
 	 * separate Cr QP offset); the older SoCs only know 0 and 1.
 	 */
-	if (vde->soc->supports_high_profile)
+	if (vde->soc->supports_high_profile) {
+		/*
+		 * As NVIDIA's T124 firmware programs it: level index fixed
+		 * at 12, bit 26 set, direct_8x8_inference, !frame_mbs_only
+		 * and delta_pic_order_always_zero.
+		 */
 		value = ctx->tool_mode << 17;
-	else
+		value |= 12 << 13;
+		value |= BIT(26);
+		value |= !!ctx->direct_8x8_inference_flag << 23;
+		value |= !ctx->frame_mbs_only_flag << 21;
+		value |= !!ctx->delta_pic_order_always_zero_flag << 12;
+	} else {
 		value = !ctx->baseline_profile << 17;
-	value |= ctx->level_idc << 13;
+		value |= ctx->level_idc << 13;
+	}
 	value |= ctx->log2_max_pic_order_cnt_lsb << 7;
 	value |= ctx->pic_order_cnt_type << 5;
 	value |= ctx->log2_max_frame_num;
@@ -408,6 +436,7 @@ static int tegra_vde_setup_hw_context(struct tegra_vde *vde,
 	value = ctx->pic_init_qp << 25;
 	value |= !!(ctx->deblocking_filter_control_present_flag) << 2;
 	value |= !!ctx->pic_order_present_flag;
+	value |= !!ctx->redundant_pic_cnt_present_flag << 1;
 
 	tegra_vde_writel(vde, value, vde->sxe, 0x44);
 
@@ -452,6 +481,11 @@ static int tegra_vde_setup_hw_context(struct tegra_vde *vde,
 	value |= !ctx->baseline_profile << 1;
 	value |= !!ctx->direct_8x8_inference_flag;
 
+	if (vde->soc->supports_high_profile) {
+		value |= !!ctx->weighted_pred_flag << 15;
+		value |= ctx->weighted_bipred_idc << 13;
+	}
+
 	tegra_vde_writel(vde, value, vde->mbe, 0x80);
 
 	tegra_vde_writel(vde, 0xF4000001, vde->mbe, 0x80);
@@ -460,6 +494,9 @@ static int tegra_vde_setup_hw_context(struct tegra_vde *vde,
 
 	value = 0x20000000;
 	value |= ctx->chroma_qp_index_offset << 8;
+
+	if (vde->soc->supports_high_profile)
+		value |= ctx->second_chroma_qp_index_offset << 22;
 
 	tegra_vde_writel(vde, value, vde->mbe, 0x80);
 
@@ -785,7 +822,15 @@ static int tegra_vde_h264_setup_frame(struct tegra_ctx *ctx,
 	vde->frames[id].cb_addr = tb->dma_addr[1];
 	vde->frames[id].cr_addr = tb->dma_addr[2];
 	vde->frames[id].aux_addr = tb->aux->dma_addr;
-	vde->frames[id].frame_num = frame_num & 0x7fffff;
+	/*
+	 * The reference builder gives FrameNumWrap, negative after frame_num
+	 * wraps. On Tegra124 the list entry holds it in 18 bits (bit 22 and
+	 * up are field flags), as in NVIDIA's firmware.
+	 */
+	if (vde->soc->supports_high_profile)
+		vde->frames[id].frame_num = frame_num & 0x3ffff;
+	else
+		vde->frames[id].frame_num = frame_num & 0x7fffff;
 	vde->frames[id].luma_atoms_pitch = lstride / VDE_ATOM;
 	vde->frames[id].chroma_atoms_pitch = cstride / VDE_ATOM;
 
@@ -944,6 +989,15 @@ static int tegra_vde_h264_setup_context(struct tegra_ctx *ctx,
 		h264->second_chroma_qp_index_offset =
 			h->pps->second_chroma_qp_index_offset & 0x1f;
 		h264->monochrome = h->sps->chroma_format_idc == 0;
+
+		if (h->sps->flags & V4L2_H264_SPS_FLAG_FRAME_MBS_ONLY)
+			h264->frame_mbs_only_flag = 1;
+
+		if (h->sps->flags & V4L2_H264_SPS_FLAG_DELTA_PIC_ORDER_ALWAYS_ZERO)
+			h264->delta_pic_order_always_zero_flag = 1;
+
+		if (h->pps->flags & V4L2_H264_PPS_FLAG_REDUNDANT_PIC_CNT_PRESENT)
+			h264->redundant_pic_cnt_present_flag = 1;
 
 		if (h->sps->profile_idc == 66)
 			h264->tool_mode = 0;
