@@ -975,9 +975,11 @@
 
 		bluetooth {
 			compatible = "brcm,bcm43540-bt";
-			max-speed = <4000000>;
+			/* 3 Mbaud as downstream: exact from PLL_P (408 MHz / 8.5); 4 Mbaud lands ~1.9 % low */
+			max-speed = <3000000>;
 
-			clocks = <&clk32k_pmic>;
+			/* LPO_IN = WF_CLK_32K = Palmas GPIO5 in its clk32kgaudio function */
+			clocks = <&clk32kgaudio>;
 			clock-names = "lpo";
 
 			interrupt-parent = <&gpio>;
@@ -1302,6 +1304,12 @@
 
 			clk32k_pmic: palmas-clk32k@0 {
 				compatible = "ti,palmas-clk32kg";
+				#clock-cells = <0>;
+			};
+
+			/* GPIO5 (pinmux clk32kgaudio): the BCM4354's LPO clock */
+			clk32kgaudio: palmas-clk32k@1 {
+				compatible = "ti,palmas-clk32kgaudio";
 				#clock-cells = <0>;
 			};
 
