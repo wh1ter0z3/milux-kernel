@@ -1,0 +1,477 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Tegra124 core rail (vdd_core) DVFS.
+ *
+ * The device limits are NVIDIA's Tegra124 core DVFS tables (L4T R21
+ * tegra12_dvfs.c, "P4v36" core rail: core_dvfs_table and disp_dvfs_table)
+ * per SoC speedo ID and SoC (core) process corner:
+ *
+ *   opp-supported-hw = <speedo-id-mask process-id-mask>
+ *   <0x1 0x1> speedo 0 process 0, <0x1 0x2> speedo 0 process 1,
+ *   <0x2 0x3> speedo 1 (any process), <0x3 0x3> speedo 0/1 (any process).
+ *
+ * Every OPP names the lowest core voltage that allows its rate, the
+ * consumer's rate is rounded up to the next OPP. Clocks that have no voting
+ * driver are covered by the PMC's floor (tegra_pmc.core_floor_uv) and a
+ * margin (tegra_pmc.core_margin_uv) is added on top of every request, see
+ * drivers/soc/tegra/pmc.c. The nominal core voltage of speedo 0 and 1 is
+ * 1.15 V, which is also the highest core OPP.
+ *
+ * A board opts in by including this file, its PMC needs a core-supply.
+ *
+ * host1x and the display controllers are not put into the core domain (their
+ * tables stay for reference): with them in it the Tegra124 boots hung on
+ * Mi Pad 1, before user space, even with tegra_pmc.core_dvfs=0, cause not
+ * found yet. Their rates there (host1x 136 MHz, pixel clock about 215 MHz)
+ * need 850 mV and are covered by the PMC floor (900 mV: host1x up to
+ * 204 MHz, pixel clock up to 282-306 MHz).
+ */
+
+/ {
+	core_opp_table: opp-table-core {
+		compatible = "operating-points-v2";
+		opp-shared;
+
+		core_opp_800: opp-800000 {
+			opp-microvolt = <800000 800000 1150000>;
+			opp-level = <800000>;
+		};
+
+		core_opp_850: opp-850000 {
+			opp-microvolt = <850000 850000 1150000>;
+			opp-level = <850000>;
+		};
+
+		core_opp_900: opp-900000 {
+			opp-microvolt = <900000 900000 1150000>;
+			opp-level = <900000>;
+		};
+
+		core_opp_950: opp-950000 {
+			opp-microvolt = <950000 950000 1150000>;
+			opp-level = <950000>;
+		};
+
+		core_opp_1000: opp-1000000 {
+			opp-microvolt = <1000000 1000000 1150000>;
+			opp-level = <1000000>;
+		};
+
+		core_opp_1050: opp-1050000 {
+			opp-microvolt = <1050000 1050000 1150000>;
+			opp-level = <1050000>;
+		};
+
+		core_opp_1100: opp-1100000 {
+			opp-microvolt = <1100000 1100000 1150000>;
+			opp-level = <1100000>;
+		};
+
+		core_opp_1110: opp-1110000 {
+			opp-microvolt = <1110000 1110000 1150000>;
+			opp-level = <1110000>;
+		};
+
+		core_opp_1150: opp-1150000 {
+			opp-microvolt = <1150000 1150000 1150000>;
+			opp-level = <1150000>;
+		};
+	};
+
+	dc_dvfs_opp_table: opp-table-dc {
+		compatible = "operating-points-v2";
+		/* disp1/disp2: pixel clock rate (the DC votes for it, not its clock) */
+
+		opp-180000000-800 {
+			opp-hz = /bits/ 64 <180000000>;
+			opp-supported-hw = <0x1 0x1>;
+			required-opps = <&core_opp_800>;
+		};
+
+		opp-192000000-800 {
+			opp-hz = /bits/ 64 <192000000>;
+			opp-supported-hw = <0x1 0x2>, <0x2 0x3>;
+			required-opps = <&core_opp_800>;
+		};
+
+		opp-240000000-850 {
+			opp-hz = /bits/ 64 <240000000>;
+			opp-supported-hw = <0x1 0x1>;
+			required-opps = <&core_opp_850>;
+		};
+
+		opp-247000000-850 {
+			opp-hz = /bits/ 64 <247000000>;
+			opp-supported-hw = <0x1 0x2>, <0x2 0x3>;
+			required-opps = <&core_opp_850>;
+		};
+
+		opp-282000000-900 {
+			opp-hz = /bits/ 64 <282000000>;
+			opp-supported-hw = <0x1 0x1>;
+			required-opps = <&core_opp_900>;
+		};
+
+		opp-306000000-900 {
+			opp-hz = /bits/ 64 <306000000>;
+			opp-supported-hw = <0x1 0x2>, <0x2 0x3>;
+			required-opps = <&core_opp_900>;
+		};
+
+		opp-330000000-950 {
+			opp-hz = /bits/ 64 <330000000>;
+			opp-supported-hw = <0x1 0x1>;
+			required-opps = <&core_opp_950>;
+		};
+
+		opp-342000000-950 {
+			opp-hz = /bits/ 64 <342000000>;
+			opp-supported-hw = <0x1 0x2>, <0x2 0x3>;
+			required-opps = <&core_opp_950>;
+		};
+
+		opp-388000000-1000 {
+			opp-hz = /bits/ 64 <388000000>;
+			opp-supported-hw = <0x1 0x1>;
+			required-opps = <&core_opp_1000>;
+		};
+
+		opp-400000000-1000 {
+			opp-hz = /bits/ 64 <400000000>;
+			opp-supported-hw = <0x1 0x2>, <0x2 0x3>;
+			required-opps = <&core_opp_1000>;
+		};
+
+		opp-408000000-1050 {
+			opp-hz = /bits/ 64 <408000000>;
+			opp-supported-hw = <0x1 0x1>;
+			required-opps = <&core_opp_1050>;
+		};
+
+		opp-432000000-1050 {
+			opp-hz = /bits/ 64 <432000000>;
+			opp-supported-hw = <0x1 0x2>, <0x2 0x3>;
+			required-opps = <&core_opp_1050>;
+		};
+
+		opp-456000000-1100 {
+			opp-hz = /bits/ 64 <456000000>;
+			opp-supported-hw = <0x1 0x1>;
+			required-opps = <&core_opp_1100>;
+		};
+
+		opp-474000000-1100 {
+			opp-hz = /bits/ 64 <474000000>;
+			opp-supported-hw = <0x1 0x2>, <0x2 0x3>;
+			required-opps = <&core_opp_1100>;
+		};
+
+		opp-490000000-1150 {
+			opp-hz = /bits/ 64 <490000000>;
+			opp-supported-hw = <0x1 0x1>, <0x1 0x2>;
+			required-opps = <&core_opp_1150>;
+		};
+
+		opp-535000000-1150 {
+			opp-hz = /bits/ 64 <535000000>;
+			opp-supported-hw = <0x2 0x3>;
+			required-opps = <&core_opp_1150>;
+		};
+	};
+
+	host1x_dvfs_opp_table: opp-table-host1x {
+		compatible = "operating-points-v2";
+
+		opp-108000000-800 {
+			opp-hz = /bits/ 64 <108000000>;
+			opp-supported-hw = <0x1 0x1>, <0x1 0x2>, <0x2 0x3>;
+			required-opps = <&core_opp_800>;
+		};
+
+		opp-156000000-850 {
+			opp-hz = /bits/ 64 <156000000>;
+			opp-supported-hw = <0x1 0x1>, <0x1 0x2>, <0x2 0x3>;
+			required-opps = <&core_opp_850>;
+		};
+
+		opp-204000000-900 {
+			opp-hz = /bits/ 64 <204000000>;
+			opp-supported-hw = <0x1 0x1>, <0x1 0x2>, <0x2 0x3>;
+			required-opps = <&core_opp_900>;
+		};
+
+		opp-240000000-950 {
+			opp-hz = /bits/ 64 <240000000>;
+			opp-supported-hw = <0x1 0x1>;
+			required-opps = <&core_opp_950>;
+		};
+
+		opp-252000000-950 {
+			opp-hz = /bits/ 64 <252000000>;
+			opp-supported-hw = <0x1 0x2>, <0x2 0x3>;
+			required-opps = <&core_opp_950>;
+		};
+
+		opp-348000000-1000 {
+			opp-hz = /bits/ 64 <348000000>;
+			opp-supported-hw = <0x1 0x1>, <0x1 0x2>, <0x2 0x3>;
+			required-opps = <&core_opp_1000>;
+		};
+
+		opp-372000000-1050 {
+			opp-hz = /bits/ 64 <372000000>;
+			opp-supported-hw = <0x1 0x1>;
+			required-opps = <&core_opp_1050>;
+		};
+
+		opp-384000000-1050 {
+			opp-hz = /bits/ 64 <384000000>;
+			opp-supported-hw = <0x1 0x2>, <0x2 0x3>;
+			required-opps = <&core_opp_1050>;
+		};
+
+		opp-408000000-1100 {
+			opp-hz = /bits/ 64 <408000000>;
+			opp-supported-hw = <0x1 0x1>, <0x1 0x2>;
+			required-opps = <&core_opp_1100>;
+		};
+
+		opp-444000000-1100 {
+			opp-hz = /bits/ 64 <444000000>;
+			opp-supported-hw = <0x2 0x3>;
+			required-opps = <&core_opp_1100>;
+		};
+	};
+
+	vde_dvfs_opp_table: opp-table-vde {
+		compatible = "operating-points-v2";
+
+		opp-120000000-800 {
+			opp-hz = /bits/ 64 <120000000>;
+			opp-supported-hw = <0x1 0x1>, <0x1 0x2>, <0x2 0x3>;
+			required-opps = <&core_opp_800>;
+		};
+
+		opp-216000000-850 {
+			opp-hz = /bits/ 64 <216000000>;
+			opp-supported-hw = <0x1 0x1>;
+			required-opps = <&core_opp_850>;
+		};
+
+		opp-228000000-850 {
+			opp-hz = /bits/ 64 <228000000>;
+			opp-supported-hw = <0x1 0x2>, <0x2 0x3>;
+			required-opps = <&core_opp_850>;
+		};
+
+		opp-276000000-900 {
+			opp-hz = /bits/ 64 <276000000>;
+			opp-supported-hw = <0x1 0x2>, <0x2 0x3>;
+			required-opps = <&core_opp_900>;
+		};
+
+		opp-288000000-900 {
+			opp-hz = /bits/ 64 <288000000>;
+			opp-supported-hw = <0x1 0x1>;
+			required-opps = <&core_opp_900>;
+		};
+
+		opp-336000000-950 {
+			opp-hz = /bits/ 64 <336000000>;
+			opp-supported-hw = <0x1 0x1>;
+			required-opps = <&core_opp_950>;
+		};
+
+		opp-348000000-950 {
+			opp-hz = /bits/ 64 <348000000>;
+			opp-supported-hw = <0x1 0x2>, <0x2 0x3>;
+			required-opps = <&core_opp_950>;
+		};
+
+		opp-384000000-1000 {
+			opp-hz = /bits/ 64 <384000000>;
+			opp-supported-hw = <0x1 0x1>;
+			required-opps = <&core_opp_1000>;
+		};
+
+		opp-396000000-1000 {
+			opp-hz = /bits/ 64 <396000000>;
+			opp-supported-hw = <0x1 0x2>, <0x2 0x3>;
+			required-opps = <&core_opp_1000>;
+		};
+
+		opp-432000000-1050 {
+			opp-hz = /bits/ 64 <432000000>;
+			opp-supported-hw = <0x1 0x1>;
+			required-opps = <&core_opp_1050>;
+		};
+
+		opp-444000000-1050 {
+			opp-hz = /bits/ 64 <444000000>;
+			opp-supported-hw = <0x1 0x2>, <0x2 0x3>;
+			required-opps = <&core_opp_1050>;
+		};
+
+		opp-456000000-1100 {
+			opp-hz = /bits/ 64 <456000000>;
+			opp-supported-hw = <0x1 0x1>;
+			required-opps = <&core_opp_1100>;
+		};
+
+		opp-480000000-1100 {
+			opp-hz = /bits/ 64 <480000000>;
+			opp-supported-hw = <0x1 0x2>, <0x2 0x3>;
+			required-opps = <&core_opp_1100>;
+		};
+
+		opp-480000000-1150 {
+			opp-hz = /bits/ 64 <480000000>;
+			opp-supported-hw = <0x1 0x1>;
+			required-opps = <&core_opp_1150>;
+		};
+
+		opp-528000000-1150 {
+			opp-hz = /bits/ 64 <528000000>;
+			opp-supported-hw = <0x2 0x3>;
+			required-opps = <&core_opp_1150>;
+		};
+	};
+
+	sdmmc_dvfs_opp_table: opp-table-sdmmc {
+		compatible = "operating-points-v2";
+		/* sdmmc1/sdmmc3; any clock needs 900 mV, nothing listed at 800/850 mV */
+
+		opp-82000000-900 {
+			opp-hz = /bits/ 64 <82000000>;
+			opp-supported-hw = <0x3 0x3>;
+			required-opps = <&core_opp_900>;
+		};
+
+		opp-136000000-1000 {
+			opp-hz = /bits/ 64 <136000000>;
+			opp-supported-hw = <0x3 0x3>;
+			required-opps = <&core_opp_1000>;
+		};
+
+		opp-204000000-1150 {
+			opp-hz = /bits/ 64 <204000000>;
+			opp-supported-hw = <0x3 0x3>;
+			required-opps = <&core_opp_1150>;
+		};
+	};
+
+	sdmmc4_dvfs_opp_table: opp-table-sdmmc4 {
+		compatible = "operating-points-v2";
+
+		opp-82000000-900 {
+			opp-hz = /bits/ 64 <82000000>;
+			opp-supported-hw = <0x3 0x3>;
+			required-opps = <&core_opp_900>;
+		};
+
+		opp-136000000-1000 {
+			opp-hz = /bits/ 64 <136000000>;
+			opp-supported-hw = <0x3 0x3>;
+			required-opps = <&core_opp_1000>;
+		};
+
+		opp-200000000-1150 {
+			opp-hz = /bits/ 64 <200000000>;
+			opp-supported-hw = <0x3 0x3>;
+			required-opps = <&core_opp_1150>;
+		};
+	};
+
+	/* the EMC rates' core voltages are in tegra124-peripherals-opp.dtsi */
+	opp-table-emc {
+		opp-12750000-800 { required-opps = <&core_opp_800>; };
+		opp-12750000-950 { required-opps = <&core_opp_950>; };
+		opp-12750000-1050 { required-opps = <&core_opp_1050>; };
+		opp-12750000-1110 { required-opps = <&core_opp_1110>; };
+		opp-20400000-800 { required-opps = <&core_opp_800>; };
+		opp-20400000-950 { required-opps = <&core_opp_950>; };
+		opp-20400000-1050 { required-opps = <&core_opp_1050>; };
+		opp-20400000-1110 { required-opps = <&core_opp_1110>; };
+		opp-40800000-800 { required-opps = <&core_opp_800>; };
+		opp-40800000-950 { required-opps = <&core_opp_950>; };
+		opp-40800000-1050 { required-opps = <&core_opp_1050>; };
+		opp-40800000-1110 { required-opps = <&core_opp_1110>; };
+		opp-68000000-800 { required-opps = <&core_opp_800>; };
+		opp-68000000-950 { required-opps = <&core_opp_950>; };
+		opp-68000000-1050 { required-opps = <&core_opp_1050>; };
+		opp-68000000-1110 { required-opps = <&core_opp_1110>; };
+		opp-102000000-800 { required-opps = <&core_opp_800>; };
+		opp-102000000-950 { required-opps = <&core_opp_950>; };
+		opp-102000000-1050 { required-opps = <&core_opp_1050>; };
+		opp-102000000-1110 { required-opps = <&core_opp_1110>; };
+		opp-204000000-800 { required-opps = <&core_opp_800>; };
+		opp-204000000-950 { required-opps = <&core_opp_950>; };
+		opp-204000000-1050 { required-opps = <&core_opp_1050>; };
+		opp-204000000-1110 { required-opps = <&core_opp_1110>; };
+		opp-264000000-800 { required-opps = <&core_opp_800>; };
+		opp-264000000-950 { required-opps = <&core_opp_950>; };
+		opp-264000000-1050 { required-opps = <&core_opp_1050>; };
+		opp-264000000-1110 { required-opps = <&core_opp_1110>; };
+		opp-300000000-850 { required-opps = <&core_opp_850>; };
+		opp-300000000-950 { required-opps = <&core_opp_950>; };
+		opp-300000000-1050 { required-opps = <&core_opp_1050>; };
+		opp-300000000-1110 { required-opps = <&core_opp_1110>; };
+		opp-348000000-850 { required-opps = <&core_opp_850>; };
+		opp-348000000-950 { required-opps = <&core_opp_950>; };
+		opp-348000000-1050 { required-opps = <&core_opp_1050>; };
+		opp-348000000-1110 { required-opps = <&core_opp_1110>; };
+		opp-396000000-950 { required-opps = <&core_opp_950>; };
+		opp-396000000-1000 { required-opps = <&core_opp_1000>; };
+		opp-396000000-1050 { required-opps = <&core_opp_1050>; };
+		opp-396000000-1110 { required-opps = <&core_opp_1110>; };
+		opp-528000000-950 { required-opps = <&core_opp_950>; };
+		opp-528000000-1000 { required-opps = <&core_opp_1000>; };
+		opp-528000000-1050 { required-opps = <&core_opp_1050>; };
+		opp-528000000-1110 { required-opps = <&core_opp_1110>; };
+		opp-600000000-950 { required-opps = <&core_opp_950>; };
+		opp-600000000-1000 { required-opps = <&core_opp_1000>; };
+		opp-600000000-1050 { required-opps = <&core_opp_1050>; };
+		opp-600000000-1110 { required-opps = <&core_opp_1110>; };
+		opp-792000000-1000 { required-opps = <&core_opp_1000>; };
+		opp-792000000-1050 { required-opps = <&core_opp_1050>; };
+		opp-792000000-1110 { required-opps = <&core_opp_1110>; };
+		opp-924000000-1100 { required-opps = <&core_opp_1100>; };
+		opp-1200000000-1100 { required-opps = <&core_opp_1100>; };
+	};
+};
+
+&tegra_pmc {
+	pd_core: core-domain {
+		#power-domain-cells = <0>;
+		operating-points-v2 = <&core_opp_table>;
+	};
+};
+
+&emc {
+	power-domains = <&pd_core>;
+};
+
+&vde {
+	operating-points-v2 = <&vde_dvfs_opp_table>;
+	power-domains = <&pd_core>;
+};
+
+&{/mmc@700b0000} {
+	operating-points-v2 = <&sdmmc_dvfs_opp_table>;
+	power-domains = <&pd_core>;
+};
+
+&{/mmc@700b0200} {
+	operating-points-v2 = <&sdmmc_dvfs_opp_table>;
+	power-domains = <&pd_core>;
+};
+
+&{/mmc@700b0400} {
+	operating-points-v2 = <&sdmmc_dvfs_opp_table>;
+	power-domains = <&pd_core>;
+};
+
+&{/mmc@700b0600} {
+	operating-points-v2 = <&sdmmc4_dvfs_opp_table>;
+	power-domains = <&pd_core>;
+};
