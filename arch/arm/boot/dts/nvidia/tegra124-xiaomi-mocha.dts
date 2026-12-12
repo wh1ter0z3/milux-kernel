@@ -666,7 +666,7 @@
 
 			cdc-mclk1 {
 				nvidia,pins = "dap_mclk1_pw4";
-				nvidia,function = "rsvd3";
+				nvidia,function = "extperiph1";
 				nvidia,pull = <TEGRA_PIN_PULL_NONE>;
 				nvidia,tristate = <TEGRA_PIN_DISABLE>;
 				nvidia,enable-input = <TEGRA_PIN_DISABLE>;
@@ -678,7 +678,7 @@
 					      "dap1_sclk_pn3";
 				nvidia,function = "i2s0";
 				nvidia,pull = <TEGRA_PIN_PULL_NONE>;
-				nvidia,tristate = <TEGRA_PIN_ENABLE>;
+				nvidia,tristate = <TEGRA_PIN_DISABLE>;
 				nvidia,enable-input = <TEGRA_PIN_ENABLE>;
 			};
 
@@ -686,7 +686,7 @@
 				nvidia,pins = "dap1_dout_pn2";
 				nvidia,function = "i2s0";
 				nvidia,pull = <TEGRA_PIN_PULL_NONE>;
-				nvidia,tristate = <TEGRA_PIN_ENABLE>;
+				nvidia,tristate = <TEGRA_PIN_DISABLE>;
 				nvidia,enable-input = <TEGRA_PIN_DISABLE>;
 			};
 
@@ -3021,5 +3021,33 @@
 			trip = <&gpu_balanced_trip>;
 			cooling-device = <&gpu 0 3>;
 		};
+	};
+};
+
+&gpio {
+	/*
+	 * Audio lines the stock kernel drives at boot (Xiaomi gpio tables, P2B schematic): the TFA9890 amplifiers'
+	 * shared reset (SPKR_LR_RST, active high) held low so they run, the codec reset line (CDC_RESET) high, and
+	 * the MAX97220 headphone amplifier's 3.3 V LDO enable (HPH_3V3_EN) high.
+	 */
+	spkr-lr-rst-hog {
+		gpio-hog;
+		gpios = <TEGRA_GPIO(A, 4) GPIO_ACTIVE_HIGH>;
+		output-low;
+		line-name = "spkr-lr-rst";
+	};
+
+	cdc-reset-hog {
+		gpio-hog;
+		gpios = <TEGRA_GPIO(X, 5) GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "cdc-reset";
+	};
+
+	hph-3v3-en-hog {
+		gpio-hog;
+		gpios = <TEGRA_GPIO(R, 2) GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "hph-3v3-en";
 	};
 };
