@@ -4673,13 +4673,14 @@ int device_move(struct device *dev, struct device *new_parent,
 {
 	int error;
 	struct device *old_parent;
-	struct kobject *new_parent_kobj;
+	struct kobject *new_parent_kobj, *old_parent_kobj;
 
 	dev = get_device(dev);
 	if (!dev)
 		return -EINVAL;
 
 	device_pm_lock();
+	old_parent_kobj = dev->kobj.parent;
 	new_parent = get_device(new_parent);
 	new_parent_kobj = get_device_parent(dev, new_parent);
 	if (IS_ERR(new_parent_kobj)) {
@@ -4726,6 +4727,18 @@ int device_move(struct device *dev, struct device *new_parent,
 			goto out;
 		}
 	}
+
+	/*
+	 * Drop the reference get_device_parent() took on the glue directory the
+	 * device lived in, as device_del() does, and remove it if it is now empty.
+	 * Left behind, it stayed on the class glue_dirs list pointing at the old
+	 * parent's kobject: once that parent was deleted and a new device was
+	 * registered at the same address (an embedded struct device that is
+	 * re-added, e.g. a UDC's gadget), get_device_parent() handed out the dead
+	 * glue directory and a later move under it failed with -ENOENT.
+	 */
+	cleanup_glue_dir(dev, old_parent_kobj);
+
 	switch (dpm_order) {
 	case DPM_ORDER_NONE:
 		break;
