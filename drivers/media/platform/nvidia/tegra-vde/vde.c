@@ -564,6 +564,7 @@ static const struct tegra_coded_fmt_desc tegra20_coded_fmts[] = {
 static const struct tegra_vde_soc tegra124_vde_soc = {
 	.supports_ref_pic_marking = true,
 	.supports_block_linear = true,
+	.supports_high_profile = true,
 	.coded_fmts = tegra124_coded_fmts,
 	.num_coded_fmts = ARRAY_SIZE(tegra124_coded_fmts),
 };

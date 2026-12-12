@@ -37,6 +37,14 @@ struct tegra_vde_h264_decoder_ctx {
 	unsigned int pic_order_present_flag;
 	unsigned int num_ref_idx_l0_active_minus1;
 	unsigned int num_ref_idx_l1_active_minus1;
+	/* Tegra124 Main/High profile coding tools */
+	unsigned int entropy_coding_mode_flag;
+	unsigned int transform_8x8_mode_flag;
+	unsigned int weighted_pred_flag;
+	unsigned int weighted_bipred_idc;
+	unsigned int second_chroma_qp_index_offset;
+	unsigned int monochrome;
+	unsigned int tool_mode;
 };
 
 struct h264_reflists {
@@ -335,6 +343,16 @@ static int tegra_vde_setup_hw_context(struct tegra_vde *vde,
 
 	value = ctx->pic_width_in_mbs << 11 | ctx->pic_height_in_mbs << 3;
 
+	if (vde->soc->supports_high_profile) {
+		value |= ctx->tool_mode << 25;
+
+		tegra_vde_writel(vde,
+				 !!ctx->entropy_coding_mode_flag << 0 |
+				 !!ctx->monochrome << 1 |
+				 !!ctx->transform_8x8_mode_flag << 3,
+				 vde->bsev, BSE_CODING_TOOLS);
+	}
+
 	tegra_vde_writel(vde, value, vde->bsev, 0x88);
 
 	err = tegra_vde_wait_bsev(vde, false);
@@ -372,7 +390,14 @@ static int tegra_vde_setup_hw_context(struct tegra_vde *vde,
 
 	tegra_vde_writel(vde, value, vde->sxe, 0x10);
 
-	value = !ctx->baseline_profile << 17;
+	/*
+	 * Coding tool mode: 0 baseline, 1 main, 2 high (8x8 transform or
+	 * separate Cr QP offset); the older SoCs only know 0 and 1.
+	 */
+	if (vde->soc->supports_high_profile)
+		value = ctx->tool_mode << 17;
+	else
+		value = !ctx->baseline_profile << 17;
 	value |= ctx->level_idc << 13;
 	value |= ctx->log2_max_pic_order_cnt_lsb << 7;
 	value |= ctx->pic_order_cnt_type << 5;
@@ -390,6 +415,14 @@ static int tegra_vde_setup_hw_context(struct tegra_vde *vde,
 	value |= ctx->num_ref_idx_l0_active_minus1 << 5;
 	value |= ctx->num_ref_idx_l1_active_minus1 << 10;
 	value |= !!ctx->constrained_intra_pred_flag << 15;
+
+	if (vde->soc->supports_high_profile) {
+		value |= !!ctx->weighted_pred_flag << 17;
+		value |= ctx->weighted_bipred_idc << 18;
+		value |= !!ctx->entropy_coding_mode_flag << 20;
+		value |= !!ctx->transform_8x8_mode_flag << 21;
+		value |= ctx->second_chroma_qp_index_offset << 22;
+	}
 
 	tegra_vde_writel(vde, value, vde->sxe, 0x48);
 
@@ -881,9 +914,46 @@ static int tegra_vde_h264_setup_context(struct tegra_ctx *ctx,
 	tegra_vde_prepare_control_data(ctx, V4L2_CID_STATELESS_H264_SPS);
 	tegra_vde_prepare_control_data(ctx, V4L2_CID_STATELESS_H264_PPS);
 
-	/* CABAC unsupported by hardware, requires software preprocessing */
-	if (h->pps->flags & V4L2_H264_PPS_FLAG_ENTROPY_CODING_MODE)
-		return -EOPNOTSUPP;
+	/*
+	 * Tegra20/30: CABAC unsupported by hardware, requires software
+	 * preprocessing. Tegra124 decodes CABAC and the High profile tools,
+	 * except custom scaling matrices (not implemented yet).
+	 */
+	if (!vde->soc->supports_high_profile) {
+		if (h->pps->flags & V4L2_H264_PPS_FLAG_ENTROPY_CODING_MODE)
+			return -EOPNOTSUPP;
+	} else {
+		if (h->pps->flags & V4L2_H264_PPS_FLAG_SCALING_MATRIX_PRESENT)
+			return -EOPNOTSUPP;
+
+		if (h->sps->chroma_format_idc > 1 ||
+		    h->sps->bit_depth_luma_minus8 ||
+		    h->sps->bit_depth_chroma_minus8)
+			return -EOPNOTSUPP;
+
+		if (h->pps->flags & V4L2_H264_PPS_FLAG_ENTROPY_CODING_MODE)
+			h264->entropy_coding_mode_flag = 1;
+
+		if (h->pps->flags & V4L2_H264_PPS_FLAG_TRANSFORM_8X8_MODE)
+			h264->transform_8x8_mode_flag = 1;
+
+		if (h->pps->flags & V4L2_H264_PPS_FLAG_WEIGHTED_PRED)
+			h264->weighted_pred_flag = 1;
+
+		h264->weighted_bipred_idc = h->pps->weighted_bipred_idc & 3;
+		h264->second_chroma_qp_index_offset =
+			h->pps->second_chroma_qp_index_offset & 0x1f;
+		h264->monochrome = h->sps->chroma_format_idc == 0;
+
+		if (h->sps->profile_idc == 66)
+			h264->tool_mode = 0;
+		else if (h264->transform_8x8_mode_flag ||
+			 h->pps->second_chroma_qp_index_offset !=
+			 h->pps->chroma_qp_index_offset)
+			h264->tool_mode = 2;
+		else
+			h264->tool_mode = 1;
+	}
 
 	if (h->decode_params->flags & V4L2_H264_DECODE_PARAM_FLAG_FIELD_PIC)
 		return -EOPNOTSUPP;

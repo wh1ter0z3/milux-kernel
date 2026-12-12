@@ -30,6 +30,7 @@
 #define INTR_STATUS		0x18
 #define BSE_INT_ENB		0x40
 #define BSE_CONFIG		0x44
+#define BSE_CODING_TOOLS	0xA4	/* Tegra124 */
 
 #define BSE_ICMDQUE_EMPTY	BIT(3)
 #define BSE_DMA_BUSY		BIT(23)
@@ -85,6 +86,7 @@ struct tegra_coded_fmt_desc {
 struct tegra_vde_soc {
 	bool supports_ref_pic_marking;
 	bool supports_block_linear;
+	bool supports_high_profile;
 	const struct tegra_coded_fmt_desc *coded_fmts;
 	u32 num_coded_fmts;
 };

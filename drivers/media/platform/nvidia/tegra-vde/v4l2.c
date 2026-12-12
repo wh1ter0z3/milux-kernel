@@ -796,8 +796,16 @@ static int tegra_init_ctrls(struct tegra_ctx *ctx)
 		return err;
 
 	for (i = 0; i < ARRAY_SIZE(ctrl_cfgs); i++) {
-		ctx->ctrls[i] = v4l2_ctrl_new_custom(&ctx->hdl, &ctrl_cfgs[i],
-						     NULL);
+		struct v4l2_ctrl_config cfg = ctrl_cfgs[i];
+
+		if (cfg.id == V4L2_CID_MPEG_VIDEO_H264_PROFILE &&
+		    ctx->vde->soc->supports_high_profile) {
+			cfg.max = V4L2_MPEG_VIDEO_H264_PROFILE_HIGH;
+			cfg.menu_skip_mask =
+				BIT(V4L2_MPEG_VIDEO_H264_PROFILE_EXTENDED);
+		}
+
+		ctx->ctrls[i] = v4l2_ctrl_new_custom(&ctx->hdl, &cfg, NULL);
 		if (ctx->hdl.error) {
 			err = ctx->hdl.error;
 			goto free_ctrls;
