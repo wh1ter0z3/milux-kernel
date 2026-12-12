@@ -124,5 +124,11 @@ void tegra30_hotplug_shutdown(void);
 void tegra20_tear_down_cpu(void);
 void tegra30_tear_down_cpu(void);
 
+/* LP1 through the Mi Pad's TLK secure monitor (reset.c, pm.c) */
+extern u32 tegra30_iram_start;
+void tegra30_tear_down_core(void);
+int tegra30_sleep_core_tlk(unsigned long resume);
+extern u32 tegra_tlk_lp1_resume;
+
 #endif
 #endif

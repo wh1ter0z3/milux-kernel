@@ -314,6 +314,42 @@ ENTRY(tegra30_sleep_core_finish)
 ENDPROC(tegra30_sleep_core_finish)
 
 /*
+ * tegra30_sleep_core_tlk(unsigned long resume)
+ *
+ * LP1 under NVIDIA's TLK secure monitor (Xiaomi Mi Pad, PSCI 0.2 TLK). TLK locks the CPU reset
+ * vector, so it has to take part: PSCI CPU_SUSPEND with its LP1 power_state (0x01010002) saves the
+ * secure state, points the reset vector at its own LP1 resume code in TZRAM, cleans the caches and
+ * enters tegra30_tear_down_core in IRAM (the vector registered with SIP 0x82000013) non-secure, with
+ * the MMU and caches off and r4-r7 = PMC, CAR, flow controller, TMRUS, as tegra30_sleep_core_finish
+ * does. After the wake TLK returns to @resume (the IRAM reset handler, which goes on to
+ * tegra30_lp1_reset). Only comes back if TLK refuses, with its error code.
+ */
+ENTRY(tegra30_sleep_core_tlk)
+	stmfd	sp!, {r4, lr}
+	mov	r4, r0
+	mov	r0, #TEGRA_FLUSH_CACHE_ALL
+	bl	tegra_disable_clean_inv_dcache
+
+	mov32	r0, 0x84000001			@ PSCI 0.2 CPU_SUSPEND
+	mov32	r1, 0x01010002			@ StateID 2 (LP1), power down, cluster
+	mov	r2, r4
+	mov	r3, #0
+	.arch_extension sec
+	smc	#0
+
+	/* refused: rejoin coherency and turn the D-cache back on */
+	mrc	p15, 0, r1, c1, c0, 1
+	orr	r1, r1, #(1 << 6)		@ ACTLR.SMP
+	mcr	p15, 0, r1, c1, c0, 1
+	isb
+	mrc	p15, 0, r1, c1, c0, 0
+	orr	r1, r1, #(1 << 2)		@ SCTLR.C
+	mcr	p15, 0, r1, c1, c0, 0
+	isb
+	ldmfd	sp!, {r4, pc}
+ENDPROC(tegra30_sleep_core_tlk)
+
+/*
  * tegra30_pm_secondary_cpu_suspend(unsigned long unused_arg)
  *
  * Enters LP2 on secondary CPU by exiting coherency and powergating the CPU.
@@ -647,6 +683,7 @@ tegra_pll_state:
  * copied into and executed from IRAM
  * puts memory in self-refresh for LP0 and LP1
  */
+	.globl tegra30_tear_down_core
 tegra30_tear_down_core:
 	bl	tegra30_sdram_self_refresh
 	bl	tegra30_switch_cpu_to_clk32k

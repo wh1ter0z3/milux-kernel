@@ -34,6 +34,9 @@
 
 static bool is_enabled;
 
+/* IRAM address TLK resumes LP1 at (the reset handler); 0 unless LP1 goes through TLK */
+u32 tegra_tlk_lp1_resume;
+
 static void __init tegra_cpu_reset_handler_set(const u32 reset_address)
 {
 	void __iomem *evp_cpu_reset =
@@ -78,6 +81,7 @@ static void __init tegra_cpu_reset_handler_enable(void)
 	 * controller SMP path works. Opt-in from the DT; a refusal leaves us on one CPU instead of BUG().
 	 */
 	if (of_property_read_bool(of_root, "nvidia,mocha-secure-reset-vector")) {
+		u32 lp1_vector = reset_address;
 		struct arm_smccc_res res;
 
 		arm_smccc_smc(0x82000001, reset_address, 0, 0, 0, 0, 0, 0, &res);
@@ -92,12 +96,20 @@ static void __init tegra_cpu_reset_handler_enable(void)
 			/*
 			 * Its CPU_SUSPEND only powers a core down (C7, power_state 0x10005) once the kernel has
 			 * registered the IRAM entry points of its LP1 and LP0 code (SIP 0x82000013, which the
-			 * vendor kernel issues in tegra_init_suspend()); until then it returns at once. TLK
-			 * only jumps to them for LP1/LP0, which Linux never requests here (no
-			 * nvidia,suspend-mode), so the IRAM reset handler stands in for both.
+			 * vendor kernel issues in tegra_init_suspend()); until then it returns at once.
+			 * x1 is entered for LP1 with the memory clock stopped in idle (0x00010003, unused
+			 * here: the IRAM reset handler stands in), x2 for LP1 (0x01010002) and LP0: TLK jumps
+			 * there non-secure with the MMU off, so it is the IRAM copy of tegra30_tear_down_core
+			 * that pm.c puts in place for LP1 (tegra30_sleep_core_tlk()).
 			 */
-			arm_smccc_smc(0x82000013, reset_address, reset_address, 0, 0, 0, 0, 0, &res);
-			pr_info("mocha: TLK suspend vectors %#x -> %#lx\n", reset_address, res.a0);
+			if (IS_ENABLED(CONFIG_PM_SLEEP))
+				lp1_vector = TEGRA_IRAM_LPx_RESUME_AREA +
+					     ((u32)tegra30_tear_down_core - (u32)&tegra30_iram_start);
+			arm_smccc_smc(0x82000013, reset_address, lp1_vector, 0, 0, 0, 0, 0, &res);
+			pr_info("mocha: TLK suspend vectors %#x %#x -> %#lx\n", reset_address, lp1_vector,
+				res.a0);
+			if (IS_ENABLED(CONFIG_PM_SLEEP))
+				tegra_tlk_lp1_resume = reset_address;
 			return;
 		}
 		/*

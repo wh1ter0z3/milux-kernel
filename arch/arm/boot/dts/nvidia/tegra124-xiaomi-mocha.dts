@@ -1619,6 +1619,12 @@
 	};
 
 	pmc@7000e400 {
+		/*
+		 * LP1 (CPU rail off through CPU_PWR_REQ = Palmas ENABLE1, DRAM in self-refresh), entered
+		 * through TLK's PSCI CPU_SUSPEND (arch/arm/mach-tegra/pm.c). The vendor kernel used LP0;
+		 * mainline caps 32-bit Tegra at LP1. CPU timers match the vendor's (500/300 us).
+		 */
+		nvidia,suspend-mode = <1>;
 		nvidia,cpu-pwr-good-time = <500>;
 		nvidia,cpu-pwr-off-time = <300>;
 		nvidia,core-pwr-good-time = <3845 3845>;

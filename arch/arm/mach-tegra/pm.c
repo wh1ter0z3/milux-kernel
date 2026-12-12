@@ -235,6 +235,14 @@ enum tegra_suspend_mode tegra_pm_validate_suspend_mode(
 
 static int tegra_sleep_core(unsigned long v2p)
 {
+	/* Mi Pad: the TLK secure monitor owns the reset vector and enters LP1 itself */
+	if (tegra_tlk_lp1_resume) {
+		int err = tegra30_sleep_core_tlk(tegra_tlk_lp1_resume);
+
+		pr_err("TLK refused LP1: %d\n", err);
+		return err ?: -EIO;
+	}
+
 	/*
 	 * Cache have to be disabled with MMU-on if cache maintenance is done
 	 * via Trusted Foundations firmware. This is a no-op on Tegra114+.
