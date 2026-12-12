@@ -24,6 +24,7 @@
 #include <linux/string.h>
 
 #include <soc/tegra/fuse.h>
+#include <soc/tegra/pmc.h>
 #include <soc/tegra/mc.h>
 
 #include "mc.h"
@@ -1389,8 +1390,24 @@ static int tegra124_emc_probe(struct platform_device *pdev)
 				     "failed to get EMC clock\n");
 
 	err = tegra124_emc_opp_table_init(emc);
-	if (err)
+	if (err == -EPROBE_DEFER)
 		return err;
+	if (err) {
+		/*
+		 * Run the memory without OPPs (plain clock rate changes) rather
+		 * than not at all, and keep the nominal core voltage, since the
+		 * EMC can't vote for its voltage then.
+		 */
+		const char *clk_names[] = { NULL, NULL };
+		struct dev_pm_opp_config config = { .clk_names = clk_names };
+
+		tegra_pmc_core_dvfs_veto(&pdev->dev, err);
+
+		err = devm_pm_opp_set_config(&pdev->dev, &config);
+		if (err < 0)
+			return dev_err_probe(&pdev->dev, err,
+					     "failed to set OPP clock\n");
+	}
 
 	tegra_emc_rate_requests_init(&emc->reqs, &pdev->dev);
 
