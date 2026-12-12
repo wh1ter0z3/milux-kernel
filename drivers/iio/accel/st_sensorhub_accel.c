@@ -788,7 +788,14 @@ static struct st_hub_sensor *st_hub_sensor_init(struct st_hub *hub,
 	s->hub = hub;
 	s->desc = desc;
 	s->gain = gain;
-	s->odr = desc->odr_avail[1];
+	/*
+	 * Lowest rate by default: the sensors are only polled (iio-sensor-proxy
+	 * reads the accelerometer for autorotation), and every sample the hub
+	 * takes raises a data-ready interrupt that costs an I2C exchange. At
+	 * 15 Hz that kept the I2C bus and the CPUs busy ~300 wakeups/s on an
+	 * idle desktop. Faster rates stay available in sampling_frequency.
+	 */
+	s->odr = desc->odr_avail[0];
 	INIT_DELAYED_WORK(&s->off_work, st_hub_sensor_off_work);
 
 	ret = devm_mutex_init(dev, &s->lock);
