@@ -1136,6 +1136,7 @@
 				led-cur = /bits/ 8 <0x14>;
 				max-cur = /bits/ 8 <0xff>;
 
+				chan-name = "red:status";
 				color = <LED_COLOR_ID_RED>;
 				function = LED_FUNCTION_STATUS;
 			};
@@ -1146,6 +1147,7 @@
 				led-cur = /bits/ 8 <0x14>;
 				max-cur = /bits/ 8 <0xff>;
 
+				chan-name = "green:status";
 				color = <LED_COLOR_ID_GREEN>;
 				function = LED_FUNCTION_STATUS;
 			};
@@ -1156,6 +1158,7 @@
 				led-cur = /bits/ 8 <0x14>;
 				max-cur = /bits/ 8 <0xff>;
 
+				chan-name = "blue:status";
 				color = <LED_COLOR_ID_BLUE>;
 				function = LED_FUNCTION_STATUS;
 			};
