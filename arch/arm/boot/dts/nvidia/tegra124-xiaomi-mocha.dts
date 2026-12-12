@@ -1312,10 +1312,14 @@
 			input-current-limit-microamp = <3000000>;
 			input-voltage-limit-microvolt = <4280000>;
 
+			/* OTG boost (REG01 CHG_CONFIG = 10; the OTG pin is pulled high) */
 			usb_otg_vbus: usb-otg-vbus {
 				regulator-name = "usb_otg_vbus";
 				regulator-min-microvolt = <5000000>;
 				regulator-max-microvolt = <5000000>;
+				/* BOOST_LIM 500 mA (USB 2.0 budget): the worn cell browns out on large load steps */
+				regulator-min-microamp = <500000>;
+				regulator-max-microamp = <500000>;
 			};
 		};
 	};
@@ -2608,9 +2612,17 @@
 	usb1: usb@7d000000 {
 		compatible = "nvidia,tegra124-udc";
 		status = "okay";
-		/* device-only for now (USB networking/SSH): OTG role detection doesn't work on this board yet */
-		dr_mode = "peripheral";
-		mocha,force-vbus-active;
+		/*
+		 * Dual role: USB_ID goes only to the Palmas (Tegra USB0_ID is not fitted) and VBUS
+		 * is not sensed by the SoC, so both come from extcon: VBUS from the charger
+		 * (bq24192 VBUS_STAT), ID from the Palmas ID comparator. Host VBUS is the
+		 * bq24192 OTG boost. The role can also be forced from userspace through the
+		 * usb-role-switch (/sys/class/usb_role/).
+		 */
+		dr_mode = "otg";
+		usb-role-switch;
+		extcon = <&bq24192>, <&palmas_extcon>; /* vbus, id */
+		vbus-supply = <&usb_otg_vbus>;
 
 		hnp-disable;
 		srp-disable;
@@ -2625,7 +2637,8 @@
 
 	usb-phy@7d000000 {
 		status = "okay";
-		dr_mode = "peripheral";
+		dr_mode = "otg";
+		/* no VBUS sense on this PHY: report a valid B session for the device role */
 		mocha,b-session-valid;
 		nvidia,xcvr-lsfslew = <2>;
 		nvidia,xcvr-lsrslew = <2>;

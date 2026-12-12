@@ -711,12 +711,19 @@ static int utmi_phy_power_on(struct tegra_usb_phy *phy)
 
 	if (phy->soc_config->requires_usbmode_setup) {
 		val = readl_relaxed(base + USB_USBMODE);
-		val &= ~USB_USBMODE_MASK;
-		if (phy->mode == USB_DR_MODE_HOST)
-			val |= USB_USBMODE_HOST;
-		else
-			val |= USB_USBMODE_DEVICE;
-		writel_relaxed(val, base + USB_USBMODE);
+		/*
+		 * In OTG mode the controller driver owns the role: keep a mode it has
+		 * already set (host after an ID switch), so that leaving LPM does not
+		 * turn the controller back into a device.
+		 */
+		if (phy->mode != USB_DR_MODE_OTG || !(val & USB_USBMODE_MASK)) {
+			val &= ~USB_USBMODE_MASK;
+			if (phy->mode == USB_DR_MODE_HOST)
+				val |= USB_USBMODE_HOST;
+			else
+				val |= USB_USBMODE_DEVICE;
+			writel_relaxed(val, base + USB_USBMODE);
+		}
 	}
 
 	if (!phy->is_legacy_phy)

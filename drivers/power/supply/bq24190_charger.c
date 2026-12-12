@@ -231,7 +231,9 @@ struct bq24190_dev_info {
 	char				model_name[I2C_NAME_SIZE];
 	bool				initialized;
 	bool				irq_event;
-	bool				otg_vbus_enabled;
+	bool				otg_vbus_enabled;	/* boost on in the chip */
+	bool				otg_vbus_requested;	/* regulator enabled by its consumer */
+	u32				otg_boost_lim;		/* boost current limit (uA), 0: chip default */
 	int				charge_type;
 	u16				sys_min;
 	u16				iprechg;
@@ -542,6 +544,47 @@ static ssize_t bq24190_sysfs_store(struct device *dev,
 }
 #endif
 
+/*
+ * Start the 5 V boost onto VBUS with the board's boost current limit, but never while an external source
+ * supplies VBUS (a charger, or a powered hub behind the OTG adapter): the boost would only fight it, and
+ * CHG_CONFIG = OTG would keep the battery from charging. The consumer then runs from that source.
+ */
+static int bq24190_start_otg_boost(struct bq24190_dev_info *bdi)
+{
+	u8 ss_reg, vbus_stat;
+	int ret;
+
+	ret = bq24190_read(bdi, BQ24190_REG_SS, &ss_reg);
+	if (ret < 0)
+		return ret;
+
+	vbus_stat = (ss_reg & BQ24190_REG_SS_VBUS_STAT_MASK) >> BQ24190_REG_SS_VBUS_STAT_SHIFT;
+	if ((ss_reg & BQ24190_REG_SS_PG_STAT_MASK) && (vbus_stat == 0x1 || vbus_stat == 0x2)) {
+		dev_warn(bdi->dev, "VBUS is supplied externally, not starting the OTG boost\n");
+		bdi->otg_vbus_enabled = false;
+		return 0;
+	}
+
+	if (bdi->otg_boost_lim) {
+		ret = bq24190_write_mask(bdi, BQ24190_REG_POC,
+					 BQ24190_REG_POC_BOOST_LIM_MASK,
+					 BQ24190_REG_POC_BOOST_LIM_SHIFT,
+					 bdi->otg_boost_lim > 500000);
+		if (ret < 0)
+			return ret;
+	}
+
+	bdi->otg_vbus_enabled = true;
+	ret = bq24190_write_mask(bdi, BQ24190_REG_POC,
+				 BQ24190_REG_POC_CHG_CONFIG_MASK,
+				 BQ24190_REG_POC_CHG_CONFIG_SHIFT,
+				 BQ24190_REG_POC_CHG_CONFIG_OTG);
+	if (ret < 0)
+		bdi->otg_vbus_enabled = false;
+
+	return ret;
+}
+
 static int bq24190_set_otg_vbus(struct bq24190_dev_info *bdi, bool enable)
 {
 	union power_supply_propval val = { .intval = bdi->charge_type };
@@ -553,14 +596,13 @@ static int bq24190_set_otg_vbus(struct bq24190_dev_info *bdi, bool enable)
 		return ret;
 	}
 
-	bdi->otg_vbus_enabled = enable;
-	if (enable)
-		ret = bq24190_write_mask(bdi, BQ24190_REG_POC,
-					 BQ24190_REG_POC_CHG_CONFIG_MASK,
-					 BQ24190_REG_POC_CHG_CONFIG_SHIFT,
-					 BQ24190_REG_POC_CHG_CONFIG_OTG);
-	else
+	bdi->otg_vbus_requested = enable;
+	if (enable) {
+		ret = bq24190_start_otg_boost(bdi);
+	} else {
+		bdi->otg_vbus_enabled = false;
 		ret = bq24190_charger_set_charge_type(bdi, &val);
+	}
 
 	pm_runtime_put_autosuspend(bdi->dev);
 
@@ -682,10 +724,69 @@ static int bq24296_vbus_is_enabled(struct regulator_dev *dev)
 	return bdi->otg_vbus_enabled;
 }
 
+/* REG01 BOOST_LIM: 500 mA or 1.3 A; applied at every boost start (the chip resets it on suspend/resume) */
+static int bq24190_vbus_set_current_limit(struct regulator_dev *dev, int min_uA, int max_uA)
+{
+	struct bq24190_dev_info *bdi = rdev_get_drvdata(dev);
+	u32 lim;
+	int ret;
+
+	if (min_uA <= 1300000 && max_uA >= 1300000)
+		lim = 1300000;
+	else if (min_uA <= 500000 && max_uA >= 500000)
+		lim = 500000;
+	else
+		return -EINVAL;
+
+	bdi->otg_boost_lim = lim;
+	if (!bdi->otg_vbus_enabled)
+		return 0;
+
+	ret = pm_runtime_resume_and_get(bdi->dev);
+	if (ret < 0)
+		return ret;
+
+	ret = bq24190_write_mask(bdi, BQ24190_REG_POC,
+				 BQ24190_REG_POC_BOOST_LIM_MASK,
+				 BQ24190_REG_POC_BOOST_LIM_SHIFT,
+				 lim > 500000);
+
+	pm_runtime_put_autosuspend(bdi->dev);
+
+	return ret;
+}
+
+static int bq24190_vbus_get_current_limit(struct regulator_dev *dev)
+{
+	struct bq24190_dev_info *bdi = rdev_get_drvdata(dev);
+	int ret;
+	u8 v;
+
+	if (bdi->otg_boost_lim)
+		return bdi->otg_boost_lim;
+
+	ret = pm_runtime_resume_and_get(bdi->dev);
+	if (ret < 0)
+		return ret;
+
+	ret = bq24190_read_mask(bdi, BQ24190_REG_POC,
+				BQ24190_REG_POC_BOOST_LIM_MASK,
+				BQ24190_REG_POC_BOOST_LIM_SHIFT, &v);
+
+	pm_runtime_put_autosuspend(bdi->dev);
+
+	if (ret < 0)
+		return ret;
+
+	return v ? 1300000 : 500000;
+}
+
 static const struct regulator_ops bq24190_vbus_ops = {
 	.enable = bq24190_vbus_enable,
 	.disable = bq24190_vbus_disable,
 	.is_enabled = bq24190_vbus_is_enabled,
+	.set_current_limit = bq24190_vbus_set_current_limit,
+	.get_current_limit = bq24190_vbus_get_current_limit,
 };
 
 static const struct regulator_desc bq24190_vbus_desc = {
@@ -1797,14 +1898,17 @@ static const struct power_supply_desc bq24190_battery_desc = {
 
 static int bq24190_configure_usb_otg(struct bq24190_dev_info *bdi, u8 ss_reg)
 {
-	bool otg_enabled;
+	bool usb_in;
+	u8 vbus_stat;
 	int ret;
 
-	otg_enabled = !!(ss_reg & BQ24190_REG_SS_VBUS_STAT_MASK);
-	ret = extcon_set_state_sync(bdi->edev, EXTCON_USB, otg_enabled);
+	/* VBUS_STAT 11 is our own OTG boost, not a USB host or charger at the input */
+	vbus_stat = (ss_reg & BQ24190_REG_SS_VBUS_STAT_MASK) >> BQ24190_REG_SS_VBUS_STAT_SHIFT;
+	usb_in = vbus_stat == 0x1 || vbus_stat == 0x2;
+	ret = extcon_set_state_sync(bdi->edev, EXTCON_USB, usb_in);
 	if (ret < 0)
 		dev_err(bdi->dev, "Can't set extcon state to %d: %d\n",
-			otg_enabled, ret);
+			usb_in, ret);
 
 	return ret;
 }
@@ -1854,6 +1958,16 @@ static void bq24190_check_status(struct bq24190_dev_info *bdi)
 			alert_charger = true;
 		bdi->f_reg = f_reg;
 		mutex_unlock(&bdi->f_reg_lock);
+
+		/*
+		 * Boost overloaded, or VBUS driven from outside: leave OTG mode (back to charging) rather than keep
+		 * boosting into it. It starts again when the consumer re-enables VBUS (OTG adapter re-plugged).
+		 */
+		if ((f_reg & BQ24190_REG_F_BOOST_FAULT_MASK) && bdi->otg_vbus_enabled &&
+		    bdi->info->set_otg_vbus) {
+			dev_warn(bdi->dev, "OTG boost fault, VBUS boost stopped\n");
+			bdi->info->set_otg_vbus(bdi, false);
+		}
 	}
 
 	if (ss_reg != bdi->ss_reg) {
@@ -2345,6 +2459,7 @@ static __maybe_unused int bq24190_pm_suspend(struct device *dev)
 		dev_warn(bdi->dev, "pm_runtime_get failed: %i\n", error);
 
 	bq24190_register_reset(bdi);
+	bdi->otg_vbus_enabled = false;	/* the reset left OTG mode; restarted on resume */
 	/*
 	 * The reset re-arms the chip's I2C watchdog (40 s), which nobody kicks
 	 * while the system sleeps: it would expire, reset the charge settings
@@ -2374,7 +2489,10 @@ static __maybe_unused int bq24190_pm_resume(struct device *dev)
 		dev_warn(bdi->dev, "pm_runtime_get failed: %i\n", error);
 
 	bq24190_register_reset(bdi);
+	bdi->otg_vbus_enabled = false;
 	bq24190_set_config(bdi);
+	if (bdi->otg_vbus_requested && bdi->info->set_otg_vbus == bq24190_set_otg_vbus)
+		bq24190_start_otg_boost(bdi);
 	bq24190_read(bdi, BQ24190_REG_SS, &bdi->ss_reg);
 
 	if (error >= 0) {
