@@ -1142,7 +1142,7 @@
 			reg = <0x1c>;
 		};
 
-		audio-codec@34 {
+		tfa9890_r: audio-codec@34 {
 			compatible = "nxp,tfa9890";
 			reg = <0x34>;
 
@@ -1152,7 +1152,7 @@
 			#sound-dai-cells = <0>;
 		};
 
-		audio-codec@37 {
+		tfa9890_l: audio-codec@37 {
 			compatible = "nxp,tfa9890";
 			reg = <0x37>;
 
@@ -3070,17 +3070,21 @@
 
 		/*
 		 * Headphones: HPOL/HPOR -> MAX97220 (U702), enabled by its SHDN line (PX1, high = on) while the
-		 * headphone path is powered. Headset mic: IN1 with MICBIAS1.
+		 * headphone path is powered. Headset mic: IN1 with MICBIAS1. Speakers: the two TFA9890s (DSP bypass)
+		 * on the codec's AIF2, linked codec to codec.
 		 */
 		nvidia,audio-routing =
 			"Headphone", "HPOR",
 			"Headphone", "HPOL",
+			"Speakers", "Speaker Left OUT",
+			"Speakers", "Speaker Right OUT",
 			"Headset Mic", "MICBIAS1",
 			"IN1P", "Headset Mic",
 			"IN1N", "Headset Mic";
 
 		nvidia,i2s-controller = <&tegra_i2s0>;
 		nvidia,audio-codec = <&rt5671>;
+		nvidia,speaker-amps = <&tfa9890_l>, <&tfa9890_r>;
 
 		nvidia,hp-mute-gpios = <&gpio TEGRA_GPIO(X, 1) GPIO_ACTIVE_LOW>;
 
