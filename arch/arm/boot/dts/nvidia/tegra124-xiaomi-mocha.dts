@@ -664,6 +664,31 @@
 				nvidia,enable-input = <TEGRA_PIN_ENABLE>;
 			};
 
+			/* sensor hub: SNSR_1V8_EN, SNR_HUB_RST and SNR_HUB_BOOT (BOOT0), as the stock pinmux */
+			imu-1v8-en {
+				nvidia,pins = "pbb5";
+				nvidia,function = "rsvd3";
+				nvidia,pull = <TEGRA_PIN_PULL_NONE>;
+				nvidia,tristate = <TEGRA_PIN_DISABLE>;
+				nvidia,enable-input = <TEGRA_PIN_DISABLE>;
+			};
+
+			imu-rst {
+				nvidia,pins = "clk2_out_pw5";
+				nvidia,function = "rsvd2";
+				nvidia,pull = <TEGRA_PIN_PULL_NONE>;
+				nvidia,tristate = <TEGRA_PIN_DISABLE>;
+				nvidia,enable-input = <TEGRA_PIN_DISABLE>;
+			};
+
+			imu-boot {
+				nvidia,pins = "clk2_req_pcc5";
+				nvidia,function = "rsvd2";
+				nvidia,pull = <TEGRA_PIN_PULL_NONE>;
+				nvidia,tristate = <TEGRA_PIN_DISABLE>;
+				nvidia,enable-input = <TEGRA_PIN_DISABLE>;
+			};
+
 			cdc-mclk1 {
 				nvidia,pins = "dap_mclk1_pw4";
 				nvidia,function = "extperiph1";
@@ -1213,6 +1238,29 @@
 			vib-overdrive-mv = <3400>;
 
 			vbat-supply = <&vdd_3v3_sys>;
+		};
+
+		/*
+		 * STM32F401 sensor hub running ST's LSM6DB0 firmware (accelerometer, gyroscope, magnetometer
+		 * behind it). Lines from the stock DT: irq PR3, wake PS0, reset PW5 (active low). The firmware
+		 * already reports in the Android device frame (portrait natural orientation; the stock HAL
+		 * passes it on unchanged): x right, y up, z out of the screen, +1 g on the axis pointing up.
+		 * iio-sensor-proxy wants the gravity vector instead (y = -1 g held upright), hence -I.
+		 */
+		sensor-hub@8 {
+			compatible = "st,lsm6db0";
+			reg = <0x08>;
+
+			interrupt-parent = <&gpio>;
+			interrupts = <TEGRA_GPIO(R, 3) IRQ_TYPE_EDGE_RISING>;
+
+			vdd-supply = <&vdd_1v8_sensors>;
+			reset-gpios = <&gpio TEGRA_GPIO(W, 5) GPIO_ACTIVE_LOW>;
+			wakeup-gpios = <&gpio TEGRA_GPIO(S, 0) GPIO_ACTIVE_HIGH>;
+
+			mount-matrix = "-1", "0", "0",
+				       "0", "-1", "0",
+				       "0", "0", "-1";
 		};
 	};
 
@@ -2814,6 +2862,22 @@
 		vin-supply = <&vdd_3v3_sys>;
 	};
 
+	/*
+	 * SNSR_1V8_EN (PBB5), which the stock kernel drives high from boot. Kept on: the hub keeps its
+	 * running firmware only while powered, and its sensors are switched off by command when unused.
+	 */
+	vdd_1v8_sensors: regulator-sensors {
+		compatible = "regulator-fixed";
+		regulator-name = "vdd_1v8_sensors";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		regulator-always-on;
+		regulator-boot-on;
+		gpio = <&gpio TEGRA_GPIO(BB, 5) GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		vin-supply = <&vdd_1v8_vio>;
+	};
+
 	thermal-sensor@700e2000 {
 		throttle-cfgs {
 			/*
@@ -3077,6 +3141,14 @@
 		gpios = <TEGRA_GPIO(R, 2) GPIO_ACTIVE_HIGH>;
 		output-high;
 		line-name = "hph-3v3-en";
+	};
+
+	/* sensor hub BOOT0 (SNR_HUB_BOOT): low (start from its flash, not the ST ROM bootloader), as the stock kernel holds it */
+	imu-boot-hog {
+		gpio-hog;
+		gpios = <TEGRA_GPIO(CC, 5) GPIO_ACTIVE_HIGH>;
+		output-low;
+		line-name = "sensor-hub-boot0";
 	};
 };
 
