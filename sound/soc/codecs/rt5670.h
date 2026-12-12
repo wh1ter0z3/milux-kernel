@@ -22,6 +22,9 @@
 #define RT5670_CJ_CTRL2				0x0b
 #define RT5670_CJ_CTRL3				0x0c
 #define RT5670_IN2				0x0e
+/* RT5671: IN2 moves to 0x0d, IN3/IN4 share 0x0e (RT5670 IN2 layout) */
+#define RT5671_IN2				0x0d
+#define RT5671_IN3_IN4				0x0e
 #define RT5670_INL1_INR1_VOL			0x0f
 /* I/O - ADC/DAC/DMIC */
 #define RT5670_DAC1_DIG_VOL			0x19
@@ -557,6 +560,10 @@
 #define RT5670_M_BST2_RM_L_SFT			3
 #define RT5670_M_BST1_RM_L			(0x1 << 1)
 #define RT5670_M_BST1_RM_L_SFT			1
+/* RT5671: BST4/BST3 take bits 4/3, BST2 bit 2 */
+#define RT5671_M_BST4_RM_L_SFT			4
+#define RT5671_M_BST3_RM_L_SFT			3
+#define RT5671_M_BST2_RM_L_SFT			2
 
 /* REC Right Mixer Control 1 (0x3d) */
 #define RT5670_G_HP_R_RM_R_MASK			(0x7 << 13)
@@ -579,6 +586,9 @@
 #define RT5670_M_BST2_RM_R_SFT			3
 #define RT5670_M_BST1_RM_R			(0x1 << 1)
 #define RT5670_M_BST1_RM_R_SFT			1
+#define RT5671_M_BST4_RM_R_SFT			4
+#define RT5671_M_BST3_RM_R_SFT			3
+#define RT5671_M_BST2_RM_R_SFT			2
 
 /* HPMIX Control (0x45) */
 #define RT5670_M_DAC2_HM			(0x1 << 15)
@@ -773,6 +783,13 @@
 #define RT5670_PWR_JD1_BIT			2
 #define RT5670_PWR_JD				(0x1 << 1)
 #define RT5670_PWR_JD_BIT			1
+/* RT5671: BST2/3/4 power at bits 14/13/12, their P bits at 5/4/3 */
+#define RT5671_PWR_BST2_BIT			14
+#define RT5671_PWR_BST3_BIT			13
+#define RT5671_PWR_BST4_BIT			12
+#define RT5671_PWR_BST2_P			(0x1 << 5)
+#define RT5671_PWR_BST3_P			(0x1 << 4)
+#define RT5671_PWR_BST4_P			(0x1 << 3)
 
 /* Power Management for Mixer (0x65) */
 #define RT5670_PWR_OM_L				(0x1 << 15)
@@ -1987,7 +2004,10 @@ struct rt5670_priv {
 	struct snd_soc_jack_gpio hp_gpio;
 
 	int jd_mode;
+	bool rt5671;
 	bool in2_diff;
+	bool in3_diff;
+	bool in4_diff;
 	bool gpio1_is_irq;
 	bool gpio1_is_ext_spk_en;
 

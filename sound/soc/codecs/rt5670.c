@@ -14,6 +14,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/i2c.h>
 #include <linux/platform_device.h>
+#include <linux/property.h>
 #include <linux/acpi.h>
 #include <linux/spi/spi.h>
 #include <linux/dmi.h>
@@ -278,6 +279,7 @@ static bool rt5670_readable_register(struct device *dev, unsigned int reg)
 	case RT5670_CJ_CTRL1:
 	case RT5670_CJ_CTRL2:
 	case RT5670_CJ_CTRL3:
+	case RT5671_IN2:
 	case RT5670_IN2:
 	case RT5670_INL1_INR1_VOL:
 	case RT5670_DAC1_DIG_VOL:
@@ -418,6 +420,72 @@ static bool rt5670_readable_register(struct device *dev, unsigned int reg)
 	}
 }
 
+/*
+ * The RT5671 tells a headset from headphones by the combo jack comparator in
+ * JD_CTRL3, with MICBIAS1 on (Realtek's RT5671 sequence); it keeps MICBIAS1
+ * up while a headset is in for the button detection.
+ */
+static int rt5671_headset_detect(struct snd_soc_component *component,
+				 int jack_insert)
+{
+	struct snd_soc_dapm_context *dapm = snd_soc_component_to_dapm(component);
+	struct rt5670_priv *rt5670 = snd_soc_component_get_drvdata(component);
+	unsigned int val = 0;
+
+	if (jack_insert) {
+		snd_soc_dapm_force_enable_pin(dapm, "MICBIAS1");
+		snd_soc_dapm_force_enable_pin(dapm, "Mic Det Power");
+		snd_soc_dapm_sync(dapm);
+		snd_soc_component_update_bits(component, RT5670_GEN_CTRL2,
+					      0x0400, 0x0400);
+		snd_soc_component_update_bits(component, RT5670_CJ_CTRL2,
+					      RT5670_CBJ_DET_MODE,
+					      RT5670_CBJ_DET_MODE);
+		snd_soc_component_update_bits(component, RT5670_PWR_ANLG2,
+					      RT5670_PWR_JD1, RT5670_PWR_JD1);
+		snd_soc_component_update_bits(component, RT5670_CJ_CTRL1,
+					      0x0020, 0x0020);
+		msleep(300);
+		regmap_read_bypassed(rt5670->regmap, RT5670_JD_CTRL3, &val);
+		if ((val & RT5670_CMP_MIC_IN_DET_MASK) ==
+		    RT5670_CMP_MIC_IN_DET_MASK) {
+			rt5670->jack_type = SND_JACK_HEADSET;
+			snd_soc_component_update_bits(component, RT5670_CJ_CTRL1,
+						      0x0180, 0x0180);
+			snd_soc_component_update_bits(component, RT5670_JD_CTRL3,
+						      RT5670_JD_CBJ_EN |
+						      RT5670_JD_CBJ_POL,
+						      RT5670_JD_CBJ_EN |
+						      RT5670_JD_CBJ_POL);
+			/* for push button */
+			snd_soc_component_update_bits(component, RT5670_INT_IRQ_ST,
+						      0x8, 0x8);
+			snd_soc_component_update_bits(component, RT5670_IL_CMD,
+						      0x40, 0x40);
+			snd_soc_component_read(component, RT5670_IL_CMD);
+		} else {
+			rt5670->jack_type = SND_JACK_HEADPHONE;
+			snd_soc_dapm_disable_pin(dapm, "MICBIAS1");
+			snd_soc_dapm_disable_pin(dapm, "Mic Det Power");
+			snd_soc_dapm_sync(dapm);
+		}
+	} else {
+		snd_soc_component_update_bits(component, RT5670_IL_CMD, 0x40, 0);
+		snd_soc_component_update_bits(component, RT5670_INT_IRQ_ST, 0x8, 0);
+		snd_soc_component_update_bits(component, RT5670_CJ_CTRL1,
+					      0x0180, 0);
+		snd_soc_component_update_bits(component, RT5670_JD_CTRL3,
+					      RT5670_JD_CBJ_EN | RT5670_JD_CBJ_POL,
+					      0);
+		rt5670->jack_type = 0;
+		snd_soc_dapm_disable_pin(dapm, "MICBIAS1");
+		snd_soc_dapm_disable_pin(dapm, "Mic Det Power");
+		snd_soc_dapm_sync(dapm);
+	}
+
+	return rt5670->jack_type;
+}
+
 /**
  * rt5670_headset_detect - Detect headset.
  * @component: SoC audio component device.
@@ -433,6 +501,9 @@ static int rt5670_headset_detect(struct snd_soc_component *component, int jack_i
 	int val;
 	struct snd_soc_dapm_context *dapm = snd_soc_component_to_dapm(component);
 	struct rt5670_priv *rt5670 = snd_soc_component_get_drvdata(component);
+
+	if (rt5670->rt5671)
+		return rt5671_headset_detect(component, jack_insert);
 
 	if (jack_insert) {
 		snd_soc_dapm_force_enable_pin(dapm, "Mic Det Power");
@@ -594,12 +665,29 @@ int rt5670_set_jack_detect(struct snd_soc_component *component,
 			&rt5670->hp_gpio);
 	if (ret) {
 		dev_err(component->dev, "Adding jack GPIO failed\n");
+		rt5670->jack = NULL;
 		return ret;
 	}
 
 	return 0;
 }
 EXPORT_SYMBOL_GPL(rt5670_set_jack_detect);
+
+static int rt5670_component_set_jack(struct snd_soc_component *component,
+				     struct snd_soc_jack *jack, void *data)
+{
+	struct rt5670_priv *rt5670 = snd_soc_component_get_drvdata(component);
+
+	if (jack)
+		return rt5670_set_jack_detect(component, jack);
+
+	if (rt5670->jack) {
+		snd_soc_jack_free_gpios(rt5670->jack, 1, &rt5670->hp_gpio);
+		rt5670->jack = NULL;
+	}
+
+	return 0;
+}
 
 static const DECLARE_TLV_DB_SCALE(out_vol_tlv, -4650, 150, 0);
 static const DECLARE_TLV_DB_MINMAX(dac_vol_tlv, -6562, 0);
@@ -698,10 +786,8 @@ static const struct snd_kcontrol_new rt5670_snd_controls[] = {
 	SOC_DOUBLE_TLV("Mono DAC Playback Volume", RT5670_DAC2_DIG_VOL,
 			RT5670_L_VOL_SFT, RT5670_R_VOL_SFT,
 			175, 0, dac_vol_tlv),
-	/* IN1/IN2 Control */
+	/* IN1 Control (IN2 and up differ between RT5670/2 and RT5671) */
 	SOC_SINGLE_TLV("IN1 Boost Volume", RT5670_CJ_CTRL1,
-		RT5670_BST_SFT1, 8, 0, bst_tlv),
-	SOC_SINGLE_TLV("IN2 Boost Volume", RT5670_IN2,
 		RT5670_BST_SFT1, 8, 0, bst_tlv),
 	/* INL/INR Volume Control */
 	SOC_DOUBLE_TLV("IN Capture Volume", RT5670_INL1_INR1_VOL,
@@ -729,6 +815,21 @@ static const struct snd_kcontrol_new rt5670_snd_controls[] = {
 
 	SOC_ENUM("ADC IF2 Data Switch", rt5670_if2_adc_enum),
 	SOC_ENUM("DAC IF2 Data Switch", rt5670_if2_dac_enum),
+};
+
+static const struct snd_kcontrol_new rt5670_in2_snd_controls[] = {
+	SOC_SINGLE_TLV("IN2 Boost Volume", RT5670_IN2,
+		       RT5670_BST_SFT1, 8, 0, bst_tlv),
+};
+
+/* The RT5671 has IN2 at 0x0d and IN3/IN4 where the RT5670 has its IN2 */
+static const struct snd_kcontrol_new rt5671_in_snd_controls[] = {
+	SOC_SINGLE_TLV("IN2 Boost Volume", RT5671_IN2,
+		       RT5670_BST_SFT2, 8, 0, bst_tlv),
+	SOC_SINGLE_TLV("IN3 Boost Volume", RT5671_IN3_IN4,
+		       RT5670_BST_SFT1, 8, 0, bst_tlv),
+	SOC_SINGLE_TLV("IN4 Boost Volume", RT5671_IN3_IN4,
+		       RT5670_BST_SFT2, 8, 0, bst_tlv),
 };
 
 /**
@@ -1070,6 +1171,32 @@ static const struct snd_kcontrol_new rt5670_rec_r_mix[] = {
 			RT5670_M_IN_R_RM_R_SFT, 1, 1),
 	SOC_DAPM_SINGLE("BST2 Switch", RT5670_REC_R2_MIXER,
 			RT5670_M_BST2_RM_R_SFT, 1, 1),
+	SOC_DAPM_SINGLE("BST1 Switch", RT5670_REC_R2_MIXER,
+			RT5670_M_BST1_RM_R_SFT, 1, 1),
+};
+
+static const struct snd_kcontrol_new rt5671_rec_l_mix[] = {
+	SOC_DAPM_SINGLE("INL Switch", RT5670_REC_L2_MIXER,
+			RT5670_M_IN_L_RM_L_SFT, 1, 1),
+	SOC_DAPM_SINGLE("BST4 Switch", RT5670_REC_L2_MIXER,
+			RT5671_M_BST4_RM_L_SFT, 1, 1),
+	SOC_DAPM_SINGLE("BST3 Switch", RT5670_REC_L2_MIXER,
+			RT5671_M_BST3_RM_L_SFT, 1, 1),
+	SOC_DAPM_SINGLE("BST2 Switch", RT5670_REC_L2_MIXER,
+			RT5671_M_BST2_RM_L_SFT, 1, 1),
+	SOC_DAPM_SINGLE("BST1 Switch", RT5670_REC_L2_MIXER,
+			RT5670_M_BST1_RM_L_SFT, 1, 1),
+};
+
+static const struct snd_kcontrol_new rt5671_rec_r_mix[] = {
+	SOC_DAPM_SINGLE("INR Switch", RT5670_REC_R2_MIXER,
+			RT5670_M_IN_R_RM_R_SFT, 1, 1),
+	SOC_DAPM_SINGLE("BST4 Switch", RT5670_REC_R2_MIXER,
+			RT5671_M_BST4_RM_R_SFT, 1, 1),
+	SOC_DAPM_SINGLE("BST3 Switch", RT5670_REC_R2_MIXER,
+			RT5671_M_BST3_RM_R_SFT, 1, 1),
+	SOC_DAPM_SINGLE("BST2 Switch", RT5670_REC_R2_MIXER,
+			RT5671_M_BST2_RM_R_SFT, 1, 1),
 	SOC_DAPM_SINGLE("BST1 Switch", RT5670_REC_R2_MIXER,
 			RT5670_M_BST1_RM_R_SFT, 1, 1),
 };
@@ -1598,6 +1725,44 @@ static int rt5670_bst2_event(struct snd_soc_dapm_widget *w,
 	return 0;
 }
 
+static int rt5671_bst_event(struct snd_soc_dapm_widget *w,
+			    struct snd_kcontrol *kcontrol, int event)
+{
+	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+	unsigned int pwr_p;
+
+	switch (w->shift) {
+	case RT5671_PWR_BST2_BIT:
+		pwr_p = RT5671_PWR_BST2_P;
+		break;
+	case RT5671_PWR_BST3_BIT:
+		pwr_p = RT5671_PWR_BST3_P;
+		break;
+	case RT5671_PWR_BST4_BIT:
+		pwr_p = RT5671_PWR_BST4_P;
+		break;
+	default:
+		return 0;
+	}
+
+	switch (event) {
+	case SND_SOC_DAPM_POST_PMU:
+		snd_soc_component_update_bits(component, RT5670_PWR_ANLG2,
+					      pwr_p, pwr_p);
+		break;
+
+	case SND_SOC_DAPM_PRE_PMD:
+		snd_soc_component_update_bits(component, RT5670_PWR_ANLG2,
+					      pwr_p, 0);
+		break;
+
+	default:
+		return 0;
+	}
+
+	return 0;
+}
+
 static const struct snd_soc_dapm_widget rt5670_dapm_widgets[] = {
 	SND_SOC_DAPM_SUPPLY("PLL1", RT5670_PWR_ANLG2,
 			    RT5670_PWR_PLL_BIT, 0, NULL, 0),
@@ -1668,20 +1833,12 @@ static const struct snd_soc_dapm_widget rt5670_dapm_widgets[] = {
 	SND_SOC_DAPM_PGA_E("BST1", RT5670_PWR_ANLG2, RT5670_PWR_BST1_BIT,
 			   0, NULL, 0, rt5670_bst1_event,
 			   SND_SOC_DAPM_PRE_PMD | SND_SOC_DAPM_POST_PMU),
-	SND_SOC_DAPM_PGA_E("BST2", RT5670_PWR_ANLG2, RT5670_PWR_BST2_BIT,
-			   0, NULL, 0, rt5670_bst2_event,
-			   SND_SOC_DAPM_PRE_PMD | SND_SOC_DAPM_POST_PMU),
 	/* Input Volume */
 	SND_SOC_DAPM_PGA("INL VOL", RT5670_PWR_VOL,
 			 RT5670_PWR_IN_L_BIT, 0, NULL, 0),
 	SND_SOC_DAPM_PGA("INR VOL", RT5670_PWR_VOL,
 			 RT5670_PWR_IN_R_BIT, 0, NULL, 0),
 
-	/* REC Mixer */
-	SND_SOC_DAPM_MIXER("RECMIXL", RT5670_PWR_MIXER, RT5670_PWR_RM_L_BIT, 0,
-			   rt5670_rec_l_mix, ARRAY_SIZE(rt5670_rec_l_mix)),
-	SND_SOC_DAPM_MIXER("RECMIXR", RT5670_PWR_MIXER, RT5670_PWR_RM_R_BIT, 0,
-			   rt5670_rec_r_mix, ARRAY_SIZE(rt5670_rec_r_mix)),
 	/* ADCs */
 	SND_SOC_DAPM_ADC("ADC 1", NULL, SND_SOC_NOPM, 0, 0),
 	SND_SOC_DAPM_ADC("ADC 2", NULL, SND_SOC_NOPM, 0, 0),
@@ -1949,6 +2106,43 @@ static const struct snd_soc_dapm_widget rt5670_dapm_widgets[] = {
 	SND_SOC_DAPM_OUTPUT("LOUTR"),
 };
 
+/* RT5670/RT5672 analog inputs: IN1 and IN2 */
+static const struct snd_soc_dapm_widget rt5670_in2_dapm_widgets[] = {
+	SND_SOC_DAPM_PGA_E("BST2", RT5670_PWR_ANLG2, RT5670_PWR_BST2_BIT,
+			   0, NULL, 0, rt5670_bst2_event,
+			   SND_SOC_DAPM_PRE_PMD | SND_SOC_DAPM_POST_PMU),
+	SND_SOC_DAPM_MIXER("RECMIXL", RT5670_PWR_MIXER, RT5670_PWR_RM_L_BIT, 0,
+			   rt5670_rec_l_mix, ARRAY_SIZE(rt5670_rec_l_mix)),
+	SND_SOC_DAPM_MIXER("RECMIXR", RT5670_PWR_MIXER, RT5670_PWR_RM_R_BIT, 0,
+			   rt5670_rec_r_mix, ARRAY_SIZE(rt5670_rec_r_mix)),
+};
+
+/*
+ * RT5671 analog inputs: IN1 to IN4, MICBIAS2. Its BST3 takes the RT5670 BST2
+ * register bits, and its own BST2 and BST4 are new.
+ */
+static const struct snd_soc_dapm_widget rt5671_in_dapm_widgets[] = {
+	SND_SOC_DAPM_SUPPLY("MICBIAS2", RT5670_PWR_ANLG2,
+			    RT5670_PWR_MB2_BIT, 0, NULL, 0),
+	SND_SOC_DAPM_INPUT("IN3P"),
+	SND_SOC_DAPM_INPUT("IN3N"),
+	SND_SOC_DAPM_INPUT("IN4P"),
+	SND_SOC_DAPM_INPUT("IN4N"),
+	SND_SOC_DAPM_PGA_E("BST2", RT5670_PWR_ANLG2, RT5671_PWR_BST2_BIT,
+			   0, NULL, 0, rt5671_bst_event,
+			   SND_SOC_DAPM_PRE_PMD | SND_SOC_DAPM_POST_PMU),
+	SND_SOC_DAPM_PGA_E("BST3", RT5670_PWR_ANLG2, RT5671_PWR_BST3_BIT,
+			   0, NULL, 0, rt5671_bst_event,
+			   SND_SOC_DAPM_PRE_PMD | SND_SOC_DAPM_POST_PMU),
+	SND_SOC_DAPM_PGA_E("BST4", RT5670_PWR_ANLG2, RT5671_PWR_BST4_BIT,
+			   0, NULL, 0, rt5671_bst_event,
+			   SND_SOC_DAPM_PRE_PMD | SND_SOC_DAPM_POST_PMU),
+	SND_SOC_DAPM_MIXER("RECMIXL", RT5670_PWR_MIXER, RT5670_PWR_RM_L_BIT, 0,
+			   rt5671_rec_l_mix, ARRAY_SIZE(rt5671_rec_l_mix)),
+	SND_SOC_DAPM_MIXER("RECMIXR", RT5670_PWR_MIXER, RT5670_PWR_RM_R_BIT, 0,
+			   rt5671_rec_r_mix, ARRAY_SIZE(rt5671_rec_r_mix)),
+};
+
 static const struct snd_soc_dapm_widget rt5670_specific_dapm_widgets[] = {
 	SND_SOC_DAPM_SUPPLY("PDM2 Power", RT5670_PWR_DIG2,
 		RT5670_PWR_PDM2_BIT, 0, NULL, 0),
@@ -1998,19 +2192,6 @@ static const struct snd_soc_dapm_route rt5670_dapm_routes[] = {
 	{ "BST1", NULL, "IN1P" },
 	{ "BST1", NULL, "IN1N" },
 	{ "BST1", NULL, "Mic Det Power" },
-	{ "BST2", NULL, "IN2P" },
-	{ "BST2", NULL, "IN2N" },
-
-	{ "INL VOL", NULL, "IN2P" },
-	{ "INR VOL", NULL, "IN2N" },
-
-	{ "RECMIXL", "INL Switch", "INL VOL" },
-	{ "RECMIXL", "BST2 Switch", "BST2" },
-	{ "RECMIXL", "BST1 Switch", "BST1" },
-
-	{ "RECMIXR", "INR Switch", "INR VOL" },
-	{ "RECMIXR", "BST2 Switch", "BST2" },
-	{ "RECMIXR", "BST1 Switch", "BST1" },
 
 	{ "ADC 1", NULL, "RECMIXL" },
 	{ "ADC 1", NULL, "ADC 1 power" },
@@ -2296,7 +2477,6 @@ static const struct snd_soc_dapm_route rt5670_dapm_routes[] = {
 	{ "OUT MIXL", "DAC L2 Switch", "DAC L2" },
 	{ "OUT MIXL", "DAC L1 Switch", "DAC L1" },
 
-	{ "OUT MIXR", "BST2 Switch", "BST2" },
 	{ "OUT MIXR", "INR Switch", "INR VOL" },
 	{ "OUT MIXR", "DAC R2 Switch", "DAC R2" },
 	{ "OUT MIXR", "DAC R1 Switch", "DAC R1" },
@@ -2343,6 +2523,51 @@ static const struct snd_soc_dapm_route rt5670_dapm_routes[] = {
 	{ "LOUTR", NULL, "LOUT R Playback" },
 	{ "LOUTL", NULL, "Improve HP Amp Drv" },
 	{ "LOUTR", NULL, "Improve HP Amp Drv" },
+};
+
+static const struct snd_soc_dapm_route rt5670_in2_dapm_routes[] = {
+	{ "BST2", NULL, "IN2P" },
+	{ "BST2", NULL, "IN2N" },
+
+	{ "INL VOL", NULL, "IN2P" },
+	{ "INR VOL", NULL, "IN2N" },
+
+	{ "RECMIXL", "INL Switch", "INL VOL" },
+	{ "RECMIXL", "BST2 Switch", "BST2" },
+	{ "RECMIXL", "BST1 Switch", "BST1" },
+
+	{ "RECMIXR", "INR Switch", "INR VOL" },
+	{ "RECMIXR", "BST2 Switch", "BST2" },
+	{ "RECMIXR", "BST1 Switch", "BST1" },
+
+	{ "OUT MIXR", "BST2 Switch", "BST2" },
+};
+
+static const struct snd_soc_dapm_route rt5671_in_dapm_routes[] = {
+	{ "BST2", NULL, "IN2P" },
+	{ "BST2", NULL, "IN2N" },
+	{ "BST3", NULL, "IN3P" },
+	{ "BST3", NULL, "IN3N" },
+	{ "BST4", NULL, "IN4P" },
+	{ "BST4", NULL, "IN4N" },
+
+	{ "INL VOL", NULL, "IN3P" },
+	{ "INR VOL", NULL, "IN3N" },
+
+	{ "RECMIXL", "INL Switch", "INL VOL" },
+	{ "RECMIXL", "BST4 Switch", "BST4" },
+	{ "RECMIXL", "BST3 Switch", "BST3" },
+	{ "RECMIXL", "BST2 Switch", "BST2" },
+	{ "RECMIXL", "BST1 Switch", "BST1" },
+
+	{ "RECMIXR", "INR Switch", "INR VOL" },
+	{ "RECMIXR", "BST4 Switch", "BST4" },
+	{ "RECMIXR", "BST3 Switch", "BST3" },
+	{ "RECMIXR", "BST2 Switch", "BST2" },
+	{ "RECMIXR", "BST1 Switch", "BST1" },
+
+	/* the RT5670 BST2 input of OUT MIXR is the RT5671 BST3 */
+	{ "OUT MIXR", "BST2 Switch", "BST3" },
 };
 
 static const struct snd_soc_dapm_route rt5670_specific_dapm_routes[] = {
@@ -2726,6 +2951,25 @@ static int rt5670_probe(struct snd_soc_component *component)
 {
 	struct snd_soc_dapm_context *dapm = snd_soc_component_to_dapm(component);
 	struct rt5670_priv *rt5670 = snd_soc_component_get_drvdata(component);
+	int ret;
+
+	if (rt5670->rt5671) {
+		snd_soc_dapm_new_controls(dapm, rt5671_in_dapm_widgets,
+					  ARRAY_SIZE(rt5671_in_dapm_widgets));
+		snd_soc_dapm_add_routes(dapm, rt5671_in_dapm_routes,
+					ARRAY_SIZE(rt5671_in_dapm_routes));
+		ret = snd_soc_add_component_controls(component, rt5671_in_snd_controls,
+						     ARRAY_SIZE(rt5671_in_snd_controls));
+	} else {
+		snd_soc_dapm_new_controls(dapm, rt5670_in2_dapm_widgets,
+					  ARRAY_SIZE(rt5670_in2_dapm_widgets));
+		snd_soc_dapm_add_routes(dapm, rt5670_in2_dapm_routes,
+					ARRAY_SIZE(rt5670_in2_dapm_routes));
+		ret = snd_soc_add_component_controls(component, rt5670_in2_snd_controls,
+						     ARRAY_SIZE(rt5670_in2_snd_controls));
+	}
+	if (ret)
+		return ret;
 
 	switch (snd_soc_component_read(component, RT5670_RESET) & RT5670_ID_MASK) {
 	case RT5670_ID_5670:
@@ -2760,7 +3004,8 @@ static void rt5670_remove(struct snd_soc_component *component)
 	struct rt5670_priv *rt5670 = snd_soc_component_get_drvdata(component);
 
 	regmap_write(rt5670->regmap, RT5670_RESET, 0);
-	snd_soc_jack_free_gpios(rt5670->jack, 1, &rt5670->hp_gpio);
+	if (rt5670->jack)
+		snd_soc_jack_free_gpios(rt5670->jack, 1, &rt5670->hp_gpio);
 }
 
 #ifdef CONFIG_PM
@@ -2849,6 +3094,7 @@ static const struct snd_soc_component_driver soc_component_dev_rt5670 = {
 	.resume			= rt5670_resume,
 	.set_bias_level		= rt5670_set_bias_level,
 	.set_sysclk		= rt5670_set_codec_sysclk,
+	.set_jack		= rt5670_component_set_jack,
 	.controls		= rt5670_snd_controls,
 	.num_controls		= ARRAY_SIZE(rt5670_snd_controls),
 	.dapm_widgets		= rt5670_dapm_widgets,
@@ -3050,6 +3296,29 @@ const char *rt5670_components(void)
 }
 EXPORT_SYMBOL_GPL(rt5670_components);
 
+/*
+ * Device tree boards: the codec IRQ output (GPIO1) reaches the host on
+ * headset-gpios, and the JD mode and differential inputs come as properties.
+ */
+static void rt5670_parse_dt(struct rt5670_priv *rt5670, struct device *dev)
+{
+	u32 val;
+
+	if (!device_property_read_u32(dev, "realtek,jd-mode", &val) &&
+	    val <= 3)
+		rt5670->jd_mode = val;
+
+	if (device_property_present(dev, "headset-gpios"))
+		rt5670->gpio1_is_irq = true;
+
+	if (device_property_read_bool(dev, "realtek,in2-differential"))
+		rt5670->in2_diff = true;
+	if (device_property_read_bool(dev, "realtek,in3-differential"))
+		rt5670->in3_diff = true;
+	if (device_property_read_bool(dev, "realtek,in4-differential"))
+		rt5670->in4_diff = true;
+}
+
 static int rt5670_i2c_probe(struct i2c_client *i2c)
 {
 	struct rt5670_priv *rt5670;
@@ -3125,6 +3394,9 @@ static int rt5670_i2c_probe(struct i2c_client *i2c)
 		dev_info(&i2c->dev, "quirk JD mode 3\n");
 	}
 
+	if (dev_of_node(&i2c->dev))
+		rt5670_parse_dt(rt5670, &i2c->dev);
+
 	/*
 	 * Enable the emulated "DAC1 Playback Switch" by default to avoid
 	 * muting the output with older UCM profiles.
@@ -3158,6 +3430,9 @@ static int rt5670_i2c_probe(struct i2c_client *i2c)
 
 	regmap_write(rt5670->regmap, RT5670_RESET, 0);
 
+	regmap_read(rt5670->regmap, RT5670_RESET, &val);
+	rt5670->rt5671 = (val & RT5670_ID_MASK) == RT5670_ID_5671;
+
 	regmap_read(rt5670->regmap, RT5670_VENDOR_ID, &val);
 	if (val >= 4)
 		regmap_write(rt5670->regmap, RT5670_GPIO_CTRL3, 0x0980);
@@ -3173,8 +3448,17 @@ static int rt5670_i2c_probe(struct i2c_client *i2c)
 				 RT5670_MCLK_DET, RT5670_MCLK_DET);
 
 	if (rt5670->in2_diff)
-		regmap_update_bits(rt5670->regmap, RT5670_IN2,
-					RT5670_IN_DF2, RT5670_IN_DF2);
+		regmap_update_bits(rt5670->regmap,
+				   rt5670->rt5671 ? RT5671_IN2 : RT5670_IN2,
+				   RT5670_IN_DF2, RT5670_IN_DF2);
+
+	if (rt5670->rt5671 && rt5670->in3_diff)
+		regmap_update_bits(rt5670->regmap, RT5671_IN3_IN4,
+				   RT5670_IN_DF1, RT5670_IN_DF1);
+
+	if (rt5670->rt5671 && rt5670->in4_diff)
+		regmap_update_bits(rt5670->regmap, RT5671_IN3_IN4,
+				   RT5670_IN_DF2, RT5670_IN_DF2);
 
 	if (rt5670->gpio1_is_irq) {
 		/* for push button */
@@ -3206,10 +3490,17 @@ static int rt5670_i2c_probe(struct i2c_client *i2c)
 				   RT5670_PWR_JD1, RT5670_PWR_JD1);
 		regmap_update_bits(rt5670->regmap, RT5670_IRQ_CTRL1,
 				   RT5670_JD1_1_EN_MASK, RT5670_JD1_1_EN);
-		regmap_update_bits(rt5670->regmap, RT5670_JD_CTRL3,
-				   RT5670_JD_TRI_CBJ_SEL_MASK |
-				   RT5670_JD_TRI_HPO_SEL_MASK,
-				   RT5670_JD_CBJ_JD1_1 | RT5670_JD_HPO_JD1_1);
+		/*
+		 * The RT5671 setup from Realtek leaves the combo jack and
+		 * headphone tri-state on their defaults, so its headphones
+		 * keep playing whatever the jack detection decides.
+		 */
+		if (!rt5670->rt5671)
+			regmap_update_bits(rt5670->regmap, RT5670_JD_CTRL3,
+					   RT5670_JD_TRI_CBJ_SEL_MASK |
+					   RT5670_JD_TRI_HPO_SEL_MASK,
+					   RT5670_JD_CBJ_JD1_1 |
+					   RT5670_JD_HPO_JD1_1);
 		switch (rt5670->jd_mode) {
 		case 1:
 			regmap_update_bits(rt5670->regmap, RT5670_A_JD_CTRL1,
