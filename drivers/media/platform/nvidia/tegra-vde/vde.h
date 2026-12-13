@@ -89,6 +89,8 @@ struct tegra_vde_soc {
 	bool supports_ref_pic_marking;
 	bool supports_block_linear;
 	bool supports_high_profile;
+	unsigned int max_mbs_per_dim;	/* width or height in macroblocks */
+	unsigned int max_mbs;		/* macroblocks per frame */
 	const struct tegra_coded_fmt_desc *coded_fmts;
 	u32 num_coded_fmts;
 };

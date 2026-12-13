@@ -523,12 +523,13 @@ static const u32 tegra124_decoded_fmts[] = {
 static const struct tegra_coded_fmt_desc tegra124_coded_fmts[] = {
 	{
 		.fourcc = V4L2_PIX_FMT_H264_SLICE,
+		/* up to 32768 macroblocks, e.g. 3840x2160 or 4096x2048 */
 		.frmsize = {
 			.min_width = 16,
-			.max_width = 1920,
+			.max_width = 4096,
 			.step_width = 16,
 			.min_height = 16,
-			.max_height = 2032,
+			.max_height = 4096,
 			.step_height = 16,
 		},
 		.num_decoded_fmts = ARRAY_SIZE(tegra124_decoded_fmts),
@@ -565,6 +566,8 @@ static const struct tegra_vde_soc tegra124_vde_soc = {
 	.supports_ref_pic_marking = true,
 	.supports_block_linear = true,
 	.supports_high_profile = true,
+	.max_mbs_per_dim = 256,
+	.max_mbs = 32768,
 	.coded_fmts = tegra124_coded_fmts,
 	.num_coded_fmts = ARRAY_SIZE(tegra124_coded_fmts),
 };

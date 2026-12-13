@@ -328,6 +328,101 @@ static void tegra_vde_setup_iram_tables(struct tegra_vde *vde,
 	}
 }
 
+static bool tegra124_large_frame(struct tegra_vde_h264_decoder_ctx *ctx)
+{
+	return ctx->pic_width_in_mbs > 128 || ctx->pic_height_in_mbs > 128;
+}
+
+/* frame size in macroblocks as SXE 0x10 and BSEV 0x88 take it */
+static u32 tegra_vde_mbs_size(struct tegra_vde *vde,
+			      struct tegra_vde_h264_decoder_ctx *ctx)
+{
+	u32 value;
+
+	value = (ctx->pic_width_in_mbs & 0xff) << 11;
+	value |= (ctx->pic_height_in_mbs & 0xff) << 3;
+
+	/* Tegra124: bit 8 of the width and height */
+	if (vde->soc->supports_high_profile) {
+		value |= (ctx->pic_width_in_mbs >> 8 & 1) << 28;
+		value |= (ctx->pic_height_in_mbs >> 8 & 1) << 27;
+	}
+
+	return value;
+}
+
+static u32 tegra124_mb_map_base(unsigned int macroblocks_nb)
+{
+	return (0x1000 - DIV_ROUND_UP(macroblocks_nb, 8)) & ~3u;
+}
+
+static int tegra_vde_setup_sram(struct tegra_vde *vde)
+{
+	u32 value;
+	int err;
+
+	err = tegra_vde_push_to_bsev_icmdqueue(vde, 0x800003FC, false);
+	if (err)
+		return err;
+
+	value = 0x01500000;
+	value |= ((vde->iram_lists_addr + 512) >> 2) & 0xFFFF;
+
+	err = tegra_vde_push_to_bsev_icmdqueue(vde, value, true);
+	if (err)
+		return err;
+
+	err = tegra_vde_push_to_bsev_icmdqueue(vde, 0x840F054C, false);
+	if (err)
+		return err;
+
+	err = tegra_vde_push_to_bsev_icmdqueue(vde, 0x80000080, false);
+	if (err)
+		return err;
+
+	value = 0x0E340000 | ((vde->iram_lists_addr >> 2) & 0xFFFF);
+
+	return tegra_vde_push_to_bsev_icmdqueue(vde, value, true);
+}
+
+/*
+ * Tegra124: clear the macroblock map below 0x1000 and the 0x400-word MCE
+ * area at 0x1820 (ICMDQUE 0x84 command: count, start, then the full start
+ * address), then copy the reference lists from IRAM to 0x3620.
+ */
+static int tegra124_vde_setup_sram(struct tegra_vde *vde,
+				   unsigned int macroblocks_nb)
+{
+	unsigned int n = DIV_ROUND_UP(macroblocks_nb, 8);
+	u32 base = tegra124_mb_map_base(macroblocks_nb);
+	int err;
+
+	err = tegra_vde_push_to_bsev_icmdqueue(vde, 0x84000000 | n << 12 |
+					       (base & 0xfff), false);
+	if (err)
+		return err;
+
+	err = tegra_vde_push_to_bsev_icmdqueue(vde, base, true);
+	if (err)
+		return err;
+
+	err = tegra_vde_push_to_bsev_icmdqueue(vde, 0x84000000 | 0x400 << 12 |
+					       0x820, false);
+	if (err)
+		return err;
+
+	err = tegra_vde_push_to_bsev_icmdqueue(vde, 0x1820, true);
+	if (err)
+		return err;
+
+	err = tegra_vde_push_to_bsev_icmdqueue(vde, 0x80000080, false);
+	if (err)
+		return err;
+
+	return tegra_vde_push_to_bsev_icmdqueue(vde, 0x36200000 |
+			((vde->iram_lists_addr >> 2) & 0xFFFF), true);
+}
+
 static int tegra_vde_setup_hw_context(struct tegra_vde *vde,
 				      struct tegra_vde_h264_decoder_ctx *ctx,
 				      struct tegra_video_frame *dpb_frames,
@@ -362,17 +457,47 @@ static int tegra_vde_setup_hw_context(struct tegra_vde *vde,
 	tegra_vde_writel(vde, 0x00000005, vde->tfe, 0x04);
 	tegra_vde_writel(vde, 0x00000000, vde->mbe, 0x84);
 	tegra_vde_writel(vde, 0x00000010, vde->sxe, 0x08);
-	tegra_vde_writel(vde, 0x00000150, vde->sxe, 0x54);
-	tegra_vde_writel(vde, 0x0000054C, vde->sxe, 0x58);
-	tegra_vde_writel(vde, 0x00000E34, vde->sxe, 0x5C);
-	tegra_vde_writel(vde, 0x063C063C, vde->mce, 0x10);
-	tegra_vde_writel(vde, 0x0003FC00, vde->bsev, INTR_STATUS);
-	tegra_vde_writel(vde, 0x0000150D, vde->bsev, BSE_CONFIG);
-	tegra_vde_writel(vde, 0x00000100, vde->bsev, BSE_INT_ENB);
-	tegra_vde_writel(vde, 0x00000000, vde->bsev, 0x98);
-	tegra_vde_writel(vde, 0x00000060, vde->bsev, 0x9C);
+	if (vde->soc->supports_high_profile) {
+		/*
+		 * Tegra124 internal SRAM layout, as NVIDIA's firmware uses it:
+		 * the per-macroblock map ends at 0x1000 and has room for
+		 * 32768 macroblocks (the Tegra20/30 layout below only for
+		 * 8160, i.e. 1920x1088), then the MCE area at 0x1820..0x1C20
+		 * and the reference lists at 0x3620.
+		 */
+		tegra_vde_writel(vde, tegra124_mb_map_base(macroblocks_nb),
+				 vde->sxe, 0x54);
+		tegra_vde_writel(vde, 0x00001820, vde->sxe, 0x58);
+		tegra_vde_writel(vde, 0x00003620, vde->sxe, 0x5C);
+		tegra_vde_writel(vde, 0x00001000, vde->sxe, 0x70);
+		tegra_vde_writel(vde, 0x00003720, vde->sxe, 0x74);
+		tegra_vde_writel(vde, 0x1C201C20, vde->mce, 0x10);
+		tegra_vde_writel(vde, 0x0003FC00, vde->bsev, INTR_STATUS);
+		tegra_vde_writel(vde, 0x0000150D, vde->bsev, BSE_CONFIG);
+		tegra_vde_writel(vde, 0x00000100, vde->bsev, BSE_INT_ENB);
+		tegra_vde_writel(vde, 0x00001020, vde->bsev, 0x98);
+		tegra_vde_writel(vde, 0x00001020, vde->bsev, 0x9C);
 
-	memset(vde->iram + 128, 0, macroblocks_nb / 2);
+		/* frames wider or taller than 128 macroblocks */
+		if (tegra124_large_frame(ctx)) {
+			tegra_vde_writel(vde, 3, vde->bsev, 0x28);
+			tegra_vde_writel(vde, 3, vde->mbe, 0x3C);
+			tegra_vde_writel(vde, 3, vde->mce, 0x64);
+			tegra_vde_writel(vde, 3, vde->ppe, 0x40);
+		}
+	} else {
+		tegra_vde_writel(vde, 0x00000150, vde->sxe, 0x54);
+		tegra_vde_writel(vde, 0x0000054C, vde->sxe, 0x58);
+		tegra_vde_writel(vde, 0x00000E34, vde->sxe, 0x5C);
+		tegra_vde_writel(vde, 0x063C063C, vde->mce, 0x10);
+		tegra_vde_writel(vde, 0x0003FC00, vde->bsev, INTR_STATUS);
+		tegra_vde_writel(vde, 0x0000150D, vde->bsev, BSE_CONFIG);
+		tegra_vde_writel(vde, 0x00000100, vde->bsev, BSE_INT_ENB);
+		tegra_vde_writel(vde, 0x00000000, vde->bsev, 0x98);
+		tegra_vde_writel(vde, 0x00000060, vde->bsev, 0x9C);
+
+		memset(vde->iram + 128, 0, macroblocks_nb / 2);
+	}
 
 	tegra_setup_frameidx(vde, dpb_frames, ctx->dpb_frames_nb,
 			     ctx->pic_width_in_mbs, ctx->pic_height_in_mbs);
@@ -393,7 +518,7 @@ static int tegra_vde_setup_hw_context(struct tegra_vde *vde,
 
 	vde->bitstream_data_addr = bitstream_data_addr;
 
-	value = ctx->pic_width_in_mbs << 11 | ctx->pic_height_in_mbs << 3;
+	value = tegra_vde_mbs_size(vde, ctx);
 
 	if (vde->soc->supports_high_profile) {
 		value |= ctx->tool_mode << 25;
@@ -411,34 +536,18 @@ static int tegra_vde_setup_hw_context(struct tegra_vde *vde,
 	if (err)
 		return err;
 
-	err = tegra_vde_push_to_bsev_icmdqueue(vde, 0x800003FC, false);
-	if (err)
-		return err;
-
-	value = 0x01500000;
-	value |= ((vde->iram_lists_addr + 512) >> 2) & 0xFFFF;
-
-	err = tegra_vde_push_to_bsev_icmdqueue(vde, value, true);
-	if (err)
-		return err;
-
-	err = tegra_vde_push_to_bsev_icmdqueue(vde, 0x840F054C, false);
-	if (err)
-		return err;
-
-	err = tegra_vde_push_to_bsev_icmdqueue(vde, 0x80000080, false);
-	if (err)
-		return err;
-
-	value = 0x0E340000 | ((vde->iram_lists_addr >> 2) & 0xFFFF);
-
-	err = tegra_vde_push_to_bsev_icmdqueue(vde, value, true);
+	if (vde->soc->supports_high_profile)
+		err = tegra124_vde_setup_sram(vde, macroblocks_nb);
+	else
+		err = tegra_vde_setup_sram(vde);
 	if (err)
 		return err;
 
 	value = 0x00800005;
-	value |= ctx->pic_width_in_mbs << 11;
-	value |= ctx->pic_height_in_mbs << 3;
+	value |= tegra_vde_mbs_size(vde, ctx);
+
+	if (vde->soc->supports_high_profile && tegra124_large_frame(ctx))
+		value |= BIT(29);
 
 	tegra_vde_writel(vde, value, vde->sxe, 0x10);
 
@@ -506,10 +615,15 @@ static int tegra_vde_setup_hw_context(struct tegra_vde *vde,
 		tegra_vde_writel(vde, vde->secure_bo->dma_addr, vde->sxe, 0x7c);
 
 	value = 0x10000005;
-	value |= ctx->pic_width_in_mbs << 11;
-	value |= ctx->pic_height_in_mbs << 3;
+	value |= (ctx->pic_width_in_mbs & 0xff) << 11;
+	value |= (ctx->pic_height_in_mbs & 0xff) << 3;
 
 	tegra_vde_writel(vde, value, vde->mbe, 0x80);
+
+	/* Tegra124: the full 9-bit sizes follow for large frames */
+	if (vde->soc->supports_high_profile && tegra124_large_frame(ctx))
+		tegra_vde_writel(vde, (ctx->pic_width_in_mbs & 0x1ff) << 12 |
+				 (ctx->pic_height_in_mbs & 0x1ff), vde->mbe, 0x80);
 
 	value = 0x26800000;
 	value |= ctx->level_idc << 4;
@@ -546,7 +660,15 @@ static int tegra_vde_setup_hw_context(struct tegra_vde *vde,
 		return err;
 	}
 
-	tegra_vde_mbe_set_0xa_reg(vde, 0, 0x000009FC);
+	/*
+	 * MBE working area in the internal SRAM; on Tegra124 it lives after
+	 * the MCE area, 0x9FC would overlap the macroblock map of frames
+	 * larger than 1080p.
+	 */
+	if (vde->soc->supports_high_profile)
+		tegra_vde_mbe_set_0xa_reg(vde, 0, 0x00002420);
+	else
+		tegra_vde_mbe_set_0xa_reg(vde, 0, 0x000009FC);
 	tegra_vde_mbe_set_0xa_reg(vde, 2, 0x61DEAD00);
 	tegra_vde_mbe_set_0xa_reg(vde, 4, 0x62DEAD00);
 	tegra_vde_mbe_set_0xa_reg(vde, 6, 0x63DEAD00);
@@ -579,9 +701,10 @@ static void tegra_vde_decode_frame(struct tegra_vde *vde,
 			 vde->sxe, 0x00);
 }
 
-static int tegra_vde_validate_h264_ctx(struct device *dev,
+static int tegra_vde_validate_h264_ctx(struct tegra_vde *vde,
 				       struct tegra_vde_h264_decoder_ctx *ctx)
 {
+	struct device *dev = vde->dev;
 	if (ctx->dpb_frames_nb == 0 || ctx->dpb_frames_nb > 17) {
 		dev_err(dev, "Bad DPB size %u\n", ctx->dpb_frames_nb);
 		return -EINVAL;
@@ -633,15 +756,28 @@ static int tegra_vde_validate_h264_ctx(struct device *dev,
 		return -EINVAL;
 	}
 
-	if (!ctx->pic_width_in_mbs || ctx->pic_width_in_mbs > 127) {
+	unsigned int max_dim = 127, max_mbs = 8160;
+
+	if (vde->soc->max_mbs_per_dim) {
+		max_dim = vde->soc->max_mbs_per_dim;
+		max_mbs = vde->soc->max_mbs;
+	}
+
+	if (!ctx->pic_width_in_mbs || ctx->pic_width_in_mbs > max_dim) {
 		dev_err(dev, "Bad pic_width_in_mbs value %u\n",
 			ctx->pic_width_in_mbs);
 		return -EINVAL;
 	}
 
-	if (!ctx->pic_height_in_mbs || ctx->pic_height_in_mbs > 127) {
+	if (!ctx->pic_height_in_mbs || ctx->pic_height_in_mbs > max_dim) {
 		dev_err(dev, "Bad pic_height_in_mbs value %u\n",
 			ctx->pic_height_in_mbs);
+		return -EINVAL;
+	}
+
+	if (ctx->pic_width_in_mbs * ctx->pic_height_in_mbs > max_mbs) {
+		dev_err(dev, "Too many macroblocks: %ux%u\n",
+			ctx->pic_width_in_mbs, ctx->pic_height_in_mbs);
 		return -EINVAL;
 	}
 
@@ -991,7 +1127,6 @@ static int tegra_vde_h264_setup_context(struct tegra_ctx *ctx,
 {
 	struct tegra_ctx_h264 *h = &ctx->h264;
 	struct tegra_vde *vde = ctx->vde;
-	struct device *dev = vde->dev;
 	int err;
 
 	memset(h264, 0, sizeof(*h264));
@@ -1085,7 +1220,7 @@ static int tegra_vde_h264_setup_context(struct tegra_ctx *ctx,
 	if (err)
 		return err;
 
-	err = tegra_vde_validate_h264_ctx(dev, h264);
+	err = tegra_vde_validate_h264_ctx(vde, h264);
 	if (err)
 		return err;
 
