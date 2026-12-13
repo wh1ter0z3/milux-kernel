@@ -3071,7 +3071,7 @@
 &vde {
 	assigned-clocks = <&tegra_car TEGRA124_CLK_VDE>;
 	assigned-clock-parents = <&tegra_car TEGRA124_CLK_PLL_P>;
-	assigned-clock-rates = <272000000>;
+	assigned-clock-rates = <408000000>;
 	status = "okay";
 };
 
