@@ -109,6 +109,41 @@ static int tegra_vde_setup_mbe_frame_idx(struct tegra_vde *vde,
 	return 0;
 }
 
+/*
+ * Tegra124: give the MBE the picture order counts of the current frame and
+ * of the references. It needs them for implicit weighted bi-prediction and
+ * for temporal direct prediction and gets them from nowhere else; without
+ * them both decode as if the POC distances were zero.
+ *
+ * Command 0xD with bits 18 and 16 set is followed by the top and bottom
+ * field POC of the frame id; bits 22:21 and 20:19 mark the top and bottom
+ * field as used for short-term reference.
+ */
+static int tegra124_vde_setup_mbe_pocs(struct tegra_vde *vde,
+				       struct tegra_video_frame *frames,
+				       unsigned int frames_nb)
+{
+	unsigned int i;
+	u32 value;
+	int err;
+
+	for (i = 0; i < frames_nb; i++) {
+		value = 0xD0000000 | i << 23 | BIT(18) | BIT(16);
+		if (i)
+			value |= 1 << 21 | 1 << 19;
+
+		tegra_vde_writel(vde, value, vde->mbe, 0x80);
+		tegra_vde_writel(vde, frames[i].top_poc, vde->mbe, 0x80);
+		tegra_vde_writel(vde, frames[i].bottom_poc, vde->mbe, 0x80);
+
+		err = tegra_vde_wait_mbe(vde);
+		if (err)
+			return err;
+	}
+
+	return 0;
+}
+
 static void tegra_vde_mbe_set_0xa_reg(struct tegra_vde *vde, int reg, u32 val)
 {
 	tegra_vde_writel(vde, 0xA0000000 | (reg << 24) | (val & 0xFFFF),
@@ -503,6 +538,9 @@ static int tegra_vde_setup_hw_context(struct tegra_vde *vde,
 	err = tegra_vde_setup_mbe_frame_idx(vde,
 					    ctx->dpb_frames_nb - 1,
 					    ctx->pic_order_cnt_type == 0);
+	if (!err && vde->soc->supports_high_profile)
+		err = tegra124_vde_setup_mbe_pocs(vde, dpb_frames,
+						  ctx->dpb_frames_nb);
 	if (err) {
 		dev_err(dev, "MBE frames setup failed %d\n", err);
 		return err;
@@ -807,11 +845,15 @@ static int tegra_vde_h264_setup_frame(struct tegra_ctx *ctx,
 
 	if (id == 0) {
 		frame_num = h->decode_params->frame_num;
+		vde->frames[id].top_poc = h->decode_params->top_field_order_cnt;
+		vde->frames[id].bottom_poc = h->decode_params->bottom_field_order_cnt;
 
 		if (h->decode_params->nal_ref_idc)
 			flags |= FLAG_REFERENCE;
 	} else {
 		frame_num = b->refs[ref_id].frame_num;
+		vde->frames[id].top_poc = b->refs[ref_id].top_field_order_cnt;
+		vde->frames[id].bottom_poc = b->refs[ref_id].bottom_field_order_cnt;
 	}
 
 	if (tb->b_frame)

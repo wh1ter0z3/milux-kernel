@@ -69,6 +69,8 @@ struct tegra_video_frame {
 	dma_addr_t cr_addr;
 	dma_addr_t aux_addr;
 	u32 frame_num;
+	s32 top_poc;
+	s32 bottom_poc;
 	u32 flags;
 	u32 luma_atoms_pitch;
 	u32 chroma_atoms_pitch;
