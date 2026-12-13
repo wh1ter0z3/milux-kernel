@@ -118,6 +118,7 @@ struct tegra_vde {
 	void __iomem *ppb;
 	void __iomem *vdma;
 	void __iomem *frameid;
+	void __iomem *cabac;	/* Tegra124: unit at VDE + 0x2E00 */
 	struct device *dev;
 	struct semaphore lock;	/* the hardware; held across threads */
 	struct mutex map_lock;

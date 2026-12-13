@@ -478,6 +478,14 @@ static int tegra_vde_setup_hw_context(struct tegra_vde *vde,
 		tegra_vde_writel(vde, 0x00001020, vde->bsev, 0x98);
 		tegra_vde_writel(vde, 0x00001020, vde->bsev, 0x9C);
 
+		/*
+		 * CABAC working area at the same SRAM address. Its reset value
+		 * only fits frames narrower than 128 macroblocks: wider CABAC
+		 * frames decode garbage from the second macroblock row on
+		 * unless this is set.
+		 */
+		tegra_vde_writel(vde, 0x00001020, vde->cabac, 0x00);
+
 		/* frames wider or taller than 128 macroblocks */
 		if (tegra124_large_frame(ctx)) {
 			tegra_vde_writel(vde, 3, vde->bsev, 0x28);

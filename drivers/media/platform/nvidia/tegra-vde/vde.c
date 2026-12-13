@@ -288,6 +288,24 @@ static int tegra_vde_probe(struct platform_device *pdev)
 	if (IS_ERR(vde->mbe))
 		return PTR_ERR(vde->mbe);
 
+	/*
+	 * Tegra124: a unit at VDE + 0x2E00, between the VDMA and FRAMEID
+	 * blocks, holds the internal SRAM address of the CABAC working area
+	 * in its register 0. It is not part of the "sxe".."frameid" register
+	 * ranges, so map it from the base of the decoder.
+	 */
+	if (vde->soc->supports_high_profile) {
+		struct resource *res;
+
+		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "sxe");
+		if (!res)
+			return -EINVAL;
+
+		vde->cabac = devm_ioremap(dev, res->start + 0x2E00, 0x100);
+		if (!vde->cabac)
+			return -ENOMEM;
+	}
+
 	vde->ppe = devm_platform_ioremap_resource_byname(pdev, "ppe");
 	if (IS_ERR(vde->ppe))
 		return PTR_ERR(vde->ppe);
