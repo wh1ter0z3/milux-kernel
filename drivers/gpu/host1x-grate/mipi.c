@@ -91,6 +91,14 @@ struct tegra_mipi_pad {
 
 struct tegra_mipi_soc {
 	bool has_clk_lane;
+	/*
+	 * MIPI_CAL_STATUS bit 16 is used as a global "calibration done" flag
+	 * on Tegra210 only. On Tegra124 (Mi Pad 1, dual DSI) it never sets when
+	 * just the DSI pads are calibrated, so waiting for it times out
+	 * (-ETIMEDOUT) on every DSI enable although ACTIVE has cleared, i.e.
+	 * the calibration did complete. Older SoCs only wait for ACTIVE.
+	 */
+	bool has_cal_done;
 	const struct tegra_mipi_pad *pads;
 	unsigned int num_pads;
 
@@ -300,8 +308,12 @@ int tegra_mipi_finish_calibration(struct tegra_mipi_device *device)
 
 	err = readl_relaxed_poll_timeout(status_reg, value,
 					 !(value & MIPI_CAL_STATUS_ACTIVE) &&
-					 (value & MIPI_CAL_STATUS_DONE), 50,
+					 (!mipi->soc->has_cal_done ||
+					  (value & MIPI_CAL_STATUS_DONE)), 50,
 					 250000);
+	if (err < 0)
+		dev_warn(mipi->dev, "calibration timed out, status: %08x\n",
+			value);
 	mutex_unlock(&device->mipi->lock);
 	clk_disable(device->mipi->clk);
 
@@ -472,6 +484,7 @@ static const struct tegra_mipi_pad tegra210_mipi_pads[] = {
 
 static const struct tegra_mipi_soc tegra210_mipi_soc = {
 	.has_clk_lane = true,
+	.has_cal_done = true,
 	.pads = tegra210_mipi_pads,
 	.num_pads = ARRAY_SIZE(tegra210_mipi_pads),
 	.clock_enable_override = true,
