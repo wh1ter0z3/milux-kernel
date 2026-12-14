@@ -215,6 +215,9 @@ int tegra_pmc_cpu_remove_clamping(unsigned int cpuid);
 enum tegra_suspend_mode tegra_pmc_get_suspend_mode(void);
 void tegra_pmc_set_suspend_mode(enum tegra_suspend_mode mode);
 void tegra_pmc_enter_suspend_mode(enum tegra_suspend_mode mode);
+void tegra_pmc_lp0_prepare(u32 resume);
+void tegra_pmc_lp0_finish(bool entered);
+void tegra_pmc_lp0_set_result(bool entered, bool emc_ok);
 #else
 static inline enum tegra_suspend_mode tegra_pmc_get_suspend_mode(void)
 {
@@ -229,6 +232,32 @@ static inline void tegra_pmc_enter_suspend_mode(enum tegra_suspend_mode mode)
 {
 }
 #endif
+#endif
+
+#if defined(CONFIG_ARM) && defined(CONFIG_SOC_TEGRA_PMC) && defined(CONFIG_PM_SLEEP)
+bool tegra_pmc_lp0_armed(void);
+void tegra_pmc_lp0_veto(bool veto);
+bool tegra_pmc_lp0_entered(void);
+bool tegra_pmc_lp0_emc_ok(void);
+#else
+static inline bool tegra_pmc_lp0_armed(void)
+{
+	return false;
+}
+
+static inline void tegra_pmc_lp0_veto(bool veto)
+{
+}
+
+static inline bool tegra_pmc_lp0_entered(void)
+{
+	return false;
+}
+
+static inline bool tegra_pmc_lp0_emc_ok(void)
+{
+	return true;
+}
 #endif
 
 #if defined(CONFIG_ARM) && defined(CONFIG_SOC_TEGRA_PMC)

@@ -3293,6 +3293,10 @@ static void tegra_pmc_reset_suspend_mode(void *data)
 	pmc->suspend_mode = TEGRA_SUSPEND_NOT_READY;
 }
 
+#if defined(CONFIG_ARM) && defined(CONFIG_PM_SLEEP)
+static void tegra_pmc_lp0_check(struct tegra_pmc *pmc);
+#endif
+
 static int tegra_pmc_probe(struct platform_device *pdev)
 {
 	struct tegra_pmc *pmc;
@@ -3445,6 +3449,10 @@ static int tegra_pmc_probe(struct platform_device *pdev)
 	tegra_pmc_init_tsense_reset(pmc);
 
 	tegra_pmc_reset_sysfs_init(pmc);
+
+#if defined(CONFIG_ARM) && defined(CONFIG_PM_SLEEP)
+	tegra_pmc_lp0_check(pmc);
+#endif
 
 	err = tegra_pmc_pinctrl_init(pmc);
 	if (err)
@@ -5324,6 +5332,7 @@ void tegra_pmc_enter_suspend_mode(enum tegra_suspend_mode mode)
 	u32 value;
 
 	switch (mode) {
+	case TEGRA_SUSPEND_LP0:
 	case TEGRA_SUSPEND_LP1:
 		rate = 32768;
 		break;
@@ -5351,6 +5360,200 @@ void tegra_pmc_enter_suspend_mode(enum tegra_suspend_mode mode)
 	value &= ~PMC_CNTRL_SIDE_EFFECT_LP0;
 	value |= PMC_CNTRL_CPU_PWRREQ_OE;
 	tegra_pmc_writel(early_pmc, value, PMC_CNTRL);
+}
+
+/*
+ * LP0 on Tegra124 under NVIDIA's TLK secure monitor (Xiaomi Mi Pad), opt-in with tegra_pm.lp0=1.
+ *
+ * The SoC is powered down; on a wake event the boot ROM restores SDRAM from the PMC scratch
+ * registers (written by the bootloader from the BCT), loads the warm boot code at PMC_SCRATCH1
+ * (the bootloader's copy at lp0_vec, checked at probe) to IRAM, which starts the CPU through the
+ * secure monitor, which returns to tegra_resume. PMC programming follows the vendor kernel.
+ */
+#define PMC_CNTRL_LATCHWAKE_EN		BIT(5)
+#define PMC_SCRATCH0_WARMBOOT		BIT(0)
+#define PMC_SCRATCH1			0x54
+#define PMC_DPD_ENABLE			0x24
+#define  PMC_DPD_ENABLE_ON		BIT(0)
+#define  PMC_DPD_ENABLE_TSC_MULT	BIT(1)
+#define PMC_IO_DPD_REQ_LP0		0x1b8
+#define PMC_IO_DPD2_REQ_LP0		0x1c0
+#define PMC_TSC_MULT			0x2b4
+#define  PMC_TSC_MULT_FREQ_STS		BIT(16)
+
+/* wake16 Tegra RTC (high), wake18 PMU interrupt = Palmas (low), wake51 power key PQ0 (low) */
+#define TEGRA124_LP0_WAKE_MASK		(BIT_ULL(16) | BIT_ULL(18) | BIT_ULL(51))
+#define TEGRA124_LP0_WAKE_LEVEL		BIT_ULL(16)
+
+static bool tegra_pm_lp0;
+static bool tegra_pmc_lp0_wb_ok;
+static bool tegra_pmc_lp0_was_entered;
+static bool tegra_pmc_lp0_emc_good;
+static bool tegra_pmc_lp0_vetoed;
+
+static void tegra_pmc_32k_writel(u32 value, unsigned long offset)
+{
+	tegra_pmc_writel(early_pmc, value, offset);
+	udelay(130);
+}
+
+/* the bootloader's warm boot code, which the boot ROM loads on LP0 exit, must still be intact */
+static void tegra_pmc_lp0_check(struct tegra_pmc *pmc)
+{
+	u32 *wb;
+
+	if (!pmc->lp0_vec_phys || pmc->lp0_vec_size < 0x240)
+		return;
+
+	wb = memremap(pmc->lp0_vec_phys, pmc->lp0_vec_size, MEMREMAP_WB);
+	if (!wb) {
+		dev_warn(pmc->dev, "LP0: cannot map warm boot code at %#x\n", pmc->lp0_vec_phys);
+		return;
+	}
+
+	/* header: length, ..., length_secure (0x230), destination, entry point, code length */
+	tegra_pmc_lp0_wb_ok = wb[0] == pmc->lp0_vec_size && wb[0x230 / 4] == pmc->lp0_vec_size &&
+			      wb[0x234 / 4] == 0x40020000 && wb[0x238 / 4] == 0x40020000;
+	dev_info(pmc->dev, "LP0: warm boot code at %#x+%#x: %s (len %#x dest %#x entry %#x)\n",
+		 pmc->lp0_vec_phys, pmc->lp0_vec_size, tegra_pmc_lp0_wb_ok ? "valid" : "INVALID",
+		 wb[0], wb[0x234 / 4], wb[0x238 / 4]);
+	memunmap(wb);
+}
+
+bool tegra_pmc_lp0_armed(void)
+{
+	return READ_ONCE(tegra_pm_lp0) && tegra_pmc_lp0_wb_ok && !tegra_pmc_lp0_vetoed;
+}
+EXPORT_SYMBOL_GPL(tegra_pmc_lp0_armed);
+
+/* a driver that cannot take LP0 this time (set during suspend, cleared on resume) */
+void tegra_pmc_lp0_veto(bool veto)
+{
+	tegra_pmc_lp0_vetoed = veto;
+}
+EXPORT_SYMBOL_GPL(tegra_pmc_lp0_veto);
+
+void tegra_pmc_lp0_set_result(bool entered, bool emc_ok)
+{
+	tegra_pmc_lp0_was_entered = entered;
+	tegra_pmc_lp0_emc_good = emc_ok;
+}
+
+/* the last system suspend was LP0: the core power domain lost its state */
+bool tegra_pmc_lp0_entered(void)
+{
+	return tegra_pmc_lp0_was_entered;
+}
+EXPORT_SYMBOL_GPL(tegra_pmc_lp0_entered);
+
+/* ... and the EMC clock came back the way it went down */
+bool tegra_pmc_lp0_emc_ok(void)
+{
+	return tegra_pmc_lp0_emc_good;
+}
+EXPORT_SYMBOL_GPL(tegra_pmc_lp0_emc_ok);
+
+/* called with interrupts off, right before the CPU_SUSPEND call to the secure monitor */
+void tegra_pmc_lp0_prepare(u32 resume)
+{
+	struct tegra_pmc *pmc = early_pmc;
+	u64 status;
+	u32 value;
+
+	/* wake events: latch and clear, then arm */
+	tegra_pmc_writel(pmc, 0, PMC_SW_WAKE_STATUS);
+	tegra_pmc_writel(pmc, 0, PMC_SW_WAKE2_STATUS);
+	value = tegra_pmc_readl(pmc, PMC_CNTRL);
+	tegra_pmc_32k_writel(value | PMC_CNTRL_LATCHWAKE_EN, PMC_CNTRL);
+	tegra_pmc_32k_writel(value & ~PMC_CNTRL_LATCHWAKE_EN, PMC_CNTRL);
+
+	status = tegra_pmc_readl(pmc, PMC_WAKE_STATUS);
+	status |= (u64)tegra_pmc_readl(pmc, PMC_WAKE2_STATUS) << 32;
+	if (status & U32_MAX)
+		tegra_pmc_32k_writel(lower_32_bits(status), PMC_WAKE_STATUS);
+	if (status >> 32)
+		tegra_pmc_32k_writel(upper_32_bits(status), PMC_WAKE2_STATUS);
+
+	tegra_pmc_writel(pmc, lower_32_bits(TEGRA124_LP0_WAKE_LEVEL), PMC_WAKE_LEVEL);
+	tegra_pmc_writel(pmc, upper_32_bits(TEGRA124_LP0_WAKE_LEVEL), PMC_WAKE2_LEVEL);
+	tegra_pmc_writel(pmc, lower_32_bits(TEGRA124_LP0_WAKE_MASK), PMC_WAKE_MASK);
+	tegra_pmc_writel(pmc, upper_32_bits(TEGRA124_LP0_WAKE_MASK), PMC_WAKE2_MASK);
+
+	/* keep the TSC (arch timer counter) running through the PMC */
+	value = tegra_pmc_readl(pmc, PMC_DPD_ENABLE);
+	tegra_pmc_writel(pmc, value | PMC_DPD_ENABLE_TSC_MULT, PMC_DPD_ENABLE);
+
+	/* pads hold their state in deep power down (vendor kernel values) */
+	tegra_pmc_writel(pmc, DPD_SAMPLE_ENABLE, DPD_SAMPLE);
+	tegra_pmc_writel(pmc, 0x800fdfff, PMC_IO_DPD_REQ_LP0);
+	tegra_pmc_readl(pmc, PMC_IO_DPD_REQ_LP0);
+	udelay(700);
+	tegra_pmc_writel(pmc, 0x80001fff, PMC_IO_DPD2_REQ_LP0);
+	tegra_pmc_readl(pmc, PMC_IO_DPD2_REQ_LP0);
+	udelay(700);
+
+	/* warm boot flag, warm boot code, resume address */
+	value = tegra_pmc_readl(pmc, pmc->soc->regs->scratch0);
+	tegra_pmc_32k_writel(value | PMC_SCRATCH0_WARMBOOT, pmc->soc->regs->scratch0);
+	tegra_pmc_32k_writel(pmc->lp0_vec_phys, PMC_SCRATCH1);
+	tegra_pmc_writel(pmc, resume, PMC_SCRATCH41);
+
+	/*
+	 * LP0 when the CPU powers down. The bootloader already enabled the core power request output
+	 * (PWRREQ_OE, CORE_PWR_REQ -> Palmas NSLEEP); only SMPS7 (vdd_core) and LDO1 (avdd_pll) are
+	 * assigned to NSLEEP, so LP0 turns those off and nothing else, as on the vendor kernel.
+	 */
+	value = tegra_pmc_readl(pmc, PMC_CNTRL);
+	value |= PMC_CNTRL_SIDE_EFFECT_LP0 | PMC_CNTRL_CPU_PWRREQ_OE;
+	tegra_pmc_32k_writel(value, PMC_CNTRL);
+}
+
+/*
+ * After the CPU_SUSPEND call came back, either from LP0 (@entered) or because the secure monitor
+ * refused it. Undoes tegra_pmc_lp0_prepare().
+ */
+void tegra_pmc_lp0_finish(bool entered)
+{
+	struct tegra_pmc *pmc = early_pmc;
+	u32 value, wake, wake2, rst;
+	unsigned int i;
+
+	wake = tegra_pmc_readl(pmc, PMC_WAKE_STATUS);
+	wake2 = tegra_pmc_readl(pmc, PMC_WAKE2_STATUS);
+	rst = tegra_pmc_readl(pmc, pmc->soc->regs->rst_status);
+
+	value = tegra_pmc_readl(pmc, PMC_CNTRL);
+	value &= ~PMC_CNTRL_SIDE_EFFECT_LP0;
+	tegra_pmc_32k_writel(value, PMC_CNTRL);
+
+	value = tegra_pmc_readl(pmc, pmc->soc->regs->scratch0);
+	tegra_pmc_32k_writel(value & ~PMC_SCRATCH0_WARMBOOT, pmc->soc->regs->scratch0);
+
+	/* TSC back to normal (vendor: DPD_ENABLE must be 0 too, or the wake status is reset) */
+	value = tegra_pmc_readl(pmc, PMC_DPD_ENABLE);
+	value &= ~(PMC_DPD_ENABLE_TSC_MULT | PMC_DPD_ENABLE_ON);
+	tegra_pmc_writel(pmc, value, PMC_DPD_ENABLE);
+	for (i = 0; i < 32; i++) {
+		if (tegra_pmc_readl(pmc, PMC_TSC_MULT) & PMC_TSC_MULT_FREQ_STS)
+			break;
+		udelay(1);
+	}
+
+	/* pads out of deep power down */
+	tegra_pmc_writel(pmc, 0x400fdfff, PMC_IO_DPD_REQ_LP0);
+	tegra_pmc_readl(pmc, PMC_IO_DPD_REQ_LP0);
+	udelay(700);
+	tegra_pmc_writel(pmc, 0x40001fff, PMC_IO_DPD2_REQ_LP0);
+	tegra_pmc_readl(pmc, PMC_IO_DPD2_REQ_LP0);
+	udelay(700);
+	tegra_pmc_writel(pmc, DPD_SAMPLE_DISABLE, DPD_SAMPLE);
+
+	tegra_pmc_writel(pmc, 0, PMC_WAKE_MASK);
+	tegra_pmc_writel(pmc, 0, PMC_WAKE2_MASK);
+
+	pr_info("LP0: %s, wake status %#x %#x, reset status %#x, TSC_MULT %#x\n",
+		entered ? "resumed" : "not entered", wake, wake2, rst,
+		tegra_pmc_readl(pmc, PMC_TSC_MULT));
 }
 #endif /* CONFIG_PM_SLEEP */
 
@@ -5432,3 +5635,10 @@ static int __init tegra_pmc_early_init(void)
 }
 early_initcall(tegra_pmc_early_init);
 #endif /* CONFIG_ARM */
+
+#if defined(CONFIG_ARM) && defined(CONFIG_PM_SLEEP)
+#undef MODULE_PARAM_PREFIX
+#define MODULE_PARAM_PREFIX "tegra_pm."
+module_param_named(lp0, tegra_pm_lp0, bool, 0644);
+MODULE_PARM_DESC(lp0, "Mi Pad: system suspend in LP0 (SoC off) instead of LP1 (experimental)");
+#endif

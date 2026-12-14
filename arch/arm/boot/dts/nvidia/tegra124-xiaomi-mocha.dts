@@ -1632,6 +1632,12 @@
 		 * mainline caps 32-bit Tegra at LP1. CPU timers match the vendor's (500/300 us).
 		 */
 		nvidia,suspend-mode = <1>;
+		/*
+		 * The bootloader's LP0 warm boot code (lp0_vec=2896@0xfdfff000, from the WB0 partition),
+		 * kept out of the memory map by the no-map region above 0xfd600000. LP0 is opt-in
+		 * (tegra_pm.lp0=1) and checks the code's header first.
+		 */
+		nvidia,lp0-vec = <0xfdfff000 2896>;
 		nvidia,cpu-pwr-good-time = <500>;
 		nvidia,cpu-pwr-off-time = <300>;
 		nvidia,core-pwr-good-time = <3845 3845>;
