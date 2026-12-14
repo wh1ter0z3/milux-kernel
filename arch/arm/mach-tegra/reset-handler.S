@@ -41,6 +41,30 @@ ENTRY(tegra_resume)
  THUMB(	it	ne )
 	bne	cpu_resume			@ no
 
+	/*
+	 * Mi Pad LP0 trace: if an LP0 transition is in flight, note that the resume got here and arm
+	 * watchdog 0 (timer 5, as tegra_wdt does) so a later hang resets the SoC and keeps DRAM.
+	 */
+	mov32	r1, TEGRA_LP0_TRACE_PHYS
+	ldr	r2, [r1]
+	mov32	r3, TEGRA_LP0_TRACE_MAGIC
+	cmp	r2, r3
+	bne	1f
+	mov	r2, #0x10
+	str	r2, [r1, #4]
+	mov32	r3, TEGRA_TMRUS_BASE
+	ldr	r2, [r3]
+	str	r2, [r1, #(4 * (16 + 0x10))]
+	mov32	r3, TEGRA_TMR1_BASE
+	mov32	r2, (1 << 31) | (1 << 30) | 250000	@ timer 5: enabled, periodic, 250 ms
+	str	r2, [r3, #0x88]
+	mov32	r2, 5 | (TEGRA_LP0_WDT_SECONDS << 4) | (1 << 15)	@ 4 x 250 ms x N, reset
+	str	r2, [r3, #0x100]
+	mov	r2, #1				@ start
+	str	r2, [r3, #0x108]
+	dsb
+1:
+
 	tegra_get_soc_id TEGRA_APB_MISC_BASE, r6
 	/* Are we on Tegra20? */
 	cmp	r6, #TEGRA20

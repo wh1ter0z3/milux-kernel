@@ -353,10 +353,100 @@ static void tegra_suspend_exit_lp1(void)
  * drivers (tegra_pmc_lp0_entered()).
  */
 static void *tegra_lp0_iram;
+static u32 __iomem *tegra_lp0_trace;
+
+static void tegra_lp0_trace_step(unsigned int step)
+{
+	if (!tegra_lp0_trace)
+		return;
+
+	writel(step, tegra_lp0_trace + 1);
+	writel(readl(IO_ADDRESS(TEGRA_TMRUS_BASE)), tegra_lp0_trace + 16 + step);
+	wmb();
+}
+
+/* watchdog 0 on timer 5, as tegra_wdt programs it: resets the SoC after @seconds */
+static void tegra_lp0_wdt_arm(unsigned int seconds)
+{
+	void __iomem *tmr = IO_ADDRESS(TEGRA_TMR1_BASE);
+
+	writel(BIT(31) | BIT(30) | 250000, tmr + 0x88);
+	writel(5 | (seconds << 4) | BIT(15), tmr + 0x100);
+	writel(1, tmr + 0x108);
+}
+
+static void tegra_lp0_trace_arm(void)
+{
+	unsigned int i;
+
+	if (!tegra_lp0_trace)
+		return;
+
+	for (i = 1; i < 16 + 0x48; i++)
+		writel(0, tegra_lp0_trace + i);
+	writel(TEGRA_LP0_TRACE_MAGIC, tegra_lp0_trace);
+	wmb();
+}
+
+/* after the whole system resumed: stop the resume watchdog unless tegra_wdt took it over */
+static int tegra_lp0_pm_notify(struct notifier_block *nb, unsigned long event, void *data)
+{
+	void __iomem *tmr = IO_ADDRESS(TEGRA_TMR1_BASE);
+	u32 cfg;
+
+	if (event != PM_POST_SUSPEND || !tegra_lp0_trace ||
+	    readl(tegra_lp0_trace) != TEGRA_LP0_TRACE_MAGIC)
+		return NOTIFY_OK;
+
+	tegra_lp0_trace_step(0x40);
+
+	cfg = readl(tmr + 0x100);
+	if ((((cfg >> 4) & 0xff) == TEGRA_LP0_WDT_SECONDS ||
+	     ((cfg >> 4) & 0xff) == TEGRA_LP0_WDT_ENTRY_SECONDS) && (cfg & 0xf) == 5) {
+		writel(0xc45a, tmr + 0x10c);
+		writel(2, tmr + 0x108);
+		writel(0, tmr + 0x88);
+	}
+
+	writel(0, tegra_lp0_trace);
+	pr_info("LP0: trace complete, resume watchdog %s\n",
+		(cfg & 0xf) == 5 && (((cfg >> 4) & 0xff) == TEGRA_LP0_WDT_SECONDS ||
+				     ((cfg >> 4) & 0xff) == TEGRA_LP0_WDT_ENTRY_SECONDS) ?
+		"stopped" : "left to tegra_wdt");
+
+	return NOTIFY_OK;
+}
+
+static struct notifier_block tegra_lp0_pm_nb = {
+	.notifier_call = tegra_lp0_pm_notify,
+};
+
+/* an LP0 transition of the previous boot that never completed */
+static void tegra_lp0_trace_report(void)
+{
+	unsigned int i;
+	u32 v;
+
+	if (readl(tegra_lp0_trace) != TEGRA_LP0_TRACE_MAGIC)
+		return;
+
+	pr_warn("LP0: previous boot stopped in LP0 at step %#x (0x01 armed, 0x02 secure monitor call, 0x10 tegra_resume, 0x20 back in the kernel, 0x21 IRAM, 0x22 clocks, 0x23 PMC, 0x24 CPU complex, 0x40 all resumed)\n",
+		readl(tegra_lp0_trace + 1));
+	for (i = 0; i < 0x48; i++) {
+		v = readl(tegra_lp0_trace + 16 + i);
+		if (v)
+			pr_warn("LP0:   step %#04x at %u us\n", i, v);
+	}
+	writel(0, tegra_lp0_trace);
+}
 
 static int tegra_sleep_core_lp0(unsigned long v2p)
 {
-	int err = tegra30_sleep_core_tlk(__pa_symbol(tegra_resume), TEGRA_TLK_PSCI_LP0);
+	int err;
+
+	tegra_lp0_trace_step(0x02);
+	tegra_lp0_wdt_arm(TEGRA_LP0_WDT_ENTRY_SECONDS);
+	err = tegra30_sleep_core_tlk(__pa_symbol(tegra_resume), TEGRA_TLK_PSCI_LP0);
 
 	pr_err("TLK refused LP0: %d\n", err);
 	return err ?: -EIO;
@@ -370,6 +460,8 @@ static bool tegra_lp0_possible(void)
 
 static void tegra_suspend_enter_lp0(void)
 {
+	tegra_lp0_trace_arm();
+	tegra_lp0_trace_step(0x01);
 	tegra_cpu_car_ops->lp0_suspend();
 
 	/* all of IRAM, then the SDRAM self-refresh code that TLK enters into the LPx area */
@@ -385,13 +477,17 @@ static void tegra_suspend_exit_lp0(int err)
 	bool entered = !err;
 	bool emc_ok = true;
 
+	tegra_lp0_trace_step(entered ? 0x20 : 0x2f);
 	memcpy_toio(IO_ADDRESS(TEGRA_IRAM_BASE), tegra_lp0_iram, TEGRA_IRAM_SIZE);
+	tegra_lp0_trace_step(0x21);
 
 	if (entered)
 		emc_ok = tegra_cpu_car_ops->lp0_resume();
+	tegra_lp0_trace_step(0x22);
 
 	tegra_pmc_lp0_finish(entered);
 	tegra_pmc_lp0_set_result(entered, emc_ok);
+	tegra_lp0_trace_step(0x23);
 }
 
 static const char *lp_state[TEGRA_MAX_SUSPEND_MODE] = {
@@ -465,6 +561,9 @@ static int tegra_suspend_enter(suspend_state_t state)
 	}
 	restore_cpu_complex();
 
+	if (mode == TEGRA_SUSPEND_LP0)
+		tegra_lp0_trace_step(0x24);
+
 	local_fiq_enable();
 
 	call_firmware_op(prepare_idle, TF_PM_MODE_NONE);
@@ -513,6 +612,12 @@ void tegra_pm_init_suspend(void)
 		tegra_lp0_iram = vmalloc(TEGRA_IRAM_SIZE);
 		if (!tegra_lp0_iram)
 			pr_warn("LP0: no memory for the IRAM copy, LP0 unavailable\n");
+
+		tegra_lp0_trace = ioremap(TEGRA_LP0_TRACE_PHYS, PAGE_SIZE);
+		if (tegra_lp0_trace) {
+			tegra_lp0_trace_report();
+			register_pm_notifier(&tegra_lp0_pm_nb);
+		}
 	}
 
 	suspend_set_ops(&tegra_suspend_ops);

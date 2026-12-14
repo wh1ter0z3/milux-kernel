@@ -28,6 +28,19 @@
 #define PMC_SCRATCH39	0x138
 #define PMC_SCRATCH41	0x140
 
+/*
+ * LP0 trace page (Mi Pad): a page of the no-map region below the bootloader nvdumper page, kept
+ * across a watchdog (warm) reset. Word 0 holds TEGRA_LP0_TRACE_MAGIC while an LP0 transition is in
+ * flight, word 1 the last step reached, words 16 + step the microsecond timer at each step.
+ * Watchdog 0 is armed before the secure monitor call (TEGRA_LP0_WDT_ENTRY_SECONDS, in case LP0 is
+ * never reached) and again by tegra_resume when it sees the magic, so a hang in either path
+ * resets the SoC (PMC reset status: watchdog) without losing DRAM.
+ */
+#define TEGRA_LP0_TRACE_PHYS	0xfd6ff000
+#define TEGRA_LP0_TRACE_MAGIC	0x4c503054
+#define TEGRA_LP0_WDT_SECONDS	20
+#define TEGRA_LP0_WDT_ENTRY_SECONDS	60
+
 #ifdef CONFIG_ARCH_TEGRA_2x_SOC
 #define CPU_RESETTABLE		2
 #define CPU_RESETTABLE_SOON	1
@@ -130,6 +143,7 @@ void tegra30_tear_down_core(void);
 int tegra30_sleep_core_tlk(unsigned long resume, unsigned long power_state);
 #define TEGRA_TLK_PSCI_LP1	0x01010002
 #define TEGRA_TLK_PSCI_LP0	0x01010001
+
 extern u32 tegra_tlk_lp1_resume;
 
 #endif
