@@ -11,12 +11,14 @@
  * @TEGRA_EMC_RATE_DEVFREQ: rate requested by devfreq governor
  * @TEGRA_EMC_RATE_DEBUG: rate requested through debugfs knobs
  * @TEGRA_EMC_RATE_ICC: rate requested by ICC framework
+ * @TEGRA_EMC_RATE_SUSPEND: rate pinned across Tegra124 LP0
  * @TEGRA_EMC_RATE_TYPE_MAX: number of valid request types
  */
 enum tegra_emc_rate_request_type {
 	TEGRA_EMC_RATE_DEVFREQ,
 	TEGRA_EMC_RATE_DEBUG,
 	TEGRA_EMC_RATE_ICC,
+	TEGRA_EMC_RATE_SUSPEND,
 	TEGRA_EMC_RATE_TYPE_MAX,
 };
 
@@ -42,5 +44,9 @@ int tegra_emc_set_min_rate(struct tegra_emc_rate_requests *reqs,
 int tegra_emc_set_max_rate(struct tegra_emc_rate_requests *reqs,
 			   unsigned long rate,
 			   enum tegra_emc_rate_request_type type);
+
+int tegra_emc_set_rate_range(struct tegra_emc_rate_requests *reqs,
+			     unsigned long min_rate, unsigned long max_rate,
+			     enum tegra_emc_rate_request_type type);
 
 #endif /* TEGRA_EMC_COMMON_H */

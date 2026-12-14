@@ -141,3 +141,28 @@ EXPORT_SYMBOL_GPL(tegra_emc_set_max_rate);
 
 MODULE_DESCRIPTION("NVIDIA Tegra EMC common code");
 MODULE_LICENSE("GPL");
+
+/**
+ * tegra_emc_set_rate_range() - Update both rate requests of a request type at once
+ * @reqs: rate request tracking state
+ * @min_rate: new minimum rate in Hz requested by @type
+ * @max_rate: new maximum rate in Hz requested by @type
+ * @type: type of request
+ *
+ * Context: Sleeps.
+ *
+ * Return: as tegra_emc_set_min_rate().
+ */
+int tegra_emc_set_rate_range(struct tegra_emc_rate_requests *reqs,
+			     unsigned long min_rate, unsigned long max_rate,
+			     enum tegra_emc_rate_request_type type)
+{
+	int ret;
+
+	mutex_lock(&reqs->rate_lock);
+	ret = tegra_emc_request_rate(reqs, min_rate, max_rate, type);
+	mutex_unlock(&reqs->rate_lock);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(tegra_emc_set_rate_range);

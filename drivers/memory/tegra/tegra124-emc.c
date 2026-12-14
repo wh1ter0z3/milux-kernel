@@ -495,6 +495,9 @@ struct tegra_emc {
 	struct icc_provider provider;
 
 	struct tegra_emc_rate_requests reqs;
+
+	unsigned long lp0_rate;		/* rate the bootloader left, which LP0 exit restores */
+	bool lp0_pinned;
 };
 
 /* Timing change sequence functions */
@@ -1389,6 +1392,8 @@ static int tegra124_emc_probe(struct platform_device *pdev)
 		return dev_err_probe(&pdev->dev, PTR_ERR(emc->clk),
 				     "failed to get EMC clock\n");
 
+	emc->lp0_rate = clk_get_rate(emc->clk);
+
 	err = tegra124_emc_opp_table_init(emc);
 	if (err == -EPROBE_DEFER)
 		return err;
@@ -1426,11 +1431,67 @@ static int tegra124_emc_probe(struct platform_device *pdev)
 	return 0;
 };
 
+/*
+ * Tegra124 LP0 (Mi Pad, tegra_pm.lp0): the boot ROM brings the SDRAM back at the BCT settings, which
+ * the bootloader also ran at. Go to that rate before LP0, so the clock framework, the EMC
+ * registers and this driver's last timing agree afterwards; stay there if the EMC clock came back
+ * different (tegra_pmc_lp0_emc_ok()), since a timing change from a wrong state could hang the DRAM.
+ */
+static int tegra124_emc_suspend(struct device *dev)
+{
+	struct tegra_emc *emc = dev_get_drvdata(dev);
+	int err;
+
+	if (!tegra_pmc_lp0_armed() || !emc->lp0_rate)
+		return 0;
+
+	err = tegra_emc_set_rate_range(&emc->reqs, emc->lp0_rate, emc->lp0_rate,
+				       TEGRA_EMC_RATE_SUSPEND);
+	if (err) {
+		dev_warn(dev, "LP0: cannot hold the EMC at %lu Hz (%d), suspending in LP1\n",
+			 emc->lp0_rate, err);
+		tegra_pmc_lp0_veto(true);
+		return 0;
+	}
+
+	emc->lp0_pinned = true;
+	dev_info(dev, "LP0: EMC at %lu Hz (now %lu)\n", emc->lp0_rate, clk_get_rate(emc->clk));
+
+	return 0;
+}
+
+static int tegra124_emc_resume(struct device *dev)
+{
+	struct tegra_emc *emc = dev_get_drvdata(dev);
+
+	tegra_pmc_lp0_veto(false);
+
+	if (!emc->lp0_pinned)
+		return 0;
+
+	if (tegra_pmc_lp0_entered()) {
+		if (!tegra_pmc_lp0_emc_ok()) {
+			dev_warn(dev, "LP0: EMC clock changed, keeping it at %lu Hz\n", emc->lp0_rate);
+			return 0;
+		}
+
+		emc_read_current_timing(emc, &emc->last_timing);
+	}
+
+	emc->lp0_pinned = false;
+	tegra_emc_set_rate_range(&emc->reqs, 0, ULONG_MAX, TEGRA_EMC_RATE_SUSPEND);
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(tegra124_emc_pm_ops, tegra124_emc_suspend, tegra124_emc_resume);
+
 static struct platform_driver tegra124_emc_driver = {
 	.probe = tegra124_emc_probe,
 	.driver = {
 		.name = "tegra-emc",
 		.of_match_table = tegra124_emc_of_match,
+		.pm = pm_sleep_ptr(&tegra124_emc_pm_ops),
 		.suppress_bind_attrs = true,
 		.sync_state = icc_sync_state,
 	},
