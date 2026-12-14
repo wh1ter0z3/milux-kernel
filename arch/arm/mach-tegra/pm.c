@@ -15,6 +15,7 @@
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/suspend.h>
+#include <linux/vmalloc.h>
 
 #include <linux/firmware/trusted_foundations.h>
 
@@ -237,7 +238,7 @@ static int tegra_sleep_core(unsigned long v2p)
 {
 	/* Mi Pad: the TLK secure monitor owns the reset vector and enters LP1 itself */
 	if (tegra_tlk_lp1_resume) {
-		int err = tegra30_sleep_core_tlk(tegra_tlk_lp1_resume);
+		int err = tegra30_sleep_core_tlk(tegra_tlk_lp1_resume, TEGRA_TLK_PSCI_LP1);
 
 		pr_err("TLK refused LP1: %d\n", err);
 		return err ?: -EIO;
@@ -344,6 +345,55 @@ static void tegra_suspend_exit_lp1(void)
 	*(u32 *)tegra_cpu_lp1_mask = 0;
 }
 
+/*
+ * LP0 on the Mi Pad (tegra_pm.lp0=1, see tegra_pmc_lp0_prepare()): entered like LP1 through the
+ * TLK secure monitor, with its LP0 power_state. The SoC's core power domain is off until the
+ * wake, so IRAM (reset handler, LP1/LP0 code, VDE) and the clock controller are saved here and
+ * restored before anything else runs; the PMC side, the EMC and the SMMU are handled by their
+ * drivers (tegra_pmc_lp0_entered()).
+ */
+static void *tegra_lp0_iram;
+
+static int tegra_sleep_core_lp0(unsigned long v2p)
+{
+	int err = tegra30_sleep_core_tlk(__pa_symbol(tegra_resume), TEGRA_TLK_PSCI_LP0);
+
+	pr_err("TLK refused LP0: %d\n", err);
+	return err ?: -EIO;
+}
+
+static bool tegra_lp0_possible(void)
+{
+	return tegra_tlk_lp1_resume && tegra_lp0_iram && tegra_cpu_car_ops->lp0_suspend &&
+	       tegra_cpu_car_ops->lp0_resume && tegra_pmc_lp0_armed();
+}
+
+static void tegra_suspend_enter_lp0(void)
+{
+	tegra_cpu_car_ops->lp0_suspend();
+
+	/* all of IRAM, then the SDRAM self-refresh code that TLK enters into the LPx area */
+	memcpy_fromio(tegra_lp0_iram, IO_ADDRESS(TEGRA_IRAM_BASE), TEGRA_IRAM_SIZE);
+	memcpy_toio(IO_ADDRESS(TEGRA_IRAM_LPx_RESUME_AREA), tegra_lp1_iram.start_addr,
+		    iram_save_size);
+
+	tegra_pmc_lp0_prepare(__pa_symbol(tegra_resume));
+}
+
+static void tegra_suspend_exit_lp0(int err)
+{
+	bool entered = !err;
+	bool emc_ok = true;
+
+	memcpy_toio(IO_ADDRESS(TEGRA_IRAM_BASE), tegra_lp0_iram, TEGRA_IRAM_SIZE);
+
+	if (entered)
+		emc_ok = tegra_cpu_car_ops->lp0_resume();
+
+	tegra_pmc_lp0_finish(entered);
+	tegra_pmc_lp0_set_result(entered, emc_ok);
+}
+
 static const char *lp_state[TEGRA_MAX_SUSPEND_MODE] = {
 	[TEGRA_SUSPEND_NONE] = "none",
 	[TEGRA_SUSPEND_LP2] = "LP2",
@@ -354,10 +404,19 @@ static const char *lp_state[TEGRA_MAX_SUSPEND_MODE] = {
 static int tegra_suspend_enter(suspend_state_t state)
 {
 	enum tegra_suspend_mode mode = tegra_pmc_get_suspend_mode();
+	int (*sleep_func)(unsigned long v2p) = tegra_sleep_func;
+	int err;
 
 	if (WARN_ON(mode < TEGRA_SUSPEND_NONE ||
 		    mode >= TEGRA_MAX_SUSPEND_MODE))
 		return -EINVAL;
+
+	tegra_pmc_lp0_set_result(false, true);
+
+	if (mode == TEGRA_SUSPEND_LP1 && tegra_lp0_possible()) {
+		mode = TEGRA_SUSPEND_LP0;
+		sleep_func = tegra_sleep_core_lp0;
+	}
 
 	pr_info("Entering suspend state %s\n", lp_state[mode]);
 
@@ -367,6 +426,9 @@ static int tegra_suspend_enter(suspend_state_t state)
 
 	suspend_cpu_complex();
 	switch (mode) {
+	case TEGRA_SUSPEND_LP0:
+		tegra_suspend_enter_lp0();
+		break;
 	case TEGRA_SUSPEND_LP1:
 		tegra_suspend_enter_lp1();
 		break;
@@ -377,7 +439,11 @@ static int tegra_suspend_enter(suspend_state_t state)
 		break;
 	}
 
-	cpu_suspend(PHYS_OFFSET - PAGE_OFFSET, tegra_sleep_func);
+	err = cpu_suspend(PHYS_OFFSET - PAGE_OFFSET, sleep_func);
+
+	/* clocks and IRAM first: nothing else works without them after LP0 */
+	if (mode == TEGRA_SUSPEND_LP0)
+		tegra_suspend_exit_lp0(err);
 
 	/*
 	 * Resume L2 cache if it wasn't re-enabled early during resume,
@@ -440,6 +506,13 @@ void tegra_pm_init_suspend(void)
 		break;
 	default:
 		break;
+	}
+
+	/* Mi Pad: LP0 through TLK on request (tegra_pm.lp0), LP1 otherwise */
+	if (mode == TEGRA_SUSPEND_LP1 && tegra_tlk_lp1_resume) {
+		tegra_lp0_iram = vmalloc(TEGRA_IRAM_SIZE);
+		if (!tegra_lp0_iram)
+			pr_warn("LP0: no memory for the IRAM copy, LP0 unavailable\n");
 	}
 
 	suspend_set_ops(&tegra_suspend_ops);

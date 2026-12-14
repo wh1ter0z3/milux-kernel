@@ -314,7 +314,7 @@ ENTRY(tegra30_sleep_core_finish)
 ENDPROC(tegra30_sleep_core_finish)
 
 /*
- * tegra30_sleep_core_tlk(unsigned long resume)
+ * tegra30_sleep_core_tlk(unsigned long resume, unsigned long power_state)
  *
  * LP1 under NVIDIA's TLK secure monitor (Xiaomi Mi Pad, PSCI 0.2 TLK). TLK locks the CPU reset
  * vector, so it has to take part: PSCI CPU_SUSPEND with its LP1 power_state (0x01010002) saves the
@@ -323,15 +323,20 @@ ENDPROC(tegra30_sleep_core_finish)
  * the MMU and caches off and r4-r7 = PMC, CAR, flow controller, TMRUS, as tegra30_sleep_core_finish
  * does. After the wake TLK returns to @resume (the IRAM reset handler, which goes on to
  * tegra30_lp1_reset). Only comes back if TLK refuses, with its error code.
+ *
+ * LP0 (power_state 0x01010001) takes the same path into tegra30_tear_down_core; TLK points the
+ * reset vector at its warm boot entry in DRAM instead and, after the boot ROM and the warm boot
+ * code, returns to @resume (tegra_resume) in DRAM.
  */
 ENTRY(tegra30_sleep_core_tlk)
-	stmfd	sp!, {r4, lr}
+	stmfd	sp!, {r4, r5, r6, lr}
 	mov	r4, r0
+	mov	r5, r1
 	mov	r0, #TEGRA_FLUSH_CACHE_ALL
 	bl	tegra_disable_clean_inv_dcache
 
 	mov32	r0, 0x84000001			@ PSCI 0.2 CPU_SUSPEND
-	mov32	r1, 0x01010002			@ StateID 2 (LP1), power down, cluster
+	mov	r1, r5				@ LP1 0x01010002, LP0 0x01010001
 	mov	r2, r4
 	mov	r3, #0
 	.arch_extension sec
@@ -346,7 +351,7 @@ ENTRY(tegra30_sleep_core_tlk)
 	orr	r1, r1, #(1 << 2)		@ SCTLR.C
 	mcr	p15, 0, r1, c1, c0, 0
 	isb
-	ldmfd	sp!, {r4, pc}
+	ldmfd	sp!, {r4, r5, r6, pc}
 ENDPROC(tegra30_sleep_core_tlk)
 
 /*
