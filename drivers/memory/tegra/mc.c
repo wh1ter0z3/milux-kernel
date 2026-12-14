@@ -21,6 +21,7 @@
 #include <linux/tegra-icc.h>
 
 #include <soc/tegra/fuse.h>
+#include <soc/tegra/pmc.h>
 
 #include "mc.h"
 
@@ -1116,6 +1117,10 @@ static int tegra_mc_suspend(struct device *dev)
 {
 	struct tegra_mc *mc = dev_get_drvdata(dev);
 
+	/* Tegra124 LP0 (tegra_pm.lp0): the SMMU loses its state */
+	if (mc->smmu && tegra_pmc_lp0_armed())
+		tegra_smmu_lp0_suspend(mc->smmu);
+
 	if (mc->soc->ops && mc->soc->ops->suspend)
 		return mc->soc->ops->suspend(mc);
 
@@ -1128,6 +1133,11 @@ static int tegra_mc_resume(struct device *dev)
 
 	if (mc->soc->ops && mc->soc->ops->resume)
 		mc->soc->ops->resume(mc);
+
+	if (mc->smmu && tegra_pmc_lp0_entered()) {
+		tegra_smmu_lp0_resume(mc->smmu);
+		dev_info(dev, "LP0: SMMU restored\n");
+	}
 
 	tegra_mc_setup_intmask(mc);
 

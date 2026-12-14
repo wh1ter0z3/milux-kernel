@@ -107,6 +107,8 @@ struct tegra_smmu *tegra_smmu_probe(struct device *dev,
 				    const struct tegra_smmu_soc *soc,
 				    struct tegra_mc *mc);
 void tegra_smmu_remove(struct tegra_smmu *smmu);
+void tegra_smmu_lp0_suspend(struct tegra_smmu *smmu);
+void tegra_smmu_lp0_resume(struct tegra_smmu *smmu);
 #else
 static inline struct tegra_smmu *
 tegra_smmu_probe(struct device *dev, const struct tegra_smmu_soc *soc,
@@ -116,6 +118,14 @@ tegra_smmu_probe(struct device *dev, const struct tegra_smmu_soc *soc,
 }
 
 static inline void tegra_smmu_remove(struct tegra_smmu *smmu)
+{
+}
+
+static inline void tegra_smmu_lp0_suspend(struct tegra_smmu *smmu)
+{
+}
+
+static inline void tegra_smmu_lp0_resume(struct tegra_smmu *smmu)
 {
 }
 #endif

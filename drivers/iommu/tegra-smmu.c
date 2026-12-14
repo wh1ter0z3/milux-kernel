@@ -49,6 +49,8 @@ struct tegra_smmu {
 	struct dentry *debugfs;
 
 	struct iommu_device iommu;	/* IOMMU Core code handle */
+
+	u32 *lp0_ctx;			/* registers across Tegra124 LP0 */
 };
 
 struct tegra_pd;
@@ -1178,6 +1180,10 @@ struct tegra_smmu *tegra_smmu_probe(struct device *dev,
 
 	tegra_smmu_ahb_enable();
 
+	if (IS_ENABLED(CONFIG_ARM) && IS_ENABLED(CONFIG_PM_SLEEP))
+		smmu->lp0_ctx = devm_kcalloc(dev, 3 + soc->num_asids + soc->num_swgroups + soc->num_clients, sizeof(u32),
+					     GFP_KERNEL);
+
 	err = iommu_device_sysfs_add(&smmu->iommu, dev, NULL, "smmu");
 	if (err)
 		return ERR_PTR(err);
@@ -1192,6 +1198,72 @@ struct tegra_smmu *tegra_smmu_probe(struct device *dev,
 		tegra_smmu_debugfs_init(smmu);
 
 	return smmu;
+}
+
+/*
+ * Tegra124 LP0 (Mi Pad, tegra_pm.lp0): the memory controller loses the SMMU configuration, page
+ * directory bases and the per-client translation enables with the core power domain. Save them
+ * on suspend, write them back on resume, before the clients run again (context: 3 config
+ * registers, one page directory base per ASID, the swgroup and the client registers).
+ */
+void tegra_smmu_lp0_suspend(struct tegra_smmu *smmu)
+{
+	u32 *ctx = smmu->lp0_ctx;
+	unsigned int i;
+
+	if (!ctx)
+		return;
+
+	*ctx++ = smmu_readl(smmu, SMMU_CONFIG);
+	*ctx++ = smmu_readl(smmu, SMMU_TLB_CONFIG);
+	*ctx++ = smmu_readl(smmu, SMMU_PTC_CONFIG);
+
+	for (i = 0; i < smmu->soc->num_asids; i++) {
+		smmu_writel(smmu, i & SMMU_ASID_MASK, SMMU_PTB_ASID);
+		*ctx++ = smmu_readl(smmu, SMMU_PTB_DATA);
+	}
+
+	for (i = 0; i < smmu->soc->num_swgroups; i++)
+		*ctx++ = smmu_readl(smmu, smmu->soc->swgroups[i].reg);
+
+	for (i = 0; i < smmu->soc->num_clients; i++)
+		*ctx++ = smmu_readl(smmu, smmu->soc->clients[i].regs.smmu.reg);
+}
+
+void tegra_smmu_lp0_resume(struct tegra_smmu *smmu)
+{
+	u32 *ctx = smmu->lp0_ctx;
+	u32 config, tlb, ptc;
+	unsigned int i;
+
+	if (!ctx)
+		return;
+
+	config = *ctx++;
+	tlb = *ctx++;
+	ptc = *ctx++;
+
+	smmu_writel(smmu, ptc, SMMU_PTC_CONFIG);
+	smmu_writel(smmu, tlb, SMMU_TLB_CONFIG);
+
+	for (i = 0; i < smmu->soc->num_asids; i++) {
+		smmu_writel(smmu, i & SMMU_ASID_MASK, SMMU_PTB_ASID);
+		smmu_writel(smmu, *ctx++, SMMU_PTB_DATA);
+	}
+
+	for (i = 0; i < smmu->soc->num_swgroups; i++)
+		smmu_writel(smmu, *ctx++, smmu->soc->swgroups[i].reg);
+
+	/* several clients share a register; the saved values are all the same */
+	for (i = 0; i < smmu->soc->num_clients; i++)
+		smmu_writel(smmu, *ctx++, smmu->soc->clients[i].regs.smmu.reg);
+
+	smmu_flush_ptc_all(smmu);
+	smmu_flush_tlb(smmu);
+	smmu_writel(smmu, config, SMMU_CONFIG);
+	smmu_flush(smmu);
+
+	tegra_smmu_ahb_enable();
 }
 
 void tegra_smmu_remove(struct tegra_smmu *smmu)
