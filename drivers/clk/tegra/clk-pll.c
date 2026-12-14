@@ -2009,6 +2009,51 @@ struct clk *tegra_clk_register_pllu(const char *name, const char *parent_name,
 	defined(CONFIG_ARCH_TEGRA_124_SOC) || \
 	defined(CONFIG_ARCH_TEGRA_132_SOC) || \
 	defined(CONFIG_ARCH_TEGRA_210_SOC)
+/*
+ * Restore after the PLL lost its state (Tegra124 LP0), through the PLL type's own rate and enable
+ * ops: tegra_clk_pll_restore_context() programs it the generic way.
+ */
+static void clk_pll_restore_context_ops(struct clk_hw *hw,
+					int (*set_rate)(struct clk_hw *, unsigned long, unsigned long),
+					int (*enable)(struct clk_hw *),
+					void (*disable)(struct clk_hw *))
+{
+	struct clk_hw *parent = clk_hw_get_parent(hw);
+	unsigned long parent_rate = clk_hw_get_rate(parent);
+	unsigned long rate = clk_hw_get_rate(hw);
+
+	if (clk_pll_is_enabled(hw))
+		return;
+
+	if (set_rate)
+		set_rate(hw, rate, parent_rate);
+
+	if (__clk_get_enable_count(hw->clk))
+		enable(hw);
+	else
+		disable(hw);
+}
+
+static void clk_pllxc_restore_context(struct clk_hw *hw)
+{
+	clk_pll_restore_context_ops(hw, clk_pllxc_set_rate, clk_pll_enable, clk_pll_disable);
+}
+
+static void clk_pllc_restore_context(struct clk_hw *hw)
+{
+	clk_pll_restore_context_ops(hw, clk_pllc_set_rate, clk_pllc_enable, clk_pllc_disable);
+}
+
+static void clk_pllre_restore_context(struct clk_hw *hw)
+{
+	clk_pll_restore_context_ops(hw, clk_pllre_set_rate, clk_pll_enable, clk_pll_disable);
+}
+
+static void clk_pllu_tegra114_restore_context(struct clk_hw *hw)
+{
+	clk_pll_restore_context_ops(hw, NULL, clk_pllu_tegra114_enable, clk_pll_disable);
+}
+
 static const struct clk_ops tegra_clk_pllxc_ops = {
 	.is_enabled = clk_pll_is_enabled,
 	.enable = clk_pll_enable,
@@ -2016,6 +2061,7 @@ static const struct clk_ops tegra_clk_pllxc_ops = {
 	.recalc_rate = clk_pll_recalc_rate,
 	.determine_rate = clk_pll_ramp_determine_rate,
 	.set_rate = clk_pllxc_set_rate,
+	.restore_context = clk_pllxc_restore_context,
 };
 
 static const struct clk_ops tegra_clk_pllc_ops = {
@@ -2025,6 +2071,7 @@ static const struct clk_ops tegra_clk_pllc_ops = {
 	.recalc_rate = clk_pll_recalc_rate,
 	.determine_rate = clk_pll_ramp_determine_rate,
 	.set_rate = clk_pllc_set_rate,
+	.restore_context = clk_pllc_restore_context,
 };
 
 static const struct clk_ops tegra_clk_pllre_ops = {
@@ -2034,6 +2081,7 @@ static const struct clk_ops tegra_clk_pllre_ops = {
 	.recalc_rate = clk_pllre_recalc_rate,
 	.determine_rate = clk_pllre_determine_rate,
 	.set_rate = clk_pllre_set_rate,
+	.restore_context = clk_pllre_restore_context,
 };
 
 static const struct clk_ops tegra_clk_plle_tegra114_ops = {
@@ -2048,6 +2096,7 @@ static const struct clk_ops tegra_clk_pllu_tegra114_ops = {
 	.enable = clk_pllu_tegra114_enable,
 	.disable = clk_pll_disable,
 	.recalc_rate = clk_pll_recalc_rate,
+	.restore_context = clk_pllu_tegra114_restore_context,
 };
 
 struct clk *tegra_clk_register_pllxc(const char *name, const char *parent_name,

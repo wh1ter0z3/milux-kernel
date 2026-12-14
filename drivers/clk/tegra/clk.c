@@ -188,6 +188,17 @@ void tegra_clk_periph_suspend(void)
 			readl_relaxed(clk_base + periph_regs[i].rst_reg);
 }
 
+/* only the saved clock enables, so that sources are switched with the clocks running */
+void tegra_clk_periph_resume_enables(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < periph_banks; i++)
+		writel_relaxed(periph_state_ctx[i], clk_base + periph_regs[i].enb_reg);
+
+	fence_udelay(2, clk_base);
+}
+
 void tegra_clk_periph_resume(void)
 {
 	unsigned int i, idx;

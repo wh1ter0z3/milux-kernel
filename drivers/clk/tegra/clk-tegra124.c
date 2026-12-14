@@ -4,6 +4,7 @@
  */
 
 #include <linux/io.h>
+#include <linux/clk.h>
 #include <linux/clk-provider.h>
 #include <linux/clkdev.h>
 #include <linux/of.h>
@@ -1273,12 +1274,63 @@ static void tegra124_cpu_clock_resume(void)
 }
 #endif
 
+#ifdef CONFIG_PM_SLEEP
+/*
+ * LP0 (Mi Pad, through its secure monitor): the clock controller loses all of its state. The
+ * boot ROM brings PLLM and the EMC clock back from the BCT and the warm boot code sets up PLLP;
+ * everything else is restored from the clock framework's state, as Tegra210 does for SC7.
+ */
+static u32 tegra124_lp0_emc_src, tegra124_lp0_pllm_base;
+static u32 tegra124_lp0_spare_reg, tegra124_lp0_misc_clk_enb, tegra124_lp0_clk_mask_arm;
+
+#define TEGRA124_SPARE_REG0	0x55c
+#define TEGRA124_MISC_CLK_ENB	0x48
+#define TEGRA124_CLK_MASK_ARM	0x44
+
+static void tegra124_clk_lp0_suspend(void)
+{
+	clk_save_context();
+	tegra_clk_periph_suspend();
+
+	tegra124_lp0_spare_reg = readl_relaxed(clk_base + TEGRA124_SPARE_REG0);
+	tegra124_lp0_misc_clk_enb = readl_relaxed(clk_base + TEGRA124_MISC_CLK_ENB);
+	tegra124_lp0_clk_mask_arm = readl_relaxed(clk_base + TEGRA124_CLK_MASK_ARM);
+	tegra124_lp0_emc_src = readl_relaxed(clk_base + CLK_SOURCE_EMC);
+	tegra124_lp0_pllm_base = readl_relaxed(clk_base + PLLM_BASE);
+}
+
+static bool tegra124_clk_lp0_resume(void)
+{
+	u32 emc_src = readl_relaxed(clk_base + CLK_SOURCE_EMC);
+	u32 pllm_base = readl_relaxed(clk_base + PLLM_BASE);
+	bool emc_ok = emc_src == tegra124_lp0_emc_src &&
+		      (pllm_base & ~BIT(31)) == (tegra124_lp0_pllm_base & ~BIT(31));
+
+	pr_info("LP0: EMC source %#x -> %#x, PLLM %#x -> %#x%s\n",
+		tegra124_lp0_emc_src, emc_src, tegra124_lp0_pllm_base, pllm_base,
+		emc_ok ? "" : " (changed)");
+
+	writel_relaxed(tegra124_lp0_spare_reg, clk_base + TEGRA124_SPARE_REG0);
+	writel_relaxed(tegra124_lp0_misc_clk_enb, clk_base + TEGRA124_MISC_CLK_ENB);
+	writel_relaxed(tegra124_lp0_clk_mask_arm, clk_base + TEGRA124_CLK_MASK_ARM);
+
+	/* clocks on before their sources and dividers change, then PLLs and rates, then resets */
+	tegra_clk_periph_resume_enables();
+	clk_restore_context();
+	tegra_clk_periph_resume();
+
+	return emc_ok;
+}
+#endif
+
 static struct tegra_cpu_car_ops tegra124_cpu_car_ops = {
 	.wait_for_reset	= tegra124_wait_cpu_in_reset,
 	.disable_clock	= tegra124_disable_cpu_clock,
 #ifdef CONFIG_PM_SLEEP
 	.suspend	= tegra124_cpu_clock_suspend,
 	.resume		= tegra124_cpu_clock_resume,
+	.lp0_suspend	= tegra124_clk_lp0_suspend,
+	.lp0_resume	= tegra124_clk_lp0_resume,
 #endif
 };
 

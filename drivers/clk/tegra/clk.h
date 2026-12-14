@@ -909,6 +909,7 @@ void tegra_clk_osc_resume(void __iomem *clk_base);
 void tegra_clk_set_pllp_out_cpu(bool enable);
 void tegra_clk_periph_suspend(void);
 void tegra_clk_periph_resume(void);
+void tegra_clk_periph_resume_enables(void);
 
 
 /* Combined read fence with delay */

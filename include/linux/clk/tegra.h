@@ -28,6 +28,10 @@
  *	save the clock settings when CPU go into low-power state
  * resume:
  *	restore the clock settings when CPU exit low-power state
+ * lp0_suspend:
+ *	save the whole clock controller before the SoC is powered down (LP0)
+ * lp0_resume:
+ *	restore it after LP0; returns false if the EMC clock came back changed
  */
 struct tegra_cpu_car_ops {
 	void (*wait_for_reset)(u32 cpu);
@@ -39,6 +43,8 @@ struct tegra_cpu_car_ops {
 	bool (*rail_off_ready)(void);
 	void (*suspend)(void);
 	void (*resume)(void);
+	void (*lp0_suspend)(void);
+	bool (*lp0_resume)(void);
 #endif
 };
 
