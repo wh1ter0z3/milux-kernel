@@ -217,6 +217,7 @@ struct tegra_pinctrl_soc_data {
 };
 
 extern const struct dev_pm_ops tegra_pinctrl_pm;
+extern const struct dev_pm_ops tegra_pinctrl_lp0_pm;
 
 int tegra_pinctrl_probe(struct platform_device *pdev,
 			const struct tegra_pinctrl_soc_data *soc_data);

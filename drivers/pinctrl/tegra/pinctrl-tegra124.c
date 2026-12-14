@@ -2066,6 +2066,7 @@ static struct platform_driver tegra124_pinctrl_driver = {
 	.driver = {
 		.name = "tegra124-pinctrl",
 		.of_match_table = tegra124_pinctrl_of_match,
+		.pm = pm_sleep_ptr(&tegra_pinctrl_lp0_pm),
 	},
 	.probe = tegra124_pinctrl_probe,
 };

@@ -24,6 +24,8 @@
 #include <linux/pinctrl/pinctrl.h>
 #include <linux/pinctrl/pinmux.h>
 
+#include <soc/tegra/pmc.h>
+
 #include "../core.h"
 #include "../pinctrl-utils.h"
 #include "pinctrl-tegra.h"
@@ -806,6 +808,38 @@ static int tegra_pinctrl_resume(struct device *dev)
 }
 
 DEFINE_NOIRQ_DEV_PM_OPS(tegra_pinctrl_pm, tegra_pinctrl_suspend, tegra_pinctrl_resume);
+
+/*
+ * Tegra124 LP0 (Mi Pad, tegra_pm.lp0): the pin controller loses its state with the core power
+ * domain. Save it on every suspend, write it back only after LP0; LP1 keeps it, so stays as is.
+ */
+static int tegra_pinctrl_lp0_suspend(struct device *dev)
+{
+	struct tegra_pmx *pmx = dev_get_drvdata(dev);
+	u32 *backup_regs = pmx->backup_regs;
+	u32 __iomem *regs;
+	size_t bank_size;
+	unsigned int i, k;
+
+	for (i = 0; i < pmx->nbanks; i++) {
+		bank_size = tegra_pinctrl_get_bank_size(dev, i);
+		regs = pmx->regs[i];
+		for (k = 0; k < bank_size; k++)
+			*backup_regs++ = readl_relaxed(regs++);
+	}
+
+	return 0;
+}
+
+static int tegra_pinctrl_lp0_resume(struct device *dev)
+{
+	if (!tegra_pmc_lp0_entered())
+		return 0;
+
+	return tegra_pinctrl_resume(dev);
+}
+
+DEFINE_NOIRQ_DEV_PM_OPS(tegra_pinctrl_lp0_pm, tegra_pinctrl_lp0_suspend, tegra_pinctrl_lp0_resume);
 
 static bool tegra_pinctrl_gpio_node_has_range(struct tegra_pmx *pmx)
 {
