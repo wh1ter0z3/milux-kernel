@@ -918,6 +918,17 @@ config VIDEO_AD5820
 	  This is a driver for the AD5820 camera lens voice coil.
 	  It is used for example in Nokia N900 (RX-51).
 
+config VIDEO_AD5823
+	tristate "AD5823 lens voice coil support"
+	depends on GPIOLIB
+	select V4L2_CCI_I2C
+	help
+	  This is a driver for the Analog Devices AD5823 camera lens voice
+	  coil motor driver, a 10-bit current sink with ringing control.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called ad5823.
+
 config VIDEO_AK7375
 	tristate "AK7375 lens voice coil support"
 	help
