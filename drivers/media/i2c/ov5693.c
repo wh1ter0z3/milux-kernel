@@ -111,6 +111,9 @@
 #define OV5693_MIN_CROP_WIDTH			2
 #define OV5693_MIN_CROP_HEIGHT			2
 
+/* ISP margin around the output window, in output pixels */
+#define OV5693_ISP_MARGIN			2U
+
 /* Test Pattern */
 #define OV5693_TEST_PATTERN_REG			CCI_REG8(0x5e00)
 #define OV5693_TEST_PATTERN_ENABLE		BIT(7)
@@ -585,14 +588,27 @@ static const struct v4l2_ctrl_ops ov5693_ctrl_ops = {
 static int ov5693_mode_configure(struct ov5693_device *ov5693)
 {
 	const struct ov5693_mode *mode = &ov5693->mode;
+	unsigned int xr = mode->binning_x ? 2 : 1;
+	unsigned int yr = mode->binning_y ? 2 : 1;
+	unsigned int off_x, off_y;
 	int ret = 0;
 
+	/*
+	 * The sensor ISP needs a few array pixels around the output window:
+	 * with the array window equal to the output size the first output line
+	 * is garbage (saturated) and the last one is too dark. Read a margin
+	 * around the crop rectangle, as the vendor mode tables do, and skip it
+	 * with the ISP offset (in output pixels; even to keep the Bayer order).
+	 */
+	off_x = min_t(unsigned int, OV5693_ISP_MARGIN, mode->crop.left / xr) & ~1U;
+	off_y = min_t(unsigned int, OV5693_ISP_MARGIN, mode->crop.top / yr) & ~1U;
+
 	/* Crop Start X */
-	cci_write(ov5693->regmap, OV5693_CROP_START_X_REG, mode->crop.left,
-		  &ret);
+	cci_write(ov5693->regmap, OV5693_CROP_START_X_REG,
+		  mode->crop.left - off_x * xr, &ret);
 
 	/* Offset X */
-	cci_write(ov5693->regmap, OV5693_OFFSET_START_X_REG, 0, &ret);
+	cci_write(ov5693->regmap, OV5693_OFFSET_START_X_REG, off_x, &ret);
 
 	/* Output Size X */
 	cci_write(ov5693->regmap, OV5693_OUTPUT_SIZE_X_REG, mode->format.width,
@@ -600,18 +616,19 @@ static int ov5693_mode_configure(struct ov5693_device *ov5693)
 
 	/* Crop End X */
 	cci_write(ov5693->regmap, OV5693_CROP_END_X_REG,
-		  mode->crop.left + mode->crop.width, &ret);
+		  min_t(unsigned int, mode->crop.left + mode->crop.width - 1 +
+		      OV5693_ISP_MARGIN * xr, OV5693_NATIVE_WIDTH - 1), &ret);
 
 	/* Horizontal Total Size */
 	cci_write(ov5693->regmap, OV5693_TIMING_HTS_REG, ov5693->ppl,
 		  &ret);
 
 	/* Crop Start Y */
-	cci_write(ov5693->regmap, OV5693_CROP_START_Y_REG, mode->crop.top,
-		  &ret);
+	cci_write(ov5693->regmap, OV5693_CROP_START_Y_REG,
+		  mode->crop.top - off_y * yr, &ret);
 
 	/* Offset Y */
-	cci_write(ov5693->regmap, OV5693_OFFSET_START_Y_REG, 0, &ret);
+	cci_write(ov5693->regmap, OV5693_OFFSET_START_Y_REG, off_y, &ret);
 
 	/* Output Size Y */
 	cci_write(ov5693->regmap, OV5693_OUTPUT_SIZE_Y_REG, mode->format.height,
@@ -619,7 +636,8 @@ static int ov5693_mode_configure(struct ov5693_device *ov5693)
 
 	/* Crop End Y */
 	cci_write(ov5693->regmap, OV5693_CROP_END_Y_REG,
-		  mode->crop.top + mode->crop.height, &ret);
+		  min_t(unsigned int, mode->crop.top + mode->crop.height - 1 +
+		      OV5693_ISP_MARGIN * yr, OV5693_NATIVE_HEIGHT - 1), &ret);
 
 	/* Subsample X increase */
 	cci_write(ov5693->regmap, OV5693_SUB_INC_X_REG,
