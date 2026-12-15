@@ -454,6 +454,10 @@ static int __tegra_channel_try_format(struct tegra_vi_channel *chan,
 		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
 		.target = V4L2_SEL_TGT_CROP_BOUNDS,
 	};
+	struct v4l2_subdev_selection active = {
+		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
+		.target = V4L2_SEL_TGT_CROP,
+	};
 	struct v4l2_rect *try_crop;
 	int ret = 0;
 
@@ -491,6 +495,20 @@ static int __tegra_channel_try_format(struct tegra_vi_channel *chan,
 	 */
 	try_crop = v4l2_subdev_state_get_crop(sd_state, 0);
 	fse.code = fmtinfo->code;
+
+	/*
+	 * A sensor that bins or skips relative to its crop rectangle has to be
+	 * tried against the crop it actually uses: tried against the largest
+	 * frame size instead, the format that comes back (and is then set) can
+	 * have a different binning factor from the one asked for.
+	 */
+	if (v4l2_subdev_has_op(subdev, pad, get_selection) &&
+	    !v4l2_subdev_call(subdev, pad, get_selection, NULL, &active)) {
+		try_crop->width = active.r.width;
+		try_crop->height = active.r.height;
+		goto set_fmt;
+	}
+
 	ret = v4l2_subdev_call(subdev, pad, enum_frame_size, sd_state, &fse);
 	if (ret) {
 		if (!v4l2_subdev_has_op(subdev, pad, get_selection) ||
@@ -506,6 +524,7 @@ static int __tegra_channel_try_format(struct tegra_vi_channel *chan,
 		try_crop->height = fse.max_height;
 	}
 
+set_fmt:
 	ret = v4l2_subdev_call(subdev, pad, set_fmt, sd_state, &fmt);
 	if (ret < 0)
 		goto out_free;
