@@ -11,7 +11,7 @@
 #include <linux/clk.h>
 #include <linux/clk/tegra.h>
 #include <linux/delay.h>
-#include <linux/host1x.h>
+#include "host1x-compat.h"
 #include <linux/kthread.h>
 
 #include "csi.h"

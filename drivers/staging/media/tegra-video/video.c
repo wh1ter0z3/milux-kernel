@@ -3,7 +3,7 @@
  * Copyright (C) 2020 NVIDIA CORPORATION.  All rights reserved.
  */
 
-#include <linux/host1x.h>
+#include "host1x-compat.h"
 #include <linux/module.h>
 #include <linux/platform_device.h>
 
@@ -138,12 +138,24 @@ static const struct of_device_id host1x_video_subdevs[] = {
 	{ }
 };
 
+#if IS_ENABLED(CONFIG_GRATE_HOST1X)
+/* the grate host1x bus still has an int-returning remove callback */
+static int host1x_video_remove_grate(struct host1x_device *dev)
+{
+	host1x_video_remove(dev);
+	return 0;
+}
+#define host1x_video_driver_remove host1x_video_remove_grate
+#else
+#define host1x_video_driver_remove host1x_video_remove
+#endif
+
 static struct host1x_driver host1x_video_driver = {
 	.driver = {
 		.name = "tegra-video",
 	},
 	.probe = host1x_video_probe,
-	.remove = host1x_video_remove,
+	.remove = host1x_video_driver_remove,
 	.subdevs = host1x_video_subdevs,
 };
 

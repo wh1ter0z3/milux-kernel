@@ -9,7 +9,7 @@
  */
 
 #include <linux/device.h>
-#include <linux/host1x.h>
+#include "host1x-compat.h"
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_graph.h>

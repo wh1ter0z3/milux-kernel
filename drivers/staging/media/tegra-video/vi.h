@@ -6,7 +6,7 @@
 #ifndef __TEGRA_VI_H__
 #define __TEGRA_VI_H__
 
-#include <linux/host1x.h>
+#include "host1x-compat.h"
 #include <linux/list.h>
 
 #include <linux/mutex.h>

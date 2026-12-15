@@ -6,7 +6,7 @@
 #include <linux/bitmap.h>
 #include <linux/clk.h>
 #include <linux/delay.h>
-#include <linux/host1x.h>
+#include "host1x-compat.h"
 #include <linux/lcm.h>
 #include <linux/list.h>
 #include <linux/module.h>
