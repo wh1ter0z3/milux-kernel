@@ -161,6 +161,10 @@ module_param(isp_vi_mmio, bool, 0644);
 MODULE_PARM_DESC(isp_vi_mmio,
 		 "Tegra124 ISP: arm and fire the VI shot by MMIO once the ISP has its job (routing stays by method)");
 
+static uint isp_vi_dvfs = T124_VI_DVFS_ISP;
+module_param(isp_vi_dvfs, uint, 0644);
+MODULE_PARM_DESC(isp_vi_dvfs, "Tegra124 ISP: VI_CFG_DVFS while routing to the ISP (stock 0x10100010)");
+
 static uint isp_vi_clk_hz;
 module_param(isp_vi_clk_hz, uint, 0644);
 MODULE_PARM_DESC(isp_vi_clk_hz,
@@ -182,7 +186,18 @@ MODULE_PARM_DESC(pp_stock,
  * about 33 of its clocks per pixel of a line. Before streaming through the
  * ISP, stretch the sensor's line (HBLANK) to fit.
  */
-static uint isp_clk_per_px = 36;
+static uint isp_clk_per_px = 33;
+/*
+ * The VI/ISP need some lines between frames: at 1280 wide 4 failed and 16
+ * works, at 2592 16 failed and 40 works. 0 = max(16, width / 64).
+ */
+static bool isp_min_vblank = true;
+module_param(isp_min_vblank, bool, 0644);
+MODULE_PARM_DESC(isp_min_vblank,
+		 "Tegra124 ISP: short VBLANK (isp_vblank_lines) while the sensor lines are stretched (default on)");
+static uint isp_vblank_lines;
+module_param(isp_vblank_lines, uint, 0644);
+MODULE_PARM_DESC(isp_vblank_lines, "Tegra124 ISP: VBLANK in lines with isp_min_vblank (default 0 = max(16, width / 64))");
 module_param(isp_clk_per_px, uint, 0644);
 MODULE_PARM_DESC(isp_clk_per_px,
 		 "Tegra124 ISP: ISP clocks per pixel to leave in each sensor line (0 = leave HBLANK alone)");
@@ -333,7 +348,7 @@ static void tegra124_channel_capture_setup(struct tegra_vi_channel *chan)
 
 	if (chan->vi->isp) {
 		/* to the ISP: pixel transformation on, ISP interface enabled */
-		tegra_vi_write(chan, TEGRA_VI_CFG_DVFS, T124_VI_DVFS_ISP);
+		tegra_vi_write(chan, TEGRA_VI_CFG_DVFS, isp_vi_dvfs);
 		vi_csi_write(chan, portno, TEGRA_VI_CSI_ERROR_STATUS, 0xffffffff);
 		vi_csi_write(chan, portno, TEGRA_VI_CSI_SINGLE_SHOT_STATE_UPDATE, 1);
 		vi_csi_write(chan, portno, TEGRA_VI_CSI_IMAGE_DEF,
@@ -534,6 +549,17 @@ static s64 tegra124_isp_pace_source(struct tegra_vi_channel *chan)
 		 "ISP at %lu Hz: sensor line %u -> %lld pixels (HBLANK %lld)\n",
 		 isp_rate, width + (u32)old, width + hblank, hblank);
 
+	/* with lines this long, the frame needs no more blanking than the minimum */
+	ctrl = v4l2_ctrl_find(src->ctrl_handler, V4L2_CID_VBLANK);
+	chan->isp_vblank = -1;
+	if (isp_min_vblank && ctrl && !(ctrl->flags & V4L2_CTRL_FLAG_READ_ONLY)) {
+		u32 vb = isp_vblank_lines ?: max(16U, DIV_ROUND_UP(width, 64));
+
+		chan->isp_vblank = v4l2_ctrl_g_ctrl(ctrl);
+		v4l2_ctrl_s_ctrl(ctrl, clamp_t(s64, vb, ctrl->minimum,
+					       ctrl->maximum));
+	}
+
 	return old;
 }
 
@@ -549,6 +575,30 @@ static void tegra124_isp_unpace_source(struct tegra_vi_channel *chan)
 	if (ctrl)
 		v4l2_ctrl_s_ctrl(ctrl, chan->isp_hblank);
 	chan->isp_hblank = -1;
+
+	ctrl = v4l2_ctrl_find(src->ctrl_handler, V4L2_CID_VBLANK);
+	if (ctrl && chan->isp_vblank >= 0)
+		v4l2_ctrl_s_ctrl(ctrl, chan->isp_vblank);
+	chan->isp_vblank = -1;
+}
+
+/* the oldest frame in flight through the ISP is written (or failed) */
+static int tegra124_isp_complete_prev(struct tegra_vi_channel *chan)
+{
+	struct tegra_channel_buffer *prev = chan->isp_prev;
+	int err;
+
+	if (!prev)
+		return 0;
+
+	chan->isp_prev = NULL;
+	err = tegra124_isp_frame_complete(chan->vi->isp);
+	if (err)
+		dev_err_ratelimited(&chan->video.dev, "ISP frame failed: %d\n",
+				    err);
+	release_buffer(chan, prev, err ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE);
+
+	return err;
 }
 
 /* one frame through the ISP: the ISP job carries the VI shot */
@@ -559,7 +609,27 @@ static int tegra124_channel_capture_frame_isp(struct tegra_vi_channel *chan,
 	int err;
 
 	tegra124_isp_shot(chan, &shot);
-	err = tegra124_isp_frame(chan->vi->isp, buf->addr, &shot);
+
+	if (tegra124_isp_can_pipeline(chan->vi->isp, &shot)) {
+		/* queue this frame behind the one in flight, then finish that */
+		err = tegra124_isp_frame_queue(chan->vi->isp, buf->addr, &shot);
+		if (err) {
+			dev_err_ratelimited(&chan->video.dev,
+					    "ISP frame not queued: %d\n", err);
+			release_buffer(chan, buf, VB2_BUF_STATE_ERROR);
+			tegra124_isp_complete_prev(chan);
+			return err;
+		}
+
+		err = tegra124_isp_complete_prev(chan);
+		chan->isp_prev = buf;
+
+		return err;
+	}
+
+	err = tegra124_isp_complete_prev(chan);
+	if (!err)
+		err = tegra124_isp_frame(chan->vi->isp, buf->addr, &shot);
 	if (err)
 		dev_err_ratelimited(&chan->video.dev, "ISP frame failed: %d\n",
 				    err);
@@ -670,6 +740,22 @@ static int chan_capture_kthread_start(void *data)
 	int err = 0;
 
 	while (1) {
+		/*
+		 * A frame in flight through the ISP is finished here when no new
+		 * buffer arrives in time to be queued behind it.
+		 */
+		while (chan->isp_prev && !kthread_should_stop() &&
+		       list_empty(&chan->capture)) {
+			if (tegra124_isp_frame_ready(chan->vi->isp)) {
+				tegra124_isp_complete_prev(chan);
+				break;
+			}
+			wait_event_interruptible_timeout(chan->start_wait,
+							 kthread_should_stop() ||
+							 !list_empty(&chan->capture),
+							 msecs_to_jiffies(2));
+		}
+
 		wait_event_interruptible(chan->start_wait,
 					 kthread_should_stop() ||
 					 (!list_empty(&chan->capture) && !err));
@@ -702,6 +788,10 @@ static int chan_capture_kthread_start(void *data)
 		else
 			err = 0;
 	}
+
+	/* the sensor still streams: let the frame in flight finish */
+	if (chan->isp_prev)
+		tegra124_isp_complete_prev(chan);
 
 	return 0;
 }
@@ -840,6 +930,8 @@ static int tegra124_vi_start_streaming(struct vb2_queue *vq, u32 count)
 	}
 
 	chan->isp_hblank = -1;
+	chan->isp_vblank = -1;
+	chan->isp_prev = NULL;
 	if (chan->vi->isp)
 		chan->isp_hblank = tegra124_isp_pace_source(chan);
 

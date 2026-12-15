@@ -63,6 +63,12 @@ int tegra124_isp_warmup(struct tegra_isp *isp,
 			const struct tegra_isp_vi_shot *shot);
 int tegra124_isp_frame(struct tegra_isp *isp, dma_addr_t addr,
 		       const struct tegra_isp_vi_shot *shot);
+bool tegra124_isp_can_pipeline(struct tegra_isp *isp,
+			       const struct tegra_isp_vi_shot *shot);
+int tegra124_isp_frame_queue(struct tegra_isp *isp, dma_addr_t addr,
+			     const struct tegra_isp_vi_shot *shot);
+bool tegra124_isp_frame_ready(struct tegra_isp *isp);
+int tegra124_isp_frame_complete(struct tegra_isp *isp);
 void tegra124_isp_close(struct tegra_isp *isp);
 #else
 #include <linux/err.h>
@@ -95,6 +101,21 @@ static inline int tegra124_isp_warmup(struct tegra_isp *isp,
 }
 static inline int tegra124_isp_frame(struct tegra_isp *isp, dma_addr_t addr,
 				     const struct tegra_isp_vi_shot *shot)
+{
+	return -ENODEV;
+}
+static inline bool tegra124_isp_can_pipeline(struct tegra_isp *isp,
+					     const struct tegra_isp_vi_shot *shot)
+{
+	return false;
+}
+static inline int tegra124_isp_frame_queue(struct tegra_isp *isp, dma_addr_t addr,
+					   const struct tegra_isp_vi_shot *shot)
+{
+	return -ENODEV;
+}
+static inline bool tegra124_isp_frame_ready(struct tegra_isp *isp) { return false; }
+static inline int tegra124_isp_frame_complete(struct tegra_isp *isp)
 {
 	return -ENODEV;
 }

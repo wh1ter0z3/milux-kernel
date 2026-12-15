@@ -192,6 +192,8 @@ struct tegra_vi_channel {
 
 	struct tegra_vi *vi;
 	s64 isp_hblank;
+	s64 isp_vblank;
+	struct tegra_channel_buffer *isp_prev;
 	struct host1x_syncpt *frame_start_sp[GANG_PORTS_MAX];
 	struct host1x_syncpt *mw_ack_sp[GANG_PORTS_MAX];
 	/* protects the cpu syncpoint increment */
