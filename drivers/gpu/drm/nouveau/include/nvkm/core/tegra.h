@@ -52,6 +52,7 @@ struct nvkm_device_tegra_func {
 	bool require_vdd;
 };
 
+int nvkm_device_tegra_railgate(struct nvkm_device *, bool gate);
 int nvkm_device_tegra_new(const struct nvkm_device_tegra_func *,
 			  struct platform_device *,
 			  const char *cfg, const char *dbg,

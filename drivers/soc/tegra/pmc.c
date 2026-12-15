@@ -1133,6 +1133,29 @@ int tegra_pmc_powergate_remove_clamping(struct tegra_pmc *pmc, unsigned int id)
 EXPORT_SYMBOL(tegra_pmc_powergate_remove_clamping);
 
 /**
+ * tegra_pmc_powergate_clamp() - clamp the outputs of the GPU partition
+ * @pmc: power management controller
+ * @id: partition ID (only TEGRA_POWERGATE_3D on SoCs with GPU clamps)
+ *
+ * Counterpart of tegra_pmc_powergate_remove_clamping() for a GPU whose rail is
+ * about to be turned off by its driver (Tegra124: PMC_GPU_RG_CNTRL = 1, as
+ * NVIDIA's GK20A rail gating does before it disables vdd_gpu).
+ */
+int tegra_pmc_powergate_clamp(struct tegra_pmc *pmc, unsigned int id)
+{
+	if (id != TEGRA_POWERGATE_3D || !pmc->soc->has_gpu_clamps)
+		return -EINVAL;
+
+	mutex_lock(&pmc->powergates_lock);
+	tegra_pmc_writel(pmc, 1, GPU_RG_CNTRL);
+	tegra_pmc_readl(pmc, GPU_RG_CNTRL);
+	mutex_unlock(&pmc->powergates_lock);
+
+	return 0;
+}
+EXPORT_SYMBOL(tegra_pmc_powergate_clamp);
+
+/**
  * tegra_pmc_powergate_sequence_power_up() - power up partition
  * @pmc: power management controller
  * @id: partition ID

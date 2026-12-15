@@ -225,6 +225,33 @@ nvkm_device_tegra_irq(struct nvkm_device *device)
 	return platform_get_irq_byname(tdev->pdev, "stall");
 }
 
+/*
+ * Rail gating (nouveau.tegra_railgate): with the GPU idle and its state saved by
+ * nouveau, hold it in reset, clamp its outputs, stop its clocks and release vdd_gpu
+ * (the rail only goes off if the regulator is not always-on); power_up undoes it.
+ */
+int
+nvkm_device_tegra_railgate(struct nvkm_device *device, bool gate)
+{
+	struct nvkm_device_tegra *tdev;
+
+	if (!device->func->tegra)
+		return -ENODEV;
+	tdev = device->func->tegra(device);
+
+	if (!gate)
+		return nvkm_device_tegra_power_up(tdev);
+
+	if (!tdev->pdev->dev.pm_domain) {
+		reset_control_assert(tdev->rst);
+		udelay(10);
+		tegra_pmc_powergate_clamp(tdev->pmc, TEGRA_POWERGATE_3D);
+		udelay(10);
+	}
+
+	return nvkm_device_tegra_power_down(tdev);
+}
+
 static void *
 nvkm_device_tegra_dtor(struct nvkm_device *device)
 {
@@ -348,6 +375,12 @@ free:
 	return ret;
 }
 #else
+int
+nvkm_device_tegra_railgate(struct nvkm_device *device, bool gate)
+{
+	return -ENOSYS;
+}
+
 int
 nvkm_device_tegra_new(const struct nvkm_device_tegra_func *func,
 		      struct platform_device *pdev,

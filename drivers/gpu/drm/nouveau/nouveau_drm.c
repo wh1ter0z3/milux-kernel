@@ -111,6 +111,24 @@ MODULE_PARM_DESC(runpm, "disable (0), force enable (1), optimus only default (-1
 static int nouveau_runtime_pm = -1;
 module_param_named(runpm, nouveau_runtime_pm, int, 0400);
 
+/*
+ * Tegra (GK20A): power the GPU down when it has been idle for tegra_railgate_ms
+ * (runtime PM of the platform device: state saved as for a runtime suspend, then
+ * reset, clamps, clocks off and vdd_gpu released). Off by default.
+ */
+static bool nouveau_tegra_railgate;
+module_param_named(tegra_railgate, nouveau_tegra_railgate, bool, 0400);
+MODULE_PARM_DESC(tegra_railgate, "Tegra GPU: power down (clamps, clocks, vdd_gpu) when idle (default off)");
+static int nouveau_tegra_railgate_ms = 2000;
+module_param_named(tegra_railgate_ms, nouveau_tegra_railgate_ms, int, 0400);
+MODULE_PARM_DESC(tegra_railgate_ms, "Tegra GPU: idle time before rail gating (ms, default 2000)");
+
+static bool
+nouveau_platform_runpm(struct device *dev)
+{
+	return nouveau_tegra_railgate && !dev_is_pci(dev);
+}
+
 static struct drm_driver driver_stub;
 static struct drm_driver driver_pci;
 static struct drm_driver driver_platform;
@@ -582,7 +600,12 @@ nouveau_drm_device_fini(struct nouveau_drm *drm)
 	struct drm_device *dev = drm->dev;
 	struct nouveau_cli *cli, *temp_cli;
 
-	if (nouveau_pmops_runtime()) {
+	if (nouveau_platform_runpm(dev->dev)) {
+		pm_runtime_get_sync(dev->dev);
+		pm_runtime_disable(dev->dev);
+		pm_runtime_dont_use_autosuspend(dev->dev);
+		pm_runtime_put_noidle(dev->dev);
+	} else if (nouveau_pmops_runtime()) {
 		pm_runtime_get_sync(dev->dev);
 		pm_runtime_forbid(dev->dev);
 		pm_runtime_dont_use_autosuspend(dev->dev);
@@ -681,7 +704,17 @@ nouveau_drm_device_init(struct nouveau_drm *drm)
 	nouveau_dmem_init(drm);
 	nouveau_led_init(dev);
 
-	if (nouveau_pmops_runtime()) {
+	if (nouveau_platform_runpm(dev->dev)) {
+		/* the platform bus enables nothing: the device is active here */
+		pm_runtime_set_active(dev->dev);
+		pm_runtime_use_autosuspend(dev->dev);
+		pm_runtime_set_autosuspend_delay(dev->dev, nouveau_tegra_railgate_ms);
+		pm_runtime_get_noresume(dev->dev);
+		pm_runtime_enable(dev->dev);
+		pm_runtime_mark_last_busy(dev->dev);
+		pm_runtime_put_autosuspend(dev->dev);
+		NV_INFO(drm, "rail gating after %d ms idle\n", nouveau_tegra_railgate_ms);
+	} else if (nouveau_pmops_runtime()) {
 		pm_runtime_use_autosuspend(dev->dev);
 		pm_runtime_set_autosuspend_delay(dev->dev, 5000);
 		pm_runtime_set_active(dev->dev);
@@ -958,10 +991,13 @@ nouveau_do_suspend(struct nouveau_drm *drm, bool runtime)
 			return ret;
 	}
 
-	NV_DEBUG(drm, "evicting buffers...\n");
+	/* Tegra: "VRAM" is system memory, which keeps its contents across rail gating */
+	if (!(runtime && !dev_is_pci(dev->dev))) {
+		NV_DEBUG(drm, "evicting buffers...\n");
 
-	man = ttm_manager_type(&drm->ttm.bdev, TTM_PL_VRAM);
-	ttm_resource_manager_evict_all(&drm->ttm.bdev, man);
+		man = ttm_manager_type(&drm->ttm.bdev, TTM_PL_VRAM);
+		ttm_resource_manager_evict_all(&drm->ttm.bdev, man);
+	}
 
 	NV_DEBUG(drm, "waiting for kernel channels to go idle...\n");
 	if (drm->cechan) {
@@ -1211,6 +1247,50 @@ nouveau_pmops_runtime_resume(struct device *dev)
 
 	/* Monitors may have been connected / disconnected during suspend */
 	nouveau_display_hpd_resume(drm);
+
+	return ret;
+}
+
+/* Tegra rail gating (nouveau_platform.c runtime PM ops) */
+int
+nouveau_platform_runtime_suspend(struct nouveau_drm *drm)
+{
+	int ret;
+
+	if (!nouveau_platform_runpm(drm->dev->dev))
+		return -EBUSY;
+
+	ret = nouveau_do_suspend(drm, true);
+	if (ret)
+		return ret;
+
+	ret = nvkm_device_tegra_railgate(drm->nvkm, true);
+	if (ret) {
+		NV_ERROR(drm, "rail gate: %d\n", ret);
+		nouveau_do_resume(drm, true);
+		return -EBUSY;
+	}
+
+	return 0;
+}
+
+int
+nouveau_platform_runtime_resume(struct nouveau_drm *drm)
+{
+	int ret;
+
+	if (!nouveau_platform_runpm(drm->dev->dev))
+		return 0;
+
+	ret = nvkm_device_tegra_railgate(drm->nvkm, false);
+	if (ret) {
+		NV_ERROR(drm, "rail ungate: %d\n", ret);
+		return ret;
+	}
+
+	ret = nouveau_do_resume(drm, true);
+	if (ret)
+		NV_ERROR(drm, "resume after rail gating: %d\n", ret);
 
 	return ret;
 }

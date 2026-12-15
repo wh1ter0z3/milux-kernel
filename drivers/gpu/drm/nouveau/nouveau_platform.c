@@ -21,6 +21,8 @@
  */
 #include "nouveau_platform.h"
 
+#include <linux/pm_runtime.h>
+
 #include <nvkm/subdev/clk/gk20a_devfreq.h>
 
 static int nouveau_platform_probe(struct platform_device *pdev)
@@ -42,19 +44,62 @@ static void nouveau_platform_remove(struct platform_device *pdev)
 	nouveau_drm_device_remove(drm);
 }
 
-#ifdef CONFIG_PM_SLEEP
-static int nouveau_platform_suspend(struct device *dev)
+#ifdef CONFIG_PM
+/*
+ * Rail gated (runtime suspended with runtime PM in use): devfreq is already stopped. Without
+ * nouveau.tegra_railgate runtime PM is never enabled for the platform device, whose status
+ * then reads "suspended" all the time: check both.
+ */
+static bool nouveau_platform_rail_gated(struct device *dev)
 {
+	return pm_runtime_enabled(dev) && pm_runtime_status_suspended(dev);
+}
+
+static int __maybe_unused nouveau_platform_suspend(struct device *dev)
+{
+	if (nouveau_platform_rail_gated(dev))
+		return 0;
 	return gk20a_devfreq_suspend(dev);
 }
 
-static int nouveau_platform_resume(struct device *dev)
+static int __maybe_unused nouveau_platform_resume(struct device *dev)
 {
+	if (nouveau_platform_rail_gated(dev))
+		return 0;
 	return gk20a_devfreq_resume(dev);
 }
 
-static SIMPLE_DEV_PM_OPS(nouveau_pm_ops, nouveau_platform_suspend,
-			 nouveau_platform_resume);
+/* rail gating (nouveau.tegra_railgate=1): devfreq must not touch a powered-down GPU */
+static int nouveau_platform_rpm_suspend(struct device *dev)
+{
+	struct nouveau_drm *drm = dev_get_drvdata(dev);
+	int ret;
+
+	if (!drm)
+		return -EBUSY;
+	gk20a_devfreq_suspend(dev);
+	ret = nouveau_platform_runtime_suspend(drm);
+	if (ret)
+		gk20a_devfreq_resume(dev);
+	return ret;
+}
+
+static int nouveau_platform_rpm_resume(struct device *dev)
+{
+	struct nouveau_drm *drm = dev_get_drvdata(dev);
+	int ret;
+
+	if (!drm)
+		return 0;
+	ret = nouveau_platform_runtime_resume(drm);
+	gk20a_devfreq_resume(dev);
+	return ret;
+}
+
+static const struct dev_pm_ops nouveau_pm_ops = {
+	SET_SYSTEM_SLEEP_PM_OPS(nouveau_platform_suspend, nouveau_platform_resume)
+	SET_RUNTIME_PM_OPS(nouveau_platform_rpm_suspend, nouveau_platform_rpm_resume, NULL)
+};
 #endif
 
 #if IS_ENABLED(CONFIG_OF)
@@ -98,7 +143,7 @@ struct platform_driver nouveau_platform_driver = {
 	.driver = {
 		.name = "nouveau",
 		.of_match_table = of_match_ptr(nouveau_platform_match),
-#ifdef CONFIG_PM_SLEEP
+#ifdef CONFIG_PM
 		.pm = &nouveau_pm_ops,
 #endif
 	},
