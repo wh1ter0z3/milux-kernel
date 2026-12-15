@@ -258,6 +258,19 @@ MODULE_PARM_DESC(vi_trace,
 /* serialises the VI clock changes of both channels */
 static DEFINE_MUTEX(tegra124_vi_clk_lock);
 
+/*
+ * While a channel captures through the ISP on PLL_C4, the VI runs from
+ * PLL_C4 at the ISP's rate, as the stock camera does (both at 420 MHz,
+ * within the 480 MHz the PMC core floor covers for the VI). The VI's PLL_P
+ * parent is restored at stop. isp_vi_pllc4=0 keeps the VI on PLL_P.
+ */
+static bool isp_vi_pllc4 = true;
+module_param(isp_vi_pllc4, bool, 0644);
+MODULE_PARM_DESC(isp_vi_pllc4,
+		 "Tegra124 ISP: run the VI from PLL_C4 with the ISP while capturing through it (default on, as stock)");
+static struct tegra_vi_channel *tegra124_vi_pllc4_chan;
+static struct clk *tegra124_vi_pllc4_saved;
+
 static bool pp_single_shot;
 module_param(pp_single_shot, bool, 0644);
 MODULE_PARM_DESC(pp_single_shot,
@@ -910,6 +923,12 @@ static void tegra124_vi_update_clock(struct tegra_vi_channel *chan, bool on)
 
 	chan->vi_clk_need = need;
 
+	/* the VI follows the ISP on PLL_C4: leave its rate alone */
+	if (tegra124_vi_pllc4_chan) {
+		mutex_unlock(&tegra124_vi_clk_lock);
+		return;
+	}
+
 	rate = base;
 	list_for_each_entry(c, &vi->vi_chans, list)
 		rate = max(rate, c->vi_clk_need);
@@ -933,6 +952,55 @@ static void tegra124_vi_update_clock(struct tegra_vi_channel *chan, bool on)
 			dev_info(&chan->video.dev, "VI clock %lu -> %lu Hz\n",
 				 old, clk_get_rate(vi->clk));
 	}
+
+	mutex_unlock(&tegra124_vi_clk_lock);
+}
+
+/* move the VI onto the ISP's PLL_C4 (on) or back to its saved parent */
+static void tegra124_vi_isp_clock(struct tegra_vi_channel *chan, bool on)
+{
+	struct tegra_vi *vi = chan->vi;
+	struct clk *pllc4, *old;
+	int err;
+
+	mutex_lock(&tegra124_vi_clk_lock);
+
+	if (!on) {
+		if (tegra124_vi_pllc4_chan == chan) {
+			err = clk_set_parent(vi->clk, tegra124_vi_pllc4_saved);
+			if (err)
+				dev_err(&chan->video.dev, "VI clock parent restore: %d\n", err);
+			tegra124_vi_pllc4_chan = NULL;
+			tegra124_vi_pllc4_saved = NULL;
+		}
+		mutex_unlock(&tegra124_vi_clk_lock);
+		return;
+	}
+
+	if (!isp_vi_pllc4 || tegra124_vi_pllc4_chan || !tegra124_isp_on_pllc4(vi->isp)) {
+		mutex_unlock(&tegra124_vi_clk_lock);
+		return;
+	}
+
+	pllc4 = clk_get_sys(NULL, "pll_c4");
+	if (IS_ERR(pllc4)) {
+		mutex_unlock(&tegra124_vi_clk_lock);
+		return;
+	}
+
+	old = clk_get_parent(vi->clk);
+	err = clk_set_parent(vi->clk, pllc4);
+	if (!err) {
+		tegra124_vi_pllc4_chan = chan;
+		tegra124_vi_pllc4_saved = old;
+		err = clk_set_rate(vi->clk, clk_get_rate(pllc4));
+	}
+	if (err)
+		dev_warn(&chan->video.dev, "VI clock on PLL_C4: %d\n", err);
+	else
+		dev_info(&chan->video.dev, "VI clock %lu Hz from PLL_C4 (with the ISP)\n",
+			 clk_get_rate(vi->clk));
+	clk_put(pllc4);
 
 	mutex_unlock(&tegra124_vi_clk_lock);
 }
@@ -975,6 +1043,7 @@ static int tegra124_vi_start_streaming(struct vb2_queue *vq, u32 count)
 					chan->format.height, &shot);
 		if (ret < 0)
 			goto error_set_stream;
+		tegra124_vi_isp_clock(chan, true);
 	}
 
 	chan->isp_hblank = -1;
@@ -1038,6 +1107,7 @@ error_kthread_start:
 	tegra_channel_set_stream(chan, false);
 error_isp:
 	if (chan->vi->isp) {
+		tegra124_vi_isp_clock(chan, false);
 		tegra124_isp_close(chan->vi->isp);
 		tegra124_isp_unpace_source(chan);
 	}
@@ -1066,6 +1136,7 @@ static void tegra124_vi_stop_streaming(struct vb2_queue *vq)
 	vi_step(chan, "stop: capture threads stopped, sensor off");
 	tegra_channel_set_stream(chan, false);
 	if (chan->vi->isp) {
+		tegra124_vi_isp_clock(chan, false);
 		tegra124_isp_close(chan->vi->isp);
 		tegra124_isp_unpace_source(chan);
 	}

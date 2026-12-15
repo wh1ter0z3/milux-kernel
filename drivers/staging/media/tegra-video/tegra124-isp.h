@@ -55,6 +55,7 @@ void tegra124_isp_put(struct tegra_isp *isp);
 struct device *tegra124_isp_dev(struct tegra_isp *isp);
 u32 tegra124_isp_vi_dest(struct tegra_isp *isp);
 unsigned long tegra124_isp_clk_rate(struct tegra_isp *isp);
+bool tegra124_isp_on_pllc4(struct tegra_isp *isp);
 void tegra124_isp_layout(unsigned int width, unsigned int height,
 			 struct tegra_isp_layout *lay);
 int tegra124_isp_open(struct tegra_isp *isp, unsigned int width,
@@ -82,6 +83,7 @@ static inline struct device *tegra124_isp_dev(struct tegra_isp *isp)
 	return NULL;
 }
 static inline u32 tegra124_isp_vi_dest(struct tegra_isp *isp) { return 0; }
+static inline bool tegra124_isp_on_pllc4(struct tegra_isp *isp) { return false; }
 static inline unsigned long tegra124_isp_clk_rate(struct tegra_isp *isp)
 {
 	return 0;

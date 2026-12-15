@@ -207,13 +207,22 @@ module_param(isp_pipeline, uint, 0644);
 MODULE_PARM_DESC(isp_pipeline, "Tegra124 ISP: frame jobs in flight, 1 or 2 (default 2)");
 
 /*
- * ISP clock source: 0 = keep (PLL_P, at most 408 MHz), 1 = PLL_C4 at 600 MHz
- * (NVIDIA's Tegra124 DVFS table: ISP 600 MHz from 950 mV, the lowest level
- * the PMC core DVFS keeps on this board). PLL_C4 is otherwise unused here.
+ * ISP clock source: 0 = keep (PLL_P, at most 408 MHz), 1 = PLL_C4 at
+ * isp_pllc4_hz. PLL_C4 is otherwise unused on this board.
+ *
+ * The stock camera (MIUI) runs the ISP and the VI from PLL_C4 at 420 MHz in
+ * every mode (VCO 840 MHz / 2), the lowest ISP/VI level of NVIDIA's Tegra124
+ * core DVFS table (825 mV). With the sensor's own line after the warm-ups
+ * that is enough for 2592 wide (5.4 ISP clocks per pixel at 15 fps, as the
+ * stock does). 600 MHz (950 mV) stays available: isp_pllc4_hz=600000000.
  */
 static uint isp_clk_src = 1;
 module_param(isp_clk_src, uint, 0644);
-MODULE_PARM_DESC(isp_clk_src, "Tegra124 ISP: clock source, 0 PLL_P (isp_clk_hz), 1 PLL_C4 600 MHz (default; falls back to 0)");
+MODULE_PARM_DESC(isp_clk_src, "Tegra124 ISP: clock source, 0 PLL_P (isp_clk_hz), 1 PLL_C4 at isp_pllc4_hz (default; falls back to 0)");
+
+static uint isp_pllc4_hz = 420000000;
+module_param(isp_pllc4_hz, uint, 0644);
+MODULE_PARM_DESC(isp_pllc4_hz, "Tegra124 ISP: PLL_C4 rate with isp_clk_src=1 (Hz, default 420 MHz as stock; 600000000 = the r156 rate)");
 
 /*
  * Which event of a queued frame releases the next frame job: 5 STATS_DONE
@@ -996,6 +1005,12 @@ unsigned long tegra124_isp_clk_rate(struct tegra_isp *isp)
 	return clk_get_rate(isp->clk);
 }
 
+/* the open session runs the ISP from PLL_C4 */
+bool tegra124_isp_on_pllc4(struct tegra_isp *isp)
+{
+	return isp->open && isp->clk_parent_saved;
+}
+
 /* VI_CSI_n IMAGE_DEF destination bit of this ISP */
 u32 tegra124_isp_vi_dest(struct tegra_isp *isp)
 {
@@ -1154,17 +1169,17 @@ int tegra124_isp_open(struct tegra_isp *isp, unsigned int width,
 
 			int e1, e2 = 0, e3 = 0;
 
-			e1 = clk_set_rate(pllc4, 600000000);
+			e1 = clk_set_rate(pllc4, isp_pllc4_hz);
 			if (!e1)
 				e2 = clk_set_parent(mux, pllc4);
 			if (!e1 && !e2)
-				e3 = clk_set_rate(mux, 600000000);
+				e3 = clk_set_rate(mux, clk_get_rate(pllc4));
 			err = e1 ?: e2 ?: e3;
 			if (!e1 && !e2)
 				isp->clk_parent_saved = old;
 			if (err)
-				dev_warn(isp->dev, "PLL_C4 600 MHz: rate %d parent %d mux rate %d (pll_c4 %lu Hz)\n",
-					 e1, e2, e3, clk_get_rate(pllc4));
+				dev_warn(isp->dev, "PLL_C4 %u Hz: rate %d parent %d mux rate %d (pll_c4 %lu Hz)\n",
+					 isp_pllc4_hz, e1, e2, e3, clk_get_rate(pllc4));
 			clk_put(pllc4);
 		}
 	}
