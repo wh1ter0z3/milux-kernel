@@ -38,7 +38,7 @@ static inline u32 host1x_syncpt_id(struct host1x_syncpt *sp)
 
 #else
 
-#include "host1x-compat.h"
+#include <linux/host1x.h>
 
 #endif
 

@@ -131,6 +131,10 @@ static const struct of_device_id host1x_video_subdevs[] = {
 #if defined(CONFIG_ARCH_TEGRA_3x_SOC)
 	{ .compatible = "nvidia,tegra30-csi", },
 #endif
+#if defined(CONFIG_ARCH_TEGRA_124_SOC)
+	{ .compatible = "nvidia,tegra124-csi", },
+	{ .compatible = "nvidia,tegra124-vi", },
+#endif
 #if defined(CONFIG_ARCH_TEGRA_210_SOC)
 	{ .compatible = "nvidia,tegra210-csi", },
 	{ .compatible = "nvidia,tegra210-vi", },

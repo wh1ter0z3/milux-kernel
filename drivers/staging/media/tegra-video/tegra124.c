@@ -1,0 +1,832 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Tegra124 VI ("VI2") and CSI SoC data and operations.
+ *
+ * Based on tegra210.c (Copyright (C) 2020 NVIDIA CORPORATION).
+ *
+ * The Tegra124 VI_CSI_n channel registers have the Tegra210 layout. The CSI
+ * differs: one block at VI + 0x838 with two pixel parsers (PP A, PP B) and
+ * five CIL bricks (A..E), fixed sync point condition numbers, and CIL E (the
+ * one-lane port) feeding PP B and VI channel 1. Register offsets and the
+ * receiver programming follow the Tegra K1 TRM (26.16 CSI, 28 VI), NVIDIA's
+ * L4T Tegra124 VI2 driver (soc_camera/tegra_camera/vi2.c, GPL-2.0) and the
+ * Mi Pad 1 VI2/CSI-E bring-up by Pisces-Moze (GPL-2.0).
+ */
+#include <linux/bitfield.h>
+#include <linux/clk.h>
+#include <linux/delay.h>
+#include <linux/kthread.h>
+#include <linux/module.h>
+
+#include "host1x-compat.h"
+#include "csi.h"
+#include "vi.h"
+
+#define TEGRA124_MIN_WIDTH	32U
+#define TEGRA124_MAX_WIDTH	32768U
+#define TEGRA124_MIN_HEIGHT	32U
+#define TEGRA124_MAX_HEIGHT	32768U
+
+#define SURFACE_ALIGN_BYTES	64
+
+#define TEGRA_VI_SYNCPT_WAIT_TIMEOUT			msecs_to_jiffies(200)
+
+/* VI registers */
+#define TEGRA_VI_CFG_VI_INCR_SYNCPT			0x000
+#define   VI_CFG_VI_INCR_SYNCPT_COND(x)			(((x) & 0xff) << 8)
+/* fixed condition numbers on Tegra124 (Tegra210 uses a formula) */
+#define   T124_VI_PP_FRAME_START(pp)			((pp) ? 10 : 9)
+#define   T124_VI_MW_ACK_DONE(pp)			((pp) ? 7 : 6)
+#define TEGRA_VI_CFG_VI_INCR_SYNCPT_CNTRL		0x004
+#define   VI_INCR_SYNCPT_NO_STALL			BIT(8)
+#define TEGRA_VI_CFG_VI_INCR_SYNCPT_ERROR		0x008
+#define TEGRA_VI_CFG_CG_CTRL				0x0b8
+#define   VI_CG_2ND_LEVEL_EN				0x1
+
+/* VI_CSI_n registers (n = 0, 1), same layout as Tegra210 */
+#define TEGRA124_VI_CSI_BASE(x)				(0x100 + (x) * 0x100)
+#define TEGRA_VI_CSI_SW_RESET				0x000
+#define TEGRA_VI_CSI_SINGLE_SHOT			0x004
+#define   SINGLE_SHOT_CAPTURE				0x1
+#define TEGRA_VI_CSI_IMAGE_DEF				0x00c
+#define   BYPASS_PXL_TRANSFORM_OFFSET			24
+#define   IMAGE_DEF_FORMAT_OFFSET			16
+#define   IMAGE_DEF_DEST_MEM				0x1
+#define TEGRA_VI_CSI_IMAGE_SIZE				0x018
+#define   IMAGE_SIZE_HEIGHT_OFFSET			16
+#define TEGRA_VI_CSI_IMAGE_SIZE_WC			0x01c
+#define TEGRA_VI_CSI_IMAGE_DT				0x020
+#define TEGRA_VI_CSI_SURFACE0_OFFSET_MSB		0x024
+#define TEGRA_VI_CSI_SURFACE0_OFFSET_LSB		0x028
+#define TEGRA_VI_CSI_SURFACE0_STRIDE			0x054
+#define TEGRA_VI_CSI_ERROR_STATUS			0x084
+
+/*
+ * CSI registers, relative to the csi@838 node (VI + 0x838).
+ * Pixel parser A at 0x000, B at 0x034.
+ */
+#define T124_CSI_PP_A					0x000
+#define T124_CSI_PP_B					0x034
+#define TEGRA_CSI_INPUT_STREAM_CONTROL			0x000
+#define   CSI_SKIP_PACKET_THRESHOLD(x)			((x) << 16)
+#define TEGRA_CSI_PIXEL_STREAM_CONTROL0			0x004
+/*
+ * header sent, data identifier, word count from header, CRC check, word
+ * count check, output format "store", header EC disabled, frame pad "no pad";
+ * bits 3:0 select the stream source (0 = CSI A, 1 = CSI B/E). The vendor
+ * value has no line padding field set (Tegra210 sets PAD_LINE_NOPAD).
+ */
+#define   T124_PP_CONTROL0				0x280301f0
+#define TEGRA_CSI_PIXEL_STREAM_CONTROL1			0x008
+#define   T124_PP_CONTROL1				0x11
+#define TEGRA_CSI_PIXEL_STREAM_GAP			0x00c
+#define   PP_FRAME_MIN_GAP(x)				((x) << 16)
+#define TEGRA_CSI_PIXEL_STREAM_PP_COMMAND		0x010
+#define   CSI_PP_ENABLE					0x1
+#define   CSI_PP_DISABLE				0x2
+#define   CSI_PP_RST					0x3
+#define   CSI_PP_SINGLE_SHOT_ENABLE			BIT(2)
+#define   CSI_PP_START_MARKER_FRAME_MAX(x)		((x) << 12)
+#define TEGRA_CSI_PIXEL_STREAM_EXPECTED_FRAME		0x014
+#define TEGRA_CSI_PIXEL_PARSER_INTERRUPT_MASK		0x018
+#define TEGRA_CSI_PIXEL_PARSER_STATUS			0x01c
+#define TEGRA_CSI_PP_SW_SENSOR_RESET			0x020
+
+/* VI + 0x908: one command register for all five CIL bricks */
+#define T124_CSI_PHY_CIL_COMMAND			0x0d0
+#define   T124_PHY_AB_MASK				GENMASK(15, 0)
+#define   T124_PHY_CDE_MASK				GENMASK(31, 16)
+#define   T124_PHY_A_ENABLE				0x0001
+#define   T124_PHY_A_DISABLE				0x0002
+#define   T124_PHY_B_ENABLE				0x0100
+#define   T124_PHY_B_DISABLE				0x0200
+/* CIL C and D disabled (2 << 16, 2 << 24), E enabled (1 << 28) / disabled */
+#define   T124_PHY_E_ENABLE				0x12020000
+#define   T124_PHY_E_DISABLE				0x22020000
+
+/* CIL bricks, relative to VI + 0x838 */
+#define T124_CSI_CIL_A					0x0f4
+#define T124_CSI_CIL_B					0x128
+#define T124_CSI_CIL_C					0x15c
+#define T124_CSI_CIL_D					0x190
+#define T124_CSI_CIL_E					0x1d0
+#define TEGRA_CSI_CIL_PAD_CONFIG0			0x000
+#define   BRICK_CLOCK_A_4X				BIT(16)
+#define TEGRA_CSI_CIL_PHY_CONTROL			0x008
+#define   T124_CIL_PHY_CONTROL				0x09 /* THS settle 9, vendor value */
+#define TEGRA_CSI_CIL_INTERRUPT_MASK			0x00c
+#define TEGRA_CSI_CIL_STATUS				0x010
+#define TEGRA_CSI_CILX_STATUS				0x014 /* not on CIL E */
+#define TEGRA_CSI_CIL_SW_SENSOR_RESET			0x020
+#define TEGRA_CSI_CIL_E_SW_SENSOR_RESET			0x01c
+
+/*
+ * CSI port numbers used in DT (csi channel@N): 0 = CSI A (PP A, CIL A, plus
+ * CIL B for four lanes), 1 = CSI B (PP B, CIL B, two lanes, untested),
+ * 2 = CSI E (PP B, CIL E, one lane). VI channel 0 takes PP A, VI channel 1
+ * PP B; the DT links the CSI channel to the matching VI port.
+ */
+enum {
+	T124_CSI_PORT_A,
+	T124_CSI_PORT_B,
+	T124_CSI_PORT_E,
+	T124_CSI_NUM_PORTS,
+};
+
+static bool pp_single_shot;
+module_param(pp_single_shot, bool, 0644);
+MODULE_PARM_DESC(pp_single_shot,
+		 "Tegra124: run the CSI pixel parser in single-shot mode (default: continuous)");
+
+/* VI registers accessors */
+static void tegra_vi_write(struct tegra_vi_channel *chan, unsigned int addr,
+			   u32 val)
+{
+	writel_relaxed(val, chan->vi->iomem + addr);
+}
+
+static u32 tegra_vi_read(struct tegra_vi_channel *chan, unsigned int addr)
+{
+	return readl_relaxed(chan->vi->iomem + addr);
+}
+
+static void vi_csi_write(struct tegra_vi_channel *chan, u8 portno,
+			 unsigned int addr, u32 val)
+{
+	writel_relaxed(val, chan->vi->iomem + TEGRA124_VI_CSI_BASE(portno) + addr);
+}
+
+static u32 vi_csi_read(struct tegra_vi_channel *chan, u8 portno,
+		       unsigned int addr)
+{
+	return readl_relaxed(chan->vi->iomem + TEGRA124_VI_CSI_BASE(portno) + addr);
+}
+
+/*
+ * VI channel capture operations
+ */
+static int tegra124_channel_host1x_syncpt_init(struct tegra_vi_channel *chan)
+{
+	struct tegra_vi *vi = chan->vi;
+	unsigned long flags = HOST1X_SYNCPT_CLIENT_MANAGED;
+	struct host1x_syncpt *fs_sp;
+	struct host1x_syncpt *mw_sp;
+
+	fs_sp = host1x_syncpt_request(&vi->client, flags);
+	if (!fs_sp) {
+		dev_err(vi->dev, "failed to request frame start syncpoint\n");
+		return -ENOMEM;
+	}
+
+	mw_sp = host1x_syncpt_request(&vi->client, flags);
+	if (!mw_sp) {
+		dev_err(vi->dev, "failed to request memory ack syncpoint\n");
+		host1x_syncpt_put(fs_sp);
+		return -ENOMEM;
+	}
+
+	chan->frame_start_sp[0] = fs_sp;
+	chan->mw_ack_sp[0] = mw_sp;
+	spin_lock_init(&chan->sp_incr_lock[0]);
+
+	return 0;
+}
+
+static void tegra124_channel_host1x_syncpt_free(struct tegra_vi_channel *chan)
+{
+	host1x_syncpt_put(chan->mw_ack_sp[0]);
+	host1x_syncpt_put(chan->frame_start_sp[0]);
+}
+
+static void tegra124_fmt_align(struct v4l2_pix_format *pix, unsigned int bpp)
+{
+	unsigned int min_bpl;
+	unsigned int max_bpl;
+	unsigned int bpl;
+
+	pix->width = clamp(pix->width, TEGRA124_MIN_WIDTH, TEGRA124_MAX_WIDTH);
+	pix->height = clamp(pix->height, TEGRA124_MIN_HEIGHT, TEGRA124_MAX_HEIGHT);
+
+	min_bpl = roundup(pix->width * bpp, SURFACE_ALIGN_BYTES);
+	max_bpl = rounddown(TEGRA124_MAX_WIDTH, SURFACE_ALIGN_BYTES);
+	bpl = roundup(pix->bytesperline, SURFACE_ALIGN_BYTES);
+
+	pix->bytesperline = clamp(bpl, min_bpl, max_bpl);
+	pix->sizeimage = pix->bytesperline * pix->height;
+}
+
+static void tegra124_channel_capture_setup(struct tegra_vi_channel *chan)
+{
+	u8 portno = chan->portnos[0];
+	u32 height = chan->format.height;
+	u32 width = chan->format.width;
+	u32 format = chan->fmtinfo->img_fmt;
+	u32 data_type = chan->fmtinfo->img_dt;
+	u32 word_count = (width * chan->fmtinfo->bit_width) / 8;
+
+	/* RAW formats only: bypass the pixel transformation, straight to memory */
+	vi_csi_write(chan, portno, TEGRA_VI_CSI_ERROR_STATUS, 0xffffffff);
+	vi_csi_write(chan, portno, TEGRA_VI_CSI_IMAGE_DEF,
+		     BIT(BYPASS_PXL_TRANSFORM_OFFSET) |
+		     (format << IMAGE_DEF_FORMAT_OFFSET) |
+		     IMAGE_DEF_DEST_MEM);
+	vi_csi_write(chan, portno, TEGRA_VI_CSI_IMAGE_DT, data_type);
+	vi_csi_write(chan, portno, TEGRA_VI_CSI_IMAGE_SIZE_WC, word_count);
+	vi_csi_write(chan, portno, TEGRA_VI_CSI_IMAGE_SIZE,
+		     (height << IMAGE_SIZE_HEIGHT_OFFSET) | width);
+}
+
+static void tegra124_channel_vi_soft_reset(struct tegra_vi_channel *chan)
+{
+	u8 portno = chan->portnos[0];
+
+	/* the vendor driver resets a channel with VI clock gating disabled */
+	tegra_vi_write(chan, TEGRA_VI_CFG_CG_CTRL, 0);
+	vi_csi_write(chan, portno, TEGRA_VI_CSI_SW_RESET, 0xf);
+	usleep_range(100, 200);
+	vi_csi_write(chan, portno, TEGRA_VI_CSI_SW_RESET, 0x0);
+	tegra_vi_write(chan, TEGRA_VI_CFG_CG_CTRL, VI_CG_2ND_LEVEL_EN);
+}
+
+static void tegra124_channel_capture_error_recover(struct tegra_vi_channel *chan)
+{
+	u8 portno = chan->portnos[0];
+	struct v4l2_subdev *subdev;
+	u32 val;
+
+	val = vi_csi_read(chan, portno, TEGRA_VI_CSI_ERROR_STATUS);
+	dev_dbg(&chan->video.dev, "VI_CSI_%u_ERROR_STATUS 0x%08x\n", portno, val);
+	vi_csi_write(chan, portno, TEGRA_VI_CSI_ERROR_STATUS, val);
+
+	val = tegra_vi_read(chan, TEGRA_VI_CFG_VI_INCR_SYNCPT_ERROR);
+	dev_dbg(&chan->video.dev, "VI_INCR_SYNCPT_ERROR 0x%08x\n", val);
+	tegra_vi_write(chan, TEGRA_VI_CFG_VI_INCR_SYNCPT_ERROR, val);
+
+	tegra124_channel_vi_soft_reset(chan);
+	tegra124_channel_capture_setup(chan);
+
+	subdev = tegra_channel_get_remote_csi_subdev(chan);
+	if (subdev)
+		tegra_csi_error_recover(subdev);
+}
+
+static struct tegra_channel_buffer *
+dequeue_buf_done(struct tegra_vi_channel *chan)
+{
+	struct tegra_channel_buffer *buf = NULL;
+
+	spin_lock(&chan->done_lock);
+	if (list_empty(&chan->done)) {
+		spin_unlock(&chan->done_lock);
+		return NULL;
+	}
+
+	buf = list_first_entry(&chan->done, struct tegra_channel_buffer, queue);
+	list_del_init(&buf->queue);
+	spin_unlock(&chan->done_lock);
+
+	return buf;
+}
+
+static void release_buffer(struct tegra_vi_channel *chan,
+			   struct tegra_channel_buffer *buf,
+			   enum vb2_buffer_state state)
+{
+	struct vb2_v4l2_buffer *vb = &buf->buf;
+
+	vb->sequence = chan->sequence++;
+	vb->field = V4L2_FIELD_NONE;
+	vb->vb2_buf.timestamp = ktime_get_ns();
+	vb2_buffer_done(&vb->vb2_buf, state);
+}
+
+static int tegra124_channel_capture_frame(struct tegra_vi_channel *chan,
+					  struct tegra_channel_buffer *buf)
+{
+	u8 portno = chan->portnos[0];
+	u32 thresh, value, fs_thresh;
+	int err;
+
+	vi_csi_write(chan, portno, TEGRA_VI_CSI_SURFACE0_OFFSET_MSB,
+		     upper_32_bits((u64)buf->addr));
+	vi_csi_write(chan, portno, TEGRA_VI_CSI_SURFACE0_OFFSET_LSB,
+		     lower_32_bits(buf->addr));
+	vi_csi_write(chan, portno, TEGRA_VI_CSI_SURFACE0_STRIDE,
+		     chan->format.bytesperline);
+
+	/* FRAME_START of this channel's pixel parser */
+	fs_thresh = host1x_syncpt_incr_max(chan->frame_start_sp[0], 1);
+	value = VI_CFG_VI_INCR_SYNCPT_COND(T124_VI_PP_FRAME_START(portno)) |
+		host1x_syncpt_id(chan->frame_start_sp[0]);
+	tegra_vi_write(chan, TEGRA_VI_CFG_VI_INCR_SYNCPT, value);
+
+	/* MW_ACK_DONE of this channel's memory writer */
+	thresh = host1x_syncpt_incr_max(chan->mw_ack_sp[0], 1);
+	buf->mw_ack_sp_thresh[0] = thresh;
+	value = VI_CFG_VI_INCR_SYNCPT_COND(T124_VI_MW_ACK_DONE(portno)) |
+		host1x_syncpt_id(chan->mw_ack_sp[0]);
+	tegra_vi_write(chan, TEGRA_VI_CFG_VI_INCR_SYNCPT, value);
+
+	vi_csi_write(chan, portno, TEGRA_VI_CSI_SINGLE_SHOT, SINGLE_SHOT_CAPTURE);
+
+	err = host1x_syncpt_wait(chan->frame_start_sp[0], fs_thresh,
+				 TEGRA_VI_SYNCPT_WAIT_TIMEOUT, &value);
+	if (err) {
+		dev_err_ratelimited(&chan->video.dev,
+				    "frame start syncpt timeout: %d (VI_CSI_%u error 0x%08x, syncpt error 0x%08x)\n",
+				    err, portno,
+				    vi_csi_read(chan, portno, TEGRA_VI_CSI_ERROR_STATUS),
+				    tegra_vi_read(chan, TEGRA_VI_CFG_VI_INCR_SYNCPT_ERROR));
+		/* account for the events that did not happen */
+		host1x_syncpt_incr(chan->frame_start_sp[0]);
+		spin_lock(&chan->sp_incr_lock[0]);
+		host1x_syncpt_incr(chan->mw_ack_sp[0]);
+		spin_unlock(&chan->sp_incr_lock[0]);
+		tegra124_channel_capture_error_recover(chan);
+		release_buffer(chan, buf, VB2_BUF_STATE_ERROR);
+		return err;
+	}
+
+	spin_lock(&chan->done_lock);
+	list_add_tail(&buf->queue, &chan->done);
+	spin_unlock(&chan->done_lock);
+
+	wake_up_interruptible(&chan->done_wait);
+
+	return 0;
+}
+
+static void tegra124_channel_capture_done(struct tegra_vi_channel *chan,
+					  struct tegra_channel_buffer *buf)
+{
+	enum vb2_buffer_state state = VB2_BUF_STATE_DONE;
+	u32 value;
+	int ret;
+
+	ret = host1x_syncpt_wait(chan->mw_ack_sp[0], buf->mw_ack_sp_thresh[0],
+				 TEGRA_VI_SYNCPT_WAIT_TIMEOUT, &value);
+	if (ret) {
+		state = VB2_BUF_STATE_ERROR;
+		spin_lock(&chan->sp_incr_lock[0]);
+		host1x_syncpt_incr(chan->mw_ack_sp[0]);
+		spin_unlock(&chan->sp_incr_lock[0]);
+		dev_err_ratelimited(&chan->video.dev,
+				    "MW_ACK_DONE syncpt timeout: %d\n", ret);
+	}
+
+	release_buffer(chan, buf, state);
+}
+
+static int chan_capture_kthread_start(void *data)
+{
+	struct tegra_vi_channel *chan = data;
+	struct tegra_channel_buffer *buf;
+	unsigned int retries = 0;
+	int err = 0;
+
+	while (1) {
+		wait_event_interruptible(chan->start_wait,
+					 kthread_should_stop() ||
+					 (!list_empty(&chan->capture) && !err));
+
+		if (kthread_should_stop())
+			break;
+
+		spin_lock(&chan->start_lock);
+		if (list_empty(&chan->capture)) {
+			spin_unlock(&chan->start_lock);
+			continue;
+		}
+
+		buf = list_first_entry(&chan->capture,
+				       struct tegra_channel_buffer, queue);
+		list_del_init(&buf->queue);
+		spin_unlock(&chan->start_lock);
+
+		err = tegra124_channel_capture_frame(chan, buf);
+		if (!err) {
+			retries = 0;
+			continue;
+		}
+
+		if (retries++ > chan->syncpt_timeout_retry)
+			vb2_queue_error(&chan->queue);
+		else
+			err = 0;
+	}
+
+	return 0;
+}
+
+static int chan_capture_kthread_finish(void *data)
+{
+	struct tegra_vi_channel *chan = data;
+	struct tegra_channel_buffer *buf;
+
+	while (1) {
+		wait_event_interruptible(chan->done_wait,
+					 !list_empty(&chan->done) ||
+					 kthread_should_stop());
+
+		buf = dequeue_buf_done(chan);
+		while (buf) {
+			tegra124_channel_capture_done(chan, buf);
+			buf = dequeue_buf_done(chan);
+		}
+
+		if (kthread_should_stop())
+			break;
+	}
+
+	return 0;
+}
+
+static int tegra124_vi_start_streaming(struct vb2_queue *vq, u32 count)
+{
+	struct tegra_vi_channel *chan = vb2_get_drv_priv(vq);
+	struct media_pipeline *pipe = &chan->video.pipe;
+	u8 portno = chan->portnos[0];
+	u32 val;
+	int ret;
+
+	tegra_vi_write(chan, TEGRA_VI_CFG_CG_CTRL, VI_CG_2ND_LEVEL_EN);
+
+	val = tegra_vi_read(chan, TEGRA_VI_CFG_VI_INCR_SYNCPT_ERROR);
+	tegra_vi_write(chan, TEGRA_VI_CFG_VI_INCR_SYNCPT_ERROR, val);
+
+	/* drop INCR_SYNCPT methods instead of stalling when the FIFO is full */
+	tegra_vi_write(chan, TEGRA_VI_CFG_VI_INCR_SYNCPT_CNTRL,
+		       VI_INCR_SYNCPT_NO_STALL);
+
+	ret = video_device_pipeline_start(&chan->video, pipe);
+	if (ret < 0)
+		goto error_pipeline_start;
+
+	tegra124_channel_vi_soft_reset(chan);
+	tegra124_channel_capture_setup(chan);
+
+	ret = tegra_channel_set_stream(chan, true);
+	if (ret < 0)
+		goto error_set_stream;
+
+	chan->sequence = 0;
+
+	chan->kthread_start_capture = kthread_run(chan_capture_kthread_start,
+						  chan, "%s:0",
+						  chan->video.name);
+	if (IS_ERR(chan->kthread_start_capture)) {
+		ret = PTR_ERR(chan->kthread_start_capture);
+		chan->kthread_start_capture = NULL;
+		dev_err(&chan->video.dev,
+			"failed to run capture start kthread: %d\n", ret);
+		goto error_kthread_start;
+	}
+
+	chan->kthread_finish_capture = kthread_run(chan_capture_kthread_finish,
+						   chan, "%s:1",
+						   chan->video.name);
+	if (IS_ERR(chan->kthread_finish_capture)) {
+		ret = PTR_ERR(chan->kthread_finish_capture);
+		chan->kthread_finish_capture = NULL;
+		dev_err(&chan->video.dev,
+			"failed to run capture finish kthread: %d\n", ret);
+		goto error_kthread_done;
+	}
+
+	dev_dbg(&chan->video.dev, "VI_CSI_%u streaming %ux%u fmt %u dt 0x%x\n",
+		portno, chan->format.width, chan->format.height,
+		chan->fmtinfo->img_fmt, chan->fmtinfo->img_dt);
+
+	return 0;
+
+error_kthread_done:
+	kthread_stop(chan->kthread_start_capture);
+error_kthread_start:
+	tegra_channel_set_stream(chan, false);
+error_set_stream:
+	video_device_pipeline_stop(&chan->video);
+error_pipeline_start:
+	tegra_channel_release_buffers(chan, VB2_BUF_STATE_QUEUED);
+	return ret;
+}
+
+static void tegra124_vi_stop_streaming(struct vb2_queue *vq)
+{
+	struct tegra_vi_channel *chan = vb2_get_drv_priv(vq);
+
+	if (chan->kthread_start_capture) {
+		kthread_stop(chan->kthread_start_capture);
+		chan->kthread_start_capture = NULL;
+	}
+
+	if (chan->kthread_finish_capture) {
+		kthread_stop(chan->kthread_finish_capture);
+		chan->kthread_finish_capture = NULL;
+	}
+
+	tegra_channel_release_buffers(chan, VB2_BUF_STATE_ERROR);
+	tegra_channel_set_stream(chan, false);
+	video_device_pipeline_stop(&chan->video);
+
+	/* leave the channel idle, as the vendor driver does after a capture */
+	vi_csi_write(chan, chan->portnos[0], TEGRA_VI_CSI_IMAGE_DEF, 0);
+	tegra124_channel_vi_soft_reset(chan);
+}
+
+/* VI pixel memory formats used here (Tegra210 numbering) */
+enum tegra124_image_format {
+	TEGRA124_IMAGE_FORMAT_T_L8 = 16,
+	TEGRA124_IMAGE_FORMAT_T_R16_I = 32,
+};
+
+#define TEGRA124_VIDEO_FMT(DATA_TYPE, BIT_WIDTH, MBUS_CODE, BPP,	\
+			   FORMAT, FOURCC)				\
+{									\
+	TEGRA_IMAGE_DT_##DATA_TYPE,					\
+	BIT_WIDTH,							\
+	MEDIA_BUS_FMT_##MBUS_CODE,					\
+	BPP,								\
+	TEGRA124_IMAGE_FORMAT_##FORMAT,					\
+	V4L2_PIX_FMT_##FOURCC,						\
+}
+
+/* RAW Bayer only: no YUV/RGB sensors on the supported boards yet */
+static const struct tegra_video_format tegra124_video_formats[] = {
+	/* RAW 8 */
+	TEGRA124_VIDEO_FMT(RAW8, 8, SRGGB8_1X8, 1, T_L8, SRGGB8),
+	TEGRA124_VIDEO_FMT(RAW8, 8, SGRBG8_1X8, 1, T_L8, SGRBG8),
+	TEGRA124_VIDEO_FMT(RAW8, 8, SGBRG8_1X8, 1, T_L8, SGBRG8),
+	TEGRA124_VIDEO_FMT(RAW8, 8, SBGGR8_1X8, 1, T_L8, SBGGR8),
+	/* RAW 10, written as 16-bit little endian words */
+	TEGRA124_VIDEO_FMT(RAW10, 10, SRGGB10_1X10, 2, T_R16_I, SRGGB10),
+	TEGRA124_VIDEO_FMT(RAW10, 10, SGRBG10_1X10, 2, T_R16_I, SGRBG10),
+	TEGRA124_VIDEO_FMT(RAW10, 10, SGBRG10_1X10, 2, T_R16_I, SGBRG10),
+	TEGRA124_VIDEO_FMT(RAW10, 10, SBGGR10_1X10, 2, T_R16_I, SBGGR10),
+	/* RAW 12 */
+	TEGRA124_VIDEO_FMT(RAW12, 12, SRGGB12_1X12, 2, T_R16_I, SRGGB12),
+	TEGRA124_VIDEO_FMT(RAW12, 12, SGRBG12_1X12, 2, T_R16_I, SGRBG12),
+	TEGRA124_VIDEO_FMT(RAW12, 12, SGBRG12_1X12, 2, T_R16_I, SGBRG12),
+	TEGRA124_VIDEO_FMT(RAW12, 12, SBGGR12_1X12, 2, T_R16_I, SBGGR12),
+};
+
+static const struct tegra_vi_ops tegra124_vi_ops = {
+	.channel_host1x_syncpt_init = tegra124_channel_host1x_syncpt_init,
+	.channel_host1x_syncpt_free = tegra124_channel_host1x_syncpt_free,
+	.vi_fmt_align = tegra124_fmt_align,
+	.vi_start_streaming = tegra124_vi_start_streaming,
+	.vi_stop_streaming = tegra124_vi_stop_streaming,
+};
+
+const struct tegra_vi_soc tegra124_vi_soc = {
+	.video_formats = tegra124_video_formats,
+	.nformats = ARRAY_SIZE(tegra124_video_formats),
+	.default_video_format = &tegra124_video_formats[4],
+	.ops = &tegra124_vi_ops,
+	.hw_revision = 2,
+	.vi_max_channels = 2,
+	/* the rate the Mi Pad 1 bring-up captured with; no VI DVFS entry yet */
+	.vi_max_clk_hz = 204000000,
+};
+
+/*
+ * CSI
+ */
+struct tegra124_csi_port {
+	unsigned int pp;	/* pixel parser offset */
+	unsigned int cil;	/* CIL brick offset */
+	u32 source;		/* PIXEL_STREAM_CONTROL0 stream source */
+};
+
+static const struct tegra124_csi_port tegra124_csi_ports[T124_CSI_NUM_PORTS] = {
+	[T124_CSI_PORT_A] = { T124_CSI_PP_A, T124_CSI_CIL_A, 0 },
+	[T124_CSI_PORT_B] = { T124_CSI_PP_B, T124_CSI_CIL_B, 1 },
+	[T124_CSI_PORT_E] = { T124_CSI_PP_B, T124_CSI_CIL_E, 1 },
+};
+
+static void csi_write(struct tegra_csi *csi, unsigned int addr, u32 val)
+{
+	writel_relaxed(val, csi->iomem + addr);
+}
+
+static u32 csi_read(struct tegra_csi *csi, unsigned int addr)
+{
+	return readl_relaxed(csi->iomem + addr);
+}
+
+static void pp_write(struct tegra_csi *csi, u8 portno, u32 addr, u32 val)
+{
+	csi_write(csi, tegra124_csi_ports[portno].pp + addr, val);
+}
+
+static u32 pp_read(struct tegra_csi *csi, u8 portno, u32 addr)
+{
+	return csi_read(csi, tegra124_csi_ports[portno].pp + addr);
+}
+
+static void cil_write(struct tegra_csi *csi, u8 portno, u32 addr, u32 val)
+{
+	csi_write(csi, tegra124_csi_ports[portno].cil + addr, val);
+}
+
+static u32 cil_read(struct tegra_csi *csi, u8 portno, u32 addr)
+{
+	return csi_read(csi, tegra124_csi_ports[portno].cil + addr);
+}
+
+static void tegra124_csi_phy_command(struct tegra_csi *csi, u8 portno,
+				     unsigned int lanes, bool enable)
+{
+	u32 val = csi_read(csi, T124_CSI_PHY_CIL_COMMAND);
+
+	/* the A/B and C/D/E halves are separate cameras: keep the other half */
+	switch (portno) {
+	case T124_CSI_PORT_E:
+		val &= T124_PHY_AB_MASK;
+		val |= enable ? T124_PHY_E_ENABLE : T124_PHY_E_DISABLE;
+		break;
+	case T124_CSI_PORT_A:
+		val &= T124_PHY_CDE_MASK;
+		if (lanes == 4)
+			val |= enable ? T124_PHY_A_ENABLE | T124_PHY_B_ENABLE :
+					T124_PHY_A_DISABLE | T124_PHY_B_DISABLE;
+		else
+			val |= (enable ? T124_PHY_A_ENABLE : T124_PHY_A_DISABLE) |
+			       T124_PHY_B_DISABLE;
+		break;
+	case T124_CSI_PORT_B:
+		val &= T124_PHY_CDE_MASK;
+		val |= (enable ? T124_PHY_B_ENABLE : T124_PHY_B_DISABLE) |
+		       T124_PHY_A_DISABLE;
+		break;
+	}
+
+	csi_write(csi, T124_CSI_PHY_CIL_COMMAND, val);
+}
+
+static void tegra124_csi_cil_reset(struct tegra_csi *csi, u8 portno, u32 val)
+{
+	if (portno == T124_CSI_PORT_E)
+		cil_write(csi, portno, TEGRA_CSI_CIL_E_SW_SENSOR_RESET, val);
+	else
+		cil_write(csi, portno, TEGRA_CSI_CIL_SW_SENSOR_RESET, val);
+}
+
+static void tegra124_csi_clear_status(struct tegra_csi *csi, u8 portno)
+{
+	pp_write(csi, portno, TEGRA_CSI_PIXEL_PARSER_STATUS, 0xffffffff);
+	cil_write(csi, portno, TEGRA_CSI_CIL_STATUS, 0xffffffff);
+	if (portno != T124_CSI_PORT_E)
+		cil_write(csi, portno, TEGRA_CSI_CILX_STATUS, 0xffffffff);
+}
+
+static void tegra124_csi_log_status(struct tegra_csi *csi, u8 portno)
+{
+	dev_dbg(csi->dev, "port %u: PP status 0x%08x CIL status 0x%08x PHY command 0x%08x\n",
+		portno, pp_read(csi, portno, TEGRA_CSI_PIXEL_PARSER_STATUS),
+		cil_read(csi, portno, TEGRA_CSI_CIL_STATUS),
+		csi_read(csi, T124_CSI_PHY_CIL_COMMAND));
+}
+
+static void tegra124_csi_error_recover(struct tegra_csi_channel *csi_chan)
+{
+	struct tegra_csi *csi = csi_chan->csi;
+	u8 portno = csi_chan->csi_port_nums[0];
+
+	tegra124_csi_log_status(csi, portno);
+
+	pp_write(csi, portno, TEGRA_CSI_PP_SW_SENSOR_RESET, 0x1);
+	tegra124_csi_cil_reset(csi, portno, 0x1);
+	if (portno == T124_CSI_PORT_A && csi_chan->numlanes == 4)
+		cil_write(csi, T124_CSI_PORT_B, TEGRA_CSI_CIL_SW_SENSOR_RESET, 0x1);
+	usleep_range(10, 20);
+	if (portno == T124_CSI_PORT_A && csi_chan->numlanes == 4)
+		cil_write(csi, T124_CSI_PORT_B, TEGRA_CSI_CIL_SW_SENSOR_RESET, 0x0);
+	tegra124_csi_cil_reset(csi, portno, 0x0);
+	pp_write(csi, portno, TEGRA_CSI_PP_SW_SENSOR_RESET, 0x0);
+
+	tegra124_csi_clear_status(csi, portno);
+}
+
+static int tegra124_csi_start_streaming(struct tegra_csi_channel *csi_chan)
+{
+	struct tegra_csi *csi = csi_chan->csi;
+	u8 portno = csi_chan->csi_port_nums[0];
+	unsigned int lanes = csi_chan->numlanes;
+	u32 cmd;
+
+	if (portno >= T124_CSI_NUM_PORTS ||
+	    (portno == T124_CSI_PORT_E && lanes != 1) ||
+	    (portno == T124_CSI_PORT_B && lanes > 2))
+		return -EINVAL;
+
+	if (csi_chan->pg_mode)
+		return -EOPNOTSUPP;
+
+	/* CIL brick pad setup, as the vendor driver programs it */
+	switch (portno) {
+	case T124_CSI_PORT_E:
+		/* CIL E clocks from the C/D brick: C/D in the x4 clock mode */
+		csi_write(csi, T124_CSI_CIL_C + TEGRA_CSI_CIL_PAD_CONFIG0,
+			  BRICK_CLOCK_A_4X);
+		csi_write(csi, T124_CSI_CIL_D + TEGRA_CSI_CIL_PAD_CONFIG0, 0);
+		csi_write(csi, T124_CSI_CIL_C + TEGRA_CSI_CIL_INTERRUPT_MASK, 0);
+		csi_write(csi, T124_CSI_CIL_D + TEGRA_CSI_CIL_INTERRUPT_MASK, 0);
+		cil_write(csi, portno, TEGRA_CSI_CIL_PAD_CONFIG0, 0);
+		break;
+	case T124_CSI_PORT_A:
+		if (lanes == 4) {
+			cil_write(csi, portno, TEGRA_CSI_CIL_PAD_CONFIG0,
+				  BRICK_CLOCK_A_4X);
+			cil_write(csi, T124_CSI_PORT_B, TEGRA_CSI_CIL_PAD_CONFIG0, 0);
+			cil_write(csi, T124_CSI_PORT_B, TEGRA_CSI_CIL_INTERRUPT_MASK, 0);
+			cil_write(csi, T124_CSI_PORT_B, TEGRA_CSI_CIL_STATUS, 0xffffffff);
+			cil_write(csi, T124_CSI_PORT_B, TEGRA_CSI_CILX_STATUS, 0xffffffff);
+			cil_write(csi, T124_CSI_PORT_B, TEGRA_CSI_CIL_PHY_CONTROL,
+				  T124_CIL_PHY_CONTROL);
+		} else {
+			cil_write(csi, portno, TEGRA_CSI_CIL_PAD_CONFIG0, 0);
+		}
+		break;
+	case T124_CSI_PORT_B:
+		cil_write(csi, portno, TEGRA_CSI_CIL_PAD_CONFIG0, 0);
+		break;
+	}
+
+	tegra124_csi_clear_status(csi, portno);
+	cil_write(csi, portno, TEGRA_CSI_CIL_INTERRUPT_MASK, 0);
+	cil_write(csi, portno, TEGRA_CSI_CIL_PHY_CONTROL, T124_CIL_PHY_CONTROL);
+
+	/* pixel parser setup */
+	pp_write(csi, portno, TEGRA_CSI_PIXEL_STREAM_PP_COMMAND,
+		 CSI_PP_START_MARKER_FRAME_MAX(0xf) |
+		 CSI_PP_SINGLE_SHOT_ENABLE | CSI_PP_RST);
+	pp_write(csi, portno, TEGRA_CSI_PIXEL_PARSER_INTERRUPT_MASK, 0);
+	pp_write(csi, portno, TEGRA_CSI_PIXEL_STREAM_CONTROL0,
+		 T124_PP_CONTROL0 | tegra124_csi_ports[portno].source);
+	pp_write(csi, portno, TEGRA_CSI_PIXEL_STREAM_CONTROL1, T124_PP_CONTROL1);
+	pp_write(csi, portno, TEGRA_CSI_PIXEL_STREAM_GAP, PP_FRAME_MIN_GAP(0x14));
+	pp_write(csi, portno, TEGRA_CSI_PIXEL_STREAM_EXPECTED_FRAME, 0);
+	pp_write(csi, portno, TEGRA_CSI_INPUT_STREAM_CONTROL,
+		 CSI_SKIP_PACKET_THRESHOLD(0x3f) | (lanes - 1));
+
+	tegra124_csi_phy_command(csi, portno, lanes, true);
+
+	/*
+	 * Continuous parser by default: a parser in single-shot mode stops
+	 * after one frame, and Tegra124 VI single shots do not re-arm it.
+	 */
+	pp_write(csi, portno, TEGRA_CSI_PIXEL_PARSER_STATUS, 0xffffffff);
+	cmd = CSI_PP_START_MARKER_FRAME_MAX(0xf) | CSI_PP_ENABLE;
+	if (pp_single_shot)
+		cmd |= CSI_PP_SINGLE_SHOT_ENABLE;
+	pp_write(csi, portno, TEGRA_CSI_PIXEL_STREAM_PP_COMMAND, cmd);
+
+	dev_dbg(csi->dev, "port %u: %u lane(s), input 0x%08x CIL PHY 0x%08x PHY command 0x%08x\n",
+		portno, lanes, pp_read(csi, portno, TEGRA_CSI_INPUT_STREAM_CONTROL),
+		cil_read(csi, portno, TEGRA_CSI_CIL_PHY_CONTROL),
+		csi_read(csi, T124_CSI_PHY_CIL_COMMAND));
+
+	return 0;
+}
+
+static void tegra124_csi_stop_streaming(struct tegra_csi_channel *csi_chan)
+{
+	struct tegra_csi *csi = csi_chan->csi;
+	u8 portno = csi_chan->csi_port_nums[0];
+
+	if (portno >= T124_CSI_NUM_PORTS)
+		return;
+
+	tegra124_csi_log_status(csi, portno);
+	tegra124_csi_clear_status(csi, portno);
+
+	pp_write(csi, portno, TEGRA_CSI_PIXEL_STREAM_PP_COMMAND,
+		 CSI_PP_START_MARKER_FRAME_MAX(0xf) | CSI_PP_DISABLE);
+	tegra124_csi_phy_command(csi, portno, csi_chan->numlanes, false);
+}
+
+/*
+ * All CIL clocks are enabled with the CSI: the vendor driver runs CIL E with
+ * the C/D brick enabled. The order keeps tegra_csi_calc_settle_time()
+ * (clks[port / 2 + 1]) meaningful should it be used: cilab for A/B, cile
+ * for E. The receiver uses the fixed vendor settle value instead.
+ */
+static const char * const tegra124_csi_cil_clks[] = {
+	"csi",
+	"cilab",
+	"cile",
+	"cilcd",
+};
+
+static const struct tegra_csi_ops tegra124_csi_ops = {
+	.csi_start_streaming = tegra124_csi_start_streaming,
+	.csi_stop_streaming = tegra124_csi_stop_streaming,
+	.csi_err_recover = tegra124_csi_error_recover,
+};
+
+const struct tegra_csi_soc tegra124_csi_soc = {
+	.ops = &tegra124_csi_ops,
+	.csi_max_channels = T124_CSI_NUM_PORTS,
+	.clk_names = tegra124_csi_cil_clks,
+	.num_clks = ARRAY_SIZE(tegra124_csi_cil_clks),
+};

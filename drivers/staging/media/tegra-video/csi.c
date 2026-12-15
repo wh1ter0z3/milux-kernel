@@ -828,7 +828,11 @@ static int tegra_csi_probe(struct platform_device *pdev)
 	csi->dev = &pdev->dev;
 	csi->ops = csi->soc->ops;
 
-	if (csi->soc->mipi_ops) {
+	/*
+	 * The grate host1x driver has its own MIPI calibration driver and no
+	 * provider registration: Tegra20/30 CSI calibration is unavailable there.
+	 */
+	if (!IS_ENABLED(CONFIG_GRATE_HOST1X) && csi->soc->mipi_ops) {
 		ret = devm_tegra_mipi_add_provider(&pdev->dev, pdev->dev.of_node,
 						   csi->soc->mipi_ops);
 		if (ret)
@@ -875,6 +879,9 @@ static const struct of_device_id tegra_csi_of_id_table[] = {
 #endif
 #if defined(CONFIG_ARCH_TEGRA_3x_SOC)
 	{ .compatible = "nvidia,tegra30-csi", .data = &tegra30_csi_soc },
+#endif
+#if defined(CONFIG_ARCH_TEGRA_124_SOC)
+	{ .compatible = "nvidia,tegra124-csi", .data = &tegra124_csi_soc },
 #endif
 #if defined(CONFIG_ARCH_TEGRA_210_SOC)
 	{ .compatible = "nvidia,tegra210-csi", .data = &tegra210_csi_soc },
