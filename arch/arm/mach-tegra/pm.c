@@ -432,6 +432,12 @@ static void tegra_lp0_trace_report(void)
 
 	pr_warn("LP0: previous boot stopped in LP0 at step %#x (0x01 armed, 0x02 secure monitor call, 0x10 tegra_resume, 0x20 back in the kernel, 0x21 IRAM, 0x22 clocks, 0x23 PMC, 0x24 CPU complex, 0x40 all resumed)\n",
 		readl(tegra_lp0_trace + 1));
+	pr_warn("LP0:   warm boot code markers %#x (entry) %#x (end, watchdog armed)\n",
+		readl(tegra_lp0_trace + 4), readl(tegra_lp0_trace + 5));
+	pr_warn("LP0:   at entry: wake mask %#x %#x level %#x %#x status %#x %#x, PMC_CNTRL %#x, SCRATCH1 %#x\n",
+		readl(tegra_lp0_trace + 8), readl(tegra_lp0_trace + 11), readl(tegra_lp0_trace + 9),
+		readl(tegra_lp0_trace + 12), readl(tegra_lp0_trace + 10), readl(tegra_lp0_trace + 13),
+		readl(tegra_lp0_trace + 14), readl(tegra_lp0_trace + 15));
 	for (i = 0; i < 0x48; i++) {
 		v = readl(tegra_lp0_trace + 16 + i);
 		if (v)
@@ -445,6 +451,15 @@ static int tegra_sleep_core_lp0(unsigned long v2p)
 	int err;
 
 	tegra_lp0_trace_step(0x02);
+	if (tegra_lp0_trace) {
+		static const u16 regs[] = { 0x0c, 0x10, 0x14, 0x160, 0x164, 0x168, 0x00, 0x54 };
+		void __iomem *pmc = IO_ADDRESS(TEGRA_PMC_BASE);
+		unsigned int i;
+
+		/* wake mask/level/status, PMC_CNTRL, SCRATCH1 as the SoC goes down */
+		for (i = 0; i < ARRAY_SIZE(regs); i++)
+			writel(readl(pmc + regs[i]), tegra_lp0_trace + 8 + i);
+	}
 	tegra_lp0_wdt_arm(TEGRA_LP0_WDT_ENTRY_SECONDS);
 	err = tegra30_sleep_core_tlk(__pa_symbol(tegra_resume), TEGRA_TLK_PSCI_LP0);
 

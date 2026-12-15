@@ -19,6 +19,8 @@
 #include <linux/clk/tegra.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
+#include <linux/suspend.h>
+#include <linux/firmware.h>
 #include <linux/device.h>
 #include <linux/err.h>
 #include <linux/export.h>
@@ -5381,9 +5383,21 @@ void tegra_pmc_enter_suspend_mode(enum tegra_suspend_mode mode)
 #define PMC_TSC_MULT			0x2b4
 #define  PMC_TSC_MULT_FREQ_STS		BIT(16)
 
-/* wake16 Tegra RTC (high), wake18 PMU interrupt = Palmas (low), wake51 power key PQ0 (low) */
+/*
+ * wake16 Tegra RTC, wake18 PMU interrupt = Palmas, wake51 power key PQ0 (active low). The vendor
+ * kernel takes the wake level from the interrupt trigger type (tegra_pm_irq_set_wake_type()):
+ * the RTC and the PMU interrupt are level-high at the GIC, so both wake on a high level.
+ */
 #define TEGRA124_LP0_WAKE_MASK		(BIT_ULL(16) | BIT_ULL(18) | BIT_ULL(51))
-#define TEGRA124_LP0_WAKE_LEVEL		BIT_ULL(16)
+#define TEGRA124_LP0_WAKE_LEVEL		(BIT_ULL(16) | BIT_ULL(18))
+
+/*
+ * LP0 debug: 0 the bootloader warm boot code in place, 1 a kernel copy of it (as the vendor
+ * kernel does), 2 the zero-key signed debug build mocha-wb0-debug.bin (notes/lp0.md)
+ */
+static int tegra_pm_lp0_wb;
+static void *tegra_pmc_lp0_wb_buf;
+static u32 tegra_pmc_lp0_wb_phys;
 
 static bool tegra_pm_lp0;
 static bool tegra_pmc_lp0_wb_ok;
@@ -5396,6 +5410,74 @@ static void tegra_pmc_32k_writel(u32 value, unsigned long offset)
 	tegra_pmc_writel(early_pmc, value, offset);
 	udelay(130);
 }
+
+static bool tegra_pmc_lp0_wb_header_ok(const u32 *wb, size_t size)
+{
+	return size >= 0x240 && wb[0] == size && wb[0x230 / 4] == size &&
+	       wb[0x234 / 4] == 0x40020000 && wb[0x238 / 4] == 0x40020000;
+}
+
+/* pick the warm boot code for this suspend (tegra_pm.lp0_wb) */
+static int tegra_pmc_lp0_notify(struct notifier_block *nb, unsigned long event, void *data)
+{
+	struct tegra_pmc *pmc = early_pmc;
+	const struct firmware *fw = NULL;
+	const void *src = NULL;
+	void *map = NULL;
+	size_t size = 0;
+
+	if (event == PM_POST_SUSPEND) {
+		tegra_pmc_lp0_vetoed = false;
+		return NOTIFY_OK;
+	}
+
+	if (event != PM_SUSPEND_PREPARE || !tegra_pmc_lp0_armed())
+		return NOTIFY_OK;
+
+	tegra_pmc_lp0_wb_phys = 0;
+
+	switch (READ_ONCE(tegra_pm_lp0_wb)) {
+	case 1:
+		map = memremap(pmc->lp0_vec_phys, pmc->lp0_vec_size, MEMREMAP_WB);
+		src = map;
+		size = pmc->lp0_vec_size;
+		break;
+	case 2:
+		if (request_firmware(&fw, "mocha-wb0-debug.bin", pmc->dev) == 0) {
+			src = fw->data;
+			size = fw->size;
+		}
+		break;
+	default:
+		return NOTIFY_OK;
+	}
+
+	if (src && tegra_pmc_lp0_wb_header_ok(src, size)) {
+		kfree(tegra_pmc_lp0_wb_buf);
+		tegra_pmc_lp0_wb_buf = kmemdup(src, size, GFP_KERNEL);
+		if (tegra_pmc_lp0_wb_buf)
+			tegra_pmc_lp0_wb_phys = virt_to_phys(tegra_pmc_lp0_wb_buf);
+	}
+
+	if (map)
+		memunmap(map);
+	release_firmware(fw);
+
+	if (!tegra_pmc_lp0_wb_phys) {
+		dev_warn(pmc->dev, "LP0: warm boot code %d unusable, suspending in LP1\n",
+			 tegra_pm_lp0_wb);
+		tegra_pmc_lp0_vetoed = true;
+	} else {
+		dev_info(pmc->dev, "LP0: warm boot code %d: %zu bytes at %#x\n", tegra_pm_lp0_wb,
+			 size, tegra_pmc_lp0_wb_phys);
+	}
+
+	return NOTIFY_OK;
+}
+
+static struct notifier_block tegra_pmc_lp0_nb = {
+	.notifier_call = tegra_pmc_lp0_notify,
+};
 
 /* the bootloader's warm boot code, which the boot ROM loads on LP0 exit, must still be intact */
 static void tegra_pmc_lp0_check(struct tegra_pmc *pmc)
@@ -5418,6 +5500,9 @@ static void tegra_pmc_lp0_check(struct tegra_pmc *pmc)
 		 pmc->lp0_vec_phys, pmc->lp0_vec_size, tegra_pmc_lp0_wb_ok ? "valid" : "INVALID",
 		 wb[0], wb[0x234 / 4], wb[0x238 / 4]);
 	memunmap(wb);
+
+	if (tegra_pmc_lp0_wb_ok)
+		register_pm_notifier(&tegra_pmc_lp0_nb);
 }
 
 bool tegra_pmc_lp0_armed(void)
@@ -5495,7 +5580,7 @@ void tegra_pmc_lp0_prepare(u32 resume)
 	/* warm boot flag, warm boot code, resume address */
 	value = tegra_pmc_readl(pmc, pmc->soc->regs->scratch0);
 	tegra_pmc_32k_writel(value | PMC_SCRATCH0_WARMBOOT, pmc->soc->regs->scratch0);
-	tegra_pmc_32k_writel(pmc->lp0_vec_phys, PMC_SCRATCH1);
+	tegra_pmc_32k_writel(tegra_pmc_lp0_wb_phys ?: pmc->lp0_vec_phys, PMC_SCRATCH1);
 	tegra_pmc_writel(pmc, resume, PMC_SCRATCH41);
 
 	/*
@@ -5640,5 +5725,7 @@ early_initcall(tegra_pmc_early_init);
 #undef MODULE_PARAM_PREFIX
 #define MODULE_PARAM_PREFIX "tegra_pm."
 module_param_named(lp0, tegra_pm_lp0, bool, 0644);
+module_param_named(lp0_wb, tegra_pm_lp0_wb, int, 0644);
+MODULE_PARM_DESC(lp0_wb, "LP0 warm boot code: 0 bootloader copy, 1 kernel copy, 2 mocha-wb0-debug.bin");
 MODULE_PARM_DESC(lp0, "Mi Pad: system suspend in LP0 (SoC off) instead of LP1 (experimental)");
 #endif
