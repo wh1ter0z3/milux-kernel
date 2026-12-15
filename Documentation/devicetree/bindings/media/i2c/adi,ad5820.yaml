@@ -32,10 +32,26 @@ properties:
   VANA-supply:
     description: supply of voltage for VANA pin
 
+  vio-supply:
+    description:
+      Supply of the I2C bus pull-ups, when they are on a camera module rail
+      that is switched with the sensor.
+
 required:
   - compatible
   - reg
   - VANA-supply
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          not:
+            contains:
+              const: adi,ad5823
+    then:
+      properties:
+        vio-supply: false
 
 additionalProperties: false
 
