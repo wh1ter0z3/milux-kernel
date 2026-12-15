@@ -2,4 +2,5 @@
 
 comment "NVidia media platform drivers"
 
+source "drivers/media/platform/nvidia/tegra-msenc/Kconfig"
 source "drivers/media/platform/nvidia/tegra-vde/Kconfig"

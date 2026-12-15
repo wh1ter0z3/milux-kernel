@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config VIDEO_TEGRA_MSENC
+	tristate "NVIDIA Tegra124 MSENC video encoder"
+	depends on ARCH_TEGRA || COMPILE_TEST
+	depends on HAS_IOMEM
+	depends on HAS_DMA
+	depends on PM
+	select FW_LOADER
+	help
+	  Support for the MSENC video encoder of NVIDIA Tegra124 SoCs. The
+	  driver boots the nvidia/tegra124/nvenc.bin firmware and offers a
+	  self test through sysfs. The engine is only powered when the
+	  "enable" module parameter is set.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called tegra-msenc.
