@@ -340,6 +340,7 @@ static const struct pdiv_map pll12g_ssd_esd_p[] = {
 };
 
 static struct tegra_clk_pll_freq_table pll_c4_freq_table[] = {
+	{ 12000000, 420000000,  70, 1, 2, 0 },
 	{ 12000000, 600000000, 100, 1, 2, 0 },
 	{ 13000000, 600000000,  92, 1, 2, 0 }, /* actual: 598.0 MHz */
 	{ 16800000, 600000000,  71, 1, 2, 0 }, /* actual: 596.4 MHz */
