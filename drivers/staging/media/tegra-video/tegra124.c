@@ -191,6 +191,21 @@ static uint isp_clk_per_px = 33;
  * The VI/ISP need some lines between frames: at 1280 wide 4 failed and 16
  * works, at 2592 16 failed and 40 works. 0 = max(16, width / 64).
  */
+/*
+ * Only the warm-up frames (opening configuration with 8x8 decimation) need
+ * the stretched lines: the frames after them are clean with the sensor's own
+ * line length (measured down to 7.5 ISP clocks per pixel at 2592 wide), and
+ * the stock camera runs the sensor at its normal line length throughout. So
+ * once the warm-ups are done, HBLANK goes back to the sensor's value
+ * (isp_frame_clk_per_px = 0, default) or to a budget of N ISP clocks per
+ * pixel (N > 0, at least the sensor's minimum line; N = isp_clk_per_px keeps
+ * the warm-up pacing).
+ */
+static uint isp_frame_clk_per_px;
+module_param(isp_frame_clk_per_px, uint, 0644);
+MODULE_PARM_DESC(isp_frame_clk_per_px,
+		 "Tegra124 ISP: line budget after the warm-ups, ISP clocks per pixel (0 = the sensor's own line, default)");
+
 static bool isp_min_vblank = true;
 module_param(isp_min_vblank, bool, 0644);
 MODULE_PARM_DESC(isp_min_vblank,
@@ -561,6 +576,39 @@ static s64 tegra124_isp_pace_source(struct tegra_vi_channel *chan)
 	}
 
 	return old;
+}
+
+/*
+ * After the warm-ups: the sensor's own HBLANK (k = 0) or a line of k ISP
+ * clocks per pixel. The sensor takes the new line length at once (HTS).
+ * The HBLANK saved by tegra124_isp_pace_source() is still restored at stop.
+ */
+static void tegra124_isp_repace_source(struct tegra_vi_channel *chan, u32 k)
+{
+	struct v4l2_subdev *src = tegra_channel_get_remote_source_subdev(chan);
+	unsigned long isp_rate = tegra124_isp_clk_rate(chan->vi->isp);
+	u32 width = chan->format.width;
+	struct v4l2_ctrl *ctrl;
+	s64 pixel_rate, hblank;
+
+	if (chan->isp_hblank < 0 || !src || !src->ctrl_handler || !isp_rate)
+		return;
+	ctrl = v4l2_ctrl_find(src->ctrl_handler, V4L2_CID_HBLANK);
+	if (!ctrl || (ctrl->flags & V4L2_CTRL_FLAG_READ_ONLY))
+		return;
+
+	if (k) {
+		pixel_rate = tegra124_source_pixel_rate(chan);
+		if (pixel_rate <= 0)
+			return;
+		hblank = (s64)div_u64((u64)width * k * pixel_rate, isp_rate) - width;
+	} else {
+		hblank = chan->isp_hblank;
+	}
+	hblank = clamp_t(s64, hblank, ctrl->minimum, ctrl->maximum);
+	if (!v4l2_ctrl_s_ctrl(ctrl, hblank))
+		dev_info(&chan->video.dev, "frames: line %lld pixels (%s)\n",
+			 width + hblank, k ? "isp_frame_clk_per_px" : "sensor default");
 }
 
 static void tegra124_isp_unpace_source(struct tegra_vi_channel *chan)
@@ -951,6 +999,7 @@ static int tegra124_vi_start_streaming(struct vb2_queue *vq, u32 count)
 			dev_err(&chan->video.dev, "ISP warm-up failed: %d\n", ret);
 			goto error_kthread_start;
 		}
+		tegra124_isp_repace_source(chan, isp_frame_clk_per_px);
 	}
 
 	chan->sequence = 0;
