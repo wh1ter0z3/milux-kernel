@@ -15,6 +15,7 @@
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/suspend.h>
+#include <linux/moduleparam.h>
 #include <linux/vmalloc.h>
 
 #include <linux/firmware/trusted_foundations.h>
@@ -353,6 +354,14 @@ static void tegra_suspend_exit_lp1(void)
  * drivers (tegra_pmc_lp0_entered()).
  */
 static void *tegra_lp0_iram;
+
+/*
+ * tegra_pm.lp0_debug (Mi Pad LP0 bring-up): bit 0 enters with TLK's LP1 power_state instead of the
+ * LP0 one, bit 1 clears the PMC LP0 side effect right before the secure monitor call
+ */
+#define TEGRA_LP0_DEBUG_LP1_STATE	BIT(0)
+#define TEGRA_LP0_DEBUG_NO_SIDE_EFFECT	BIT(1)
+static unsigned int tegra_lp0_debug;
 static u32 __iomem *tegra_lp0_trace;
 
 static void tegra_lp0_trace_step(unsigned int step)
@@ -432,7 +441,7 @@ static void tegra_lp0_trace_report(void)
 
 	pr_warn("LP0: previous boot stopped in LP0 at step %#x (0x01 armed, 0x02 secure monitor call, 0x10 tegra_resume, 0x20 back in the kernel, 0x21 IRAM, 0x22 clocks, 0x23 PMC, 0x24 CPU complex, 0x40 all resumed)\n",
 		readl(tegra_lp0_trace + 1));
-	pr_warn("LP0:   warm boot code markers %#x (entry) %#x (end, watchdog armed)\n",
+	pr_warn("LP0:   lp0_debug %#x, warm boot code markers %#x (entry) %#x (end, watchdog armed)\n", readl(tegra_lp0_trace + 2),
 		readl(tegra_lp0_trace + 4), readl(tegra_lp0_trace + 5));
 	pr_warn("LP0:   at entry: wake mask %#x %#x level %#x %#x status %#x %#x, PMC_CNTRL %#x, SCRATCH1 %#x\n",
 		readl(tegra_lp0_trace + 8), readl(tegra_lp0_trace + 11), readl(tegra_lp0_trace + 9),
@@ -461,7 +470,21 @@ static int tegra_sleep_core_lp0(unsigned long v2p)
 			writel(readl(pmc + regs[i]), tegra_lp0_trace + 8 + i);
 	}
 	tegra_lp0_wdt_arm(TEGRA_LP0_WDT_ENTRY_SECONDS);
-	err = tegra30_sleep_core_tlk(__pa_symbol(tegra_resume), TEGRA_TLK_PSCI_LP0);
+	if (tegra_lp0_debug & TEGRA_LP0_DEBUG_NO_SIDE_EFFECT) {
+		/* debug: the core stays on, so a hang in TLK's LP0 path ends in the watchdog */
+		void __iomem *pmc = IO_ADDRESS(TEGRA_PMC_BASE);
+
+		writel(readl(pmc) & ~BIT(14), pmc);
+		readl(pmc);
+		udelay(130);
+	}
+	if (tegra_lp0_trace)
+		writel(tegra_lp0_debug, tegra_lp0_trace + 2);
+	if (tegra_lp0_debug & TEGRA_LP0_DEBUG_LP1_STATE)
+		/* debug: TLK's LP1 path with the PMC set up for LP0 (WB0 starts the CPU) */
+		err = tegra30_sleep_core_tlk(tegra_tlk_lp1_resume, TEGRA_TLK_PSCI_LP1);
+	else
+		err = tegra30_sleep_core_tlk(__pa_symbol(tegra_resume), TEGRA_TLK_PSCI_LP0);
 
 	pr_err("TLK refused LP0: %d\n", err);
 	return err ?: -EIO;
@@ -652,3 +675,8 @@ int tegra_pm_park_secondary_cpu(unsigned long cpu)
 	return -EINVAL;
 }
 #endif
+
+#undef MODULE_PARAM_PREFIX
+#define MODULE_PARAM_PREFIX "tegra_pm."
+module_param_named(lp0_debug, tegra_lp0_debug, uint, 0644);
+MODULE_PARM_DESC(lp0_debug, "Mi Pad LP0 debug: bit 0 TLK LP1 power_state, bit 1 no PMC LP0 side effect");
