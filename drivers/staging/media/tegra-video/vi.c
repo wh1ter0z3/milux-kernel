@@ -399,6 +399,23 @@ static int tegra_channel_enum_format(struct file *file, void *fh,
 	if (!IS_ENABLED(CONFIG_VIDEO_TEGRA_TPG))
 		fmts_bitmap = chan->fmts_bitmap;
 
+	/* V4L2_CAP_IO_MC: only the formats the given media bus code gives */
+	if (f->mbus_code) {
+		unsigned int n = 0;
+
+		for_each_set_bit(i, fmts_bitmap, MAX_FORMAT_NUM) {
+			if (chan->vi->soc->video_formats[i].code != f->mbus_code)
+				continue;
+			if (n++ == f->index) {
+				f->pixelformat =
+					tegra_get_format_fourcc_by_idx(chan->vi, i);
+				return 0;
+			}
+		}
+
+		return -EINVAL;
+	}
+
 	if (f->index >= bitmap_weight(fmts_bitmap, MAX_FORMAT_NUM))
 		return -EINVAL;
 
@@ -1162,6 +1179,9 @@ static int tegra_channel_init(struct tegra_vi_channel *chan)
 	chan->video.device_caps = V4L2_CAP_VIDEO_CAPTURE |
 				  V4L2_CAP_STREAMING |
 				  V4L2_CAP_READWRITE;
+	/* subdev nodes are exposed, see tegra_vi_graph_notify_complete() */
+	if (!IS_ENABLED(CONFIG_VIDEO_TEGRA_TPG))
+		chan->video.device_caps |= V4L2_CAP_IO_MC;
 	video_set_drvdata(&chan->video, chan);
 
 	chan->queue.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -1624,6 +1644,19 @@ static int tegra_vi_graph_notify_complete(struct v4l2_async_notifier *notifier)
 
 	subdev = tegra_channel_get_remote_source_subdev(chan);
 	v4l2_set_subdev_hostdata(subdev, chan);
+
+	/*
+	 * Expose the sensor and CSI channel subdevs, so that userspace camera
+	 * stacks (libcamera) can read the sensor controls and selection
+	 * rectangles and walk the pipeline. The video node keeps its
+	 * video-node-centric behaviour (S_FMT also sets the sensor format).
+	 */
+	if (!IS_ENABLED(CONFIG_VIDEO_TEGRA_TPG)) {
+		ret = v4l2_device_register_subdev_nodes(chan->video.v4l2_dev);
+		if (ret < 0)
+			dev_warn(vi->dev,
+				 "failed to register subdev nodes: %d\n", ret);
+	}
 
 	return 0;
 

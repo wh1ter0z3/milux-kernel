@@ -52,12 +52,103 @@ static const struct v4l2_frmsize_discrete tegra_csi_tpg_sizes[] = {
 /*
  * V4L2 Subdevice Pad Operations
  */
+
+/*
+ * Without the TPG a CSI channel only forwards what the sensor sends. Give it
+ * a format on both pads (the source follows the sink) so that userspace
+ * pipelines (libcamera) can configure the media graph through its subdev node.
+ */
+static struct v4l2_mbus_framefmt *
+csi_chan_pad_format(struct tegra_csi_channel *csi_chan,
+		    struct v4l2_subdev_state *sd_state, unsigned int pad,
+		    enum v4l2_subdev_format_whence which)
+{
+	if (which == V4L2_SUBDEV_FORMAT_TRY)
+		return v4l2_subdev_state_get_format(sd_state, pad);
+
+	return &csi_chan->format;
+}
+
+static int csi_passthru_enum_bus_code(struct v4l2_subdev *subdev,
+				      struct v4l2_subdev_state *sd_state,
+				      struct v4l2_subdev_mbus_code_enum *code)
+{
+	struct tegra_csi_channel *csi_chan = to_csi_chan(subdev);
+	struct v4l2_mbus_framefmt *fmt;
+
+	if (code->index > 0)
+		return -EINVAL;
+
+	fmt = csi_chan_pad_format(csi_chan, sd_state, code->pad, code->which);
+	code->code = fmt->code;
+
+	return 0;
+}
+
+static int csi_passthru_get_format(struct v4l2_subdev *subdev,
+				   struct v4l2_subdev_state *sd_state,
+				   struct v4l2_subdev_format *fmt)
+{
+	struct tegra_csi_channel *csi_chan = to_csi_chan(subdev);
+
+	fmt->format = *csi_chan_pad_format(csi_chan, sd_state, fmt->pad,
+					   fmt->which);
+
+	return 0;
+}
+
+static int csi_passthru_set_format(struct v4l2_subdev *subdev,
+				   struct v4l2_subdev_state *sd_state,
+				   struct v4l2_subdev_format *fmt)
+{
+	struct tegra_csi_channel *csi_chan = to_csi_chan(subdev);
+	struct v4l2_mbus_framefmt *format;
+	unsigned int i;
+
+	format = csi_chan_pad_format(csi_chan, sd_state, fmt->pad, fmt->which);
+
+	/* the source pad carries whatever the sink receives */
+	if (csi_chan->pads[fmt->pad].flags & MEDIA_PAD_FL_SOURCE) {
+		fmt->format = *format;
+		return 0;
+	}
+
+	fmt->format.field = V4L2_FIELD_NONE;
+	*format = fmt->format;
+
+	/* keep the try source pad in step with the try sink pad */
+	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY) {
+		for (i = 0; i < csi_chan->numpads; i++)
+			if (csi_chan->pads[i].flags & MEDIA_PAD_FL_SOURCE)
+				*v4l2_subdev_state_get_format(sd_state, i) =
+					fmt->format;
+	}
+
+	return 0;
+}
+
+static int csi_passthru_init_state(struct v4l2_subdev *subdev,
+				   struct v4l2_subdev_state *sd_state)
+{
+	struct tegra_csi_channel *csi_chan = to_csi_chan(subdev);
+	unsigned int i;
+
+	for (i = 0; i < csi_chan->numpads; i++)
+		*v4l2_subdev_state_get_format(sd_state, i) = csi_chan->format;
+
+	return 0;
+}
+
+static const struct v4l2_subdev_internal_ops csi_passthru_internal_ops = {
+	.init_state = csi_passthru_init_state,
+};
+
 static int csi_enum_bus_code(struct v4l2_subdev *subdev,
 			     struct v4l2_subdev_state *sd_state,
 			     struct v4l2_subdev_mbus_code_enum *code)
 {
 	if (!IS_ENABLED(CONFIG_VIDEO_TEGRA_TPG))
-		return -ENOIOCTLCMD;
+		return csi_passthru_enum_bus_code(subdev, sd_state, code);
 
 	if (code->index >= ARRAY_SIZE(tegra_csi_tpg_fmts))
 		return -EINVAL;
@@ -74,7 +165,7 @@ static int csi_get_format(struct v4l2_subdev *subdev,
 	struct tegra_csi_channel *csi_chan = to_csi_chan(subdev);
 
 	if (!IS_ENABLED(CONFIG_VIDEO_TEGRA_TPG))
-		return -ENOIOCTLCMD;
+		return csi_passthru_get_format(subdev, sd_state, fmt);
 
 	fmt->format = csi_chan->format;
 
@@ -179,7 +270,7 @@ static int csi_set_format(struct v4l2_subdev *subdev,
 	unsigned int i;
 
 	if (!IS_ENABLED(CONFIG_VIDEO_TEGRA_TPG))
-		return -ENOIOCTLCMD;
+		return csi_passthru_set_format(subdev, sd_state, fmt);
 
 	sizes = v4l2_find_nearest_size(tegra_csi_tpg_sizes,
 				       ARRAY_SIZE(tegra_csi_tpg_sizes),
@@ -630,6 +721,11 @@ static int tegra_csi_channel_init(struct tegra_csi_channel *chan)
 	v4l2_set_subdevdata(subdev, chan);
 	subdev->fwnode = of_fwnode_handle(chan->of_node);
 	subdev->entity.function = MEDIA_ENT_F_VID_IF_BRIDGE;
+
+	if (!IS_ENABLED(CONFIG_VIDEO_TEGRA_TPG)) {
+		subdev->internal_ops = &csi_passthru_internal_ops;
+		subdev->flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
+	}
 
 	/* initialize media entity pads */
 	ret = media_entity_pads_init(&subdev->entity, chan->numpads,
