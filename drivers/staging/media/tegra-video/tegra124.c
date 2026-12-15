@@ -294,6 +294,12 @@ module_param(isp_pllc4_fast_hz, uint, 0644);
 MODULE_PARM_DESC(isp_pllc4_fast_hz,
 		 "Tegra124 ISP: PLL_C4 rate for modes whose warm-up line exceeds the sensor's HBLANK range at isp_pllc4_hz (Hz, default 600 MHz, 0 = off)");
 
+/* VI second-level clock gating (the stock MIUI front camera runs with 0) */
+static bool vi_cg = true;
+module_param(vi_cg, bool, 0644);
+MODULE_PARM_DESC(vi_cg,
+		 "Tegra124: VI second-level clock gating while streaming (default on; stock front camera: off)");
+
 static struct tegra_vi_channel *tegra124_vi_pllc4_chan;
 static struct clk *tegra124_vi_pllc4_saved;
 
@@ -440,7 +446,7 @@ static void tegra124_channel_vi_soft_reset(struct tegra_vi_channel *chan)
 	vi_csi_write(chan, portno, TEGRA_VI_CSI_SW_RESET, 0xf);
 	usleep_range(100, 200);
 	vi_csi_write(chan, portno, TEGRA_VI_CSI_SW_RESET, 0x0);
-	tegra_vi_write(chan, TEGRA_VI_CFG_CG_CTRL, VI_CG_2ND_LEVEL_EN);
+	tegra_vi_write(chan, TEGRA_VI_CFG_CG_CTRL, vi_cg ? VI_CG_2ND_LEVEL_EN : 0);
 }
 
 static void tegra124_channel_capture_error_recover(struct tegra_vi_channel *chan)
@@ -1090,7 +1096,7 @@ static int tegra124_vi_start_streaming(struct vb2_queue *vq, u32 count)
 	u32 val;
 	int ret;
 
-	tegra_vi_write(chan, TEGRA_VI_CFG_CG_CTRL, VI_CG_2ND_LEVEL_EN);
+	tegra_vi_write(chan, TEGRA_VI_CFG_CG_CTRL, vi_cg ? VI_CG_2ND_LEVEL_EN : 0);
 
 	val = tegra_vi_read(chan, TEGRA_VI_CFG_VI_INCR_SYNCPT_ERROR);
 	tegra_vi_write(chan, TEGRA_VI_CFG_VI_INCR_SYNCPT_ERROR, val);
