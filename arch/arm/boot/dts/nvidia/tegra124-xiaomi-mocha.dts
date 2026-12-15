@@ -132,6 +132,13 @@
 				};
 			};
 		};
+
+		msenc@544c0000 {
+			resets = <&tegra_car TEGRA124_CLK_MSENC>,
+				 <&mc TEGRA124_MC_RESET_MSENC>;
+			reset-names = "mpe", "mc";
+			status = "okay";
+		};
 	};
 
 	gpu: gpu@57000000 {
