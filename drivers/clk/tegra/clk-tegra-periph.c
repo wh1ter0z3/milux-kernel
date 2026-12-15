@@ -802,6 +802,15 @@ static struct tegra_periph_init_data gate_clks[] = {
 	GATE("ispa", "isp", 23, 0, tegra_clk_ispa, 0),
 	GATE("ispb", "isp", 3, 0, tegra_clk_ispb, 0),
 	GATE("vim2_clk", "clk_m", 11, 0, tegra_clk_vim2_clk, 0),
+	/*
+	 * Tegra124 camera MCLK gates: csus passes vi_sensor to the cam_mclk pin,
+	 * vim2_clk passes vi_sensor2 to the vimclk2 pin.  vim2_clk is bit 171
+	 * (CLK_ENB_X bit 11) there, not L bit 11, which is I2S1.
+	 */
+	GATE("csus", "vi_sensor", 92, TEGRA_PERIPH_NO_RESET, tegra_clk_csus_124,
+	     CLK_SET_RATE_PARENT),
+	GATE("vim2_clk", "vi_sensor2", 171, TEGRA_PERIPH_NO_RESET,
+	     tegra_clk_vim2_clk_124, CLK_SET_RATE_PARENT),
 	GATE("pcie", "clk_m", 70, 0, tegra_clk_pcie, 0),
 	GATE("gpu", "pll_ref", 184, 0, tegra_clk_gpu, 0),
 	GATE("pllg_ref", "pll_ref", 189, 0, tegra_clk_pll_g_ref, 0),
