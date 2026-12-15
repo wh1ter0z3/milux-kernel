@@ -16,6 +16,8 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/regulator/consumer.h>
+#include <linux/slab.h>
+#include <linux/thermal.h>
 #include <soc/tegra/fuse.h>
 
 #include "clk.h"
@@ -30,6 +32,113 @@
 static unsigned int min_millivolts;
 module_param(min_millivolts, uint, 0444);
 MODULE_PARM_DESC(min_millivolts, "CPU rail floor in mV (0: CVB table value)");
+
+/*
+ * Opt-in 2218.5 MHz step for Tegra124 SKUs that mainline maps to CPU speedo id 2 (2116.5 MHz max).
+ * NVIDIA's own Tegra K1 kernel (L4T/Android, tegra12_speedo.c) maps SKU 0x27 (Xiaomi Mi Pad 1) to its
+ * CPU speedo id 5, whose maximum is 2218.5 MHz; the stock DFLL table on that tablet runs 2218.5 MHz at
+ * 1180 mV (2116.5 MHz at 1120 mV). The generic CVB gives about 1155 mV there; the OPP is held at the
+ * stock 1180 mV instead. Thermal limits are unchanged.
+ */
+#define T124_CPU_2218_FREQ	2218500000UL
+#define T124_CPU_2218_UV	1180000
+static bool max_freq_2218;
+module_param(max_freq_2218, bool, 0444);
+MODULE_PARM_DESC(max_freq_2218, "Tegra124 speedo id 2: allow 2218.5 MHz at 1180 mV as the stock kernel (default off)");
+
+/*
+ * CPU cooling states count down from the highest OPP, so one more OPP on top would move every
+ * thermal cap that a cooling map gives as a state number one step up (the board's "1.73 GHz from
+ * 88 C" cap would become 1.84 GHz). Shift those states by one before cpufreq registers its
+ * cooling devices, so the caps stay at the same frequencies.
+ */
+static void tegra124_dfll_shift_cpu_cooling_states(struct device *dev)
+{
+	static bool done;	/* once, also if the probe is deferred and runs again */
+	struct device_node *zones, *np;
+	unsigned int fixed = 0;
+
+	if (done)
+		return;
+	done = true;
+
+	zones = of_find_node_by_path("/thermal-zones");
+	if (!zones)
+		return;
+
+	for_each_node_with_property(np, "cooling-device") {
+		struct device_node *p;
+		struct property *prop, *newprop;
+		bool ours = false, cpu = false;
+		__be32 *v;
+		int len, i;
+
+		for (p = of_get_parent(np); p; p = of_get_next_parent(p)) {
+			if (p == zones) {
+				ours = true;
+				of_node_put(p);
+				break;
+			}
+		}
+		if (!ours)
+			continue;
+
+		prop = of_find_property(np, "cooling-device", &len);
+		if (!prop || !len || len % 12)
+			continue;
+
+		/* only <phandle min max> triplets (#cooling-cells = 2 everywhere) */
+		for (i = 0; i < len / 12; i++) {
+			const __be32 *t = (const __be32 *)prop->value + 3 * i;
+			struct device_node *dn = of_find_node_by_phandle(be32_to_cpup(t));
+			u32 cells = 0;
+
+			if (!dn || of_property_read_u32(dn, "#cooling-cells", &cells) || cells != 2) {
+				of_node_put(dn);
+				cpu = false;
+				break;
+			}
+			if (of_node_is_type(dn, "cpu"))
+				cpu = true;
+			of_node_put(dn);
+		}
+		if (!cpu)
+			continue;
+
+		/* the live tree keeps the new property: not device-managed */
+		newprop = kzalloc(sizeof(*newprop), GFP_KERNEL);
+		v = kmemdup(prop->value, len, GFP_KERNEL);
+		if (!newprop || !v) {
+			kfree(newprop);
+			kfree(v);
+			of_node_put(np);
+			break;
+		}
+		for (i = 0; i < len / 12; i++) {
+			struct device_node *dn = of_find_node_by_phandle(be32_to_cpu(v[3 * i]));
+			unsigned int k;
+
+			if (dn && of_node_is_type(dn, "cpu")) {
+				for (k = 1; k <= 2; k++)
+					if (be32_to_cpu(v[3 * i + k]) != THERMAL_NO_LIMIT)
+						v[3 * i + k] = cpu_to_be32(be32_to_cpu(v[3 * i + k]) + 1);
+			}
+			of_node_put(dn);
+		}
+		newprop->name = prop->name;
+		newprop->value = v;
+		newprop->length = len;
+		if (!of_update_property(np, newprop)) {
+			fixed++;
+		} else {
+			kfree(v);
+			kfree(newprop);
+		}
+	}
+
+	of_node_put(zones);
+	dev_info(dev, "max_freq_2218: %u CPU cooling maps shifted by one state\n", fixed);
+}
 
 struct dfll_fcpu_data {
 	const unsigned long *cpu_max_freq_table;
@@ -751,18 +860,38 @@ static int tegra124_dfll_fcpu_probe(struct platform_device *pdev)
 	soc->max_freq = fcpu_data->cpu_max_freq_table[speedo_id];
 
 	cvb_tables = fcpu_data->cpu_cvb_tables;
-	if (min_millivolts >= 700) {
+	if (min_millivolts >= 700 ||
+	    (max_freq_2218 && fcpu_data == &tegra124_dfll_fcpu_data && speedo_id == 2)) {
 		struct cvb_table *t;
-		unsigned int i;
+		unsigned int i, j;
 
 		t = devm_kmemdup(&pdev->dev, cvb_tables,
 				 fcpu_data->cpu_cvb_tables_size * sizeof(*t), GFP_KERNEL);
 		if (!t)
 			return -ENOMEM;
-		for (i = 0; i < fcpu_data->cpu_cvb_tables_size; i++)
-			t[i].min_millivolts = min_millivolts;
+		if (min_millivolts >= 700) {
+			for (i = 0; i < fcpu_data->cpu_cvb_tables_size; i++)
+				t[i].min_millivolts = min_millivolts;
+			dev_info(&pdev->dev, "CPU rail floor %u mV\n", min_millivolts);
+		}
+		if (max_freq_2218 && fcpu_data == &tegra124_dfll_fcpu_data && speedo_id == 2) {
+			for (i = 0; i < fcpu_data->cpu_cvb_tables_size; i++) {
+				for (j = 0; j < MAX_DVFS_FREQS && t[i].entries[j].freq; j++) {
+					struct cvb_coefficients *c = &t[i].entries[j].coefficients;
+
+					if (t[i].entries[j].freq != T124_CPU_2218_FREQ)
+						continue;
+					c->c0 = T124_CPU_2218_UV / (1000000 / t[i].voltage_scale);
+					c->c1 = 0;
+					c->c2 = 0;
+				}
+			}
+			soc->max_freq = T124_CPU_2218_FREQ;
+			tegra124_dfll_shift_cpu_cooling_states(&pdev->dev);
+			dev_info(&pdev->dev, "max_freq_2218: CPU up to 2218.5 MHz at %u mV\n",
+				 T124_CPU_2218_UV / 1000);
+		}
 		cvb_tables = t;
-		dev_info(&pdev->dev, "CPU rail floor %u mV\n", min_millivolts);
 	}
 
 	soc->cvb = tegra_cvb_add_opp_table(soc->dev, cvb_tables,
