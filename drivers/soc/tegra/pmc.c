@@ -5384,12 +5384,15 @@ void tegra_pmc_enter_suspend_mode(enum tegra_suspend_mode mode)
 #define  PMC_TSC_MULT_FREQ_STS		BIT(16)
 
 /*
- * wake16 Tegra RTC, wake18 PMU interrupt = Palmas, wake51 power key PQ0 (active low). The vendor
- * kernel takes the wake level from the interrupt trigger type (tegra_pm_irq_set_wake_type()):
- * the RTC and the PMU interrupt are level-high at the GIC, so both wake on a high level.
+ * wake16 Tegra RTC (high), wake18 PMU interrupt = Palmas INT on the PWR_INT_N pad, wake51 power
+ * key PQ0 (low). The wake levels apply to the pads: the stock kernel enters LP0 with WAKE_LEVEL
+ * 0x000100c0 / WAKE2_LEVEL 0x04000f80, i.e. wake16 high, wake18 LOW, wake51 low, together with
+ * PMC_CNTRL INTR_POLARITY set and the Palmas INT output active-low (POLARITY_CTRL 0x01). The
+ * mocha DT now sets up the same polarity (nvidia,invert-interrupt in the PMC node,
+ * ti,irq-externally-inverted on the PMIC), so wake18 is level-low as on stock.
  */
 #define TEGRA124_LP0_WAKE_MASK		(BIT_ULL(16) | BIT_ULL(18) | BIT_ULL(51))
-#define TEGRA124_LP0_WAKE_LEVEL		(BIT_ULL(16) | BIT_ULL(18))
+#define TEGRA124_LP0_WAKE_LEVEL		BIT_ULL(16)
 
 /*
  * LP0 debug: 0 the bootloader warm boot code in place, 1 a kernel copy of it (as the vendor
@@ -5404,17 +5407,22 @@ static u32 tegra_pmc_lp0_wb_phys;
  *  bit 0: no IO deep power down at all
  *  bit 1: leave the USB pads (IO_DPD bits 9-12) out of deep power down
  *  bit 2: vendor core power timers (COREPWRGOOD 0x157e, COREPWROFF 10) instead of 0x207e/0x42
- *  bit 3: tristate the system clock request (clear SYSCLK_OE) for the LP0 transition
- *  bit 4: clear PMC_SCRATCH43 (vendor: SE context pointer for the warm boot; holds junk here)
+ *  bit 3: (r158: clear SYSCLK_OE) ignored since r159: the stock kernel keeps SYSCLK_OE and
+ *         PWRREQ_OE set into LP0, so the system clock request always stays driven
+ *  bit 4: clear PMC_SCRATCH43 (vendor: physical address of the SE context saved on every
+ *         suspend by tegra-se; mainline has no Tegra124 SE driver, so it holds the bootloader's
+ *         0x03afdfxx, which is not an address)
+ *  bit 5: stock CPU power timers for LP0 (CPUPWRGOOD 0x1770, CPUPWROFF 0xe10, as read at the
+ *         stock LP0 entry) instead of mainline's 32 kHz values (500/300 us = 17/10)
  */
 #define LP0_PMC_NO_DPD		BIT(0)
 #define LP0_PMC_USB_NO_DPD	BIT(1)
 #define LP0_PMC_VENDOR_TIMERS	BIT(2)
-#define LP0_PMC_NO_SYSCLK_OE	BIT(3)
 #define LP0_PMC_CLEAR_SCRATCH43	BIT(4)
+#define LP0_PMC_STOCK_CPU_TIMERS	BIT(5)
 #define PMC_SCRATCH43		0x22c
 static unsigned int tegra_pm_lp0_pmc;
-static u32 tegra_pmc_lp0_saved[4];
+static u32 tegra_pmc_lp0_saved[5];
 
 static bool tegra_pm_lp0;
 static bool tegra_pmc_lp0_wb_ok;
@@ -5603,14 +5611,22 @@ void tegra_pmc_lp0_prepare(u32 resume)
 	tegra_pmc_lp0_saved[0] = tegra_pmc_readl(pmc, PMC_COREPWRGOOD_TIMER);
 	tegra_pmc_lp0_saved[1] = tegra_pmc_readl(pmc, PMC_COREPWROFF_TIMER);
 	tegra_pmc_lp0_saved[2] = tegra_pmc_readl(pmc, PMC_SCRATCH43);
+	tegra_pmc_lp0_saved[3] = tegra_pmc_readl(pmc, PMC_CPUPWRGOOD_TIMER);
+	tegra_pmc_lp0_saved[4] = tegra_pmc_readl(pmc, PMC_CPUPWROFF_TIMER);
 	if (tegra_pm_lp0_pmc & LP0_PMC_VENDOR_TIMERS) {
 		tegra_pmc_writel(pmc, 0x157e, PMC_COREPWRGOOD_TIMER);
 		tegra_pmc_writel(pmc, 10, PMC_COREPWROFF_TIMER);
 	}
+	if (tegra_pm_lp0_pmc & LP0_PMC_STOCK_CPU_TIMERS) {
+		tegra_pmc_writel(pmc, 0x1770, PMC_CPUPWRGOOD_TIMER);
+		tegra_pmc_writel(pmc, 0xe10, PMC_CPUPWROFF_TIMER);
+	}
 	if (tegra_pm_lp0_pmc & LP0_PMC_CLEAR_SCRATCH43)
 		tegra_pmc_32k_writel(0, PMC_SCRATCH43);
-	pr_info("LP0: lp0_pmc %#x: COREPWRGOOD %#x COREPWROFF %#x SCRATCH43 %#x\n", tegra_pm_lp0_pmc,
+	pr_info("LP0: lp0_pmc %#x: COREPWRGOOD %#x COREPWROFF %#x CPUPWRGOOD %#x CPUPWROFF %#x SCRATCH43 %#x\n",
+		tegra_pm_lp0_pmc,
 		tegra_pmc_readl(pmc, PMC_COREPWRGOOD_TIMER), tegra_pmc_readl(pmc, PMC_COREPWROFF_TIMER),
+		tegra_pmc_readl(pmc, PMC_CPUPWRGOOD_TIMER), tegra_pmc_readl(pmc, PMC_CPUPWROFF_TIMER),
 		tegra_pmc_readl(pmc, PMC_SCRATCH43));
 
 	/* warm boot flag, warm boot code, resume address */
@@ -5625,9 +5641,7 @@ void tegra_pmc_lp0_prepare(u32 resume)
 	 * assigned to NSLEEP, so LP0 turns those off and nothing else, as on the vendor kernel.
 	 */
 	value = tegra_pmc_readl(pmc, PMC_CNTRL);
-	value |= PMC_CNTRL_SIDE_EFFECT_LP0 | PMC_CNTRL_CPU_PWRREQ_OE;
-	if (tegra_pm_lp0_pmc & LP0_PMC_NO_SYSCLK_OE)
-		value &= ~PMC_CNTRL_SYSCLK_OE;
+	value |= PMC_CNTRL_SIDE_EFFECT_LP0 | PMC_CNTRL_CPU_PWRREQ_OE | PMC_CNTRL_SYSCLK_OE;
 	tegra_pmc_32k_writel(value, PMC_CNTRL);
 }
 
@@ -5652,6 +5666,8 @@ void tegra_pmc_lp0_finish(bool entered)
 
 	tegra_pmc_writel(pmc, tegra_pmc_lp0_saved[0], PMC_COREPWRGOOD_TIMER);
 	tegra_pmc_writel(pmc, tegra_pmc_lp0_saved[1], PMC_COREPWROFF_TIMER);
+	tegra_pmc_writel(pmc, tegra_pmc_lp0_saved[3], PMC_CPUPWRGOOD_TIMER);
+	tegra_pmc_writel(pmc, tegra_pmc_lp0_saved[4], PMC_CPUPWROFF_TIMER);
 	if (tegra_pm_lp0_pmc & LP0_PMC_CLEAR_SCRATCH43)
 		tegra_pmc_32k_writel(tegra_pmc_lp0_saved[2], PMC_SCRATCH43);
 
@@ -5773,7 +5789,7 @@ early_initcall(tegra_pmc_early_init);
 module_param_named(lp0, tegra_pm_lp0, bool, 0644);
 module_param_named(lp0_wb, tegra_pm_lp0_wb, int, 0644);
 module_param_named(lp0_pmc, tegra_pm_lp0_pmc, uint, 0644);
-MODULE_PARM_DESC(lp0_pmc, "Mi Pad LP0 debug (PMC): bit0 no IO DPD, bit1 USB pads out of DPD, bit2 vendor core timers, bit3 no SYSCLK_OE, bit4 clear SCRATCH43");
+MODULE_PARM_DESC(lp0_pmc, "Mi Pad LP0 debug (PMC): bit0 no IO DPD, bit1 USB pads out of DPD, bit2 vendor core timers, bit3 ignored (was: no SYSCLK_OE), bit4 clear SCRATCH43, bit5 stock CPU timers");
 MODULE_PARM_DESC(lp0_wb, "LP0 warm boot code: 0 bootloader copy, 1 kernel copy, 2 mocha-wb0-debug.bin");
 MODULE_PARM_DESC(lp0, "Mi Pad: system suspend in LP0 (SoC off) instead of LP1 (experimental)");
 #endif
