@@ -836,6 +836,8 @@ static int tegra_vde_decode_begin(struct tegra_vde *vde,
 
 	macroblocks_nb = ctx->pic_width_in_mbs * ctx->pic_height_in_mbs;
 
+	tegra_vde_clk_scale_begin(vde);
+
 	err = tegra_vde_setup_hw_context(vde, ctx, dpb_frames,
 					 bitstream_data_addr,
 					 bitstream_data_size,
@@ -904,6 +906,7 @@ int tegra_vde_decode_end(struct tegra_vde *vde)
 		ret = 0;
 	}
 
+	tegra_vde_clk_scale_end(vde, ret);
 	tegra_vde_decode_abort(vde);
 
 	return ret;

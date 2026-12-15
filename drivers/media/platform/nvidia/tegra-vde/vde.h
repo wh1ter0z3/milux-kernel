@@ -149,7 +149,22 @@ struct tegra_vde {
 	struct mutex v4l2_lock;
 	struct workqueue_struct *wq;
 	struct tegra_video_frame frames[V4L2_H264_NUM_DPB_ENTRIES + 1];
+
+	/* clock scaling (clk_scale), all under the hardware lock */
+	unsigned long scale_max;	/* rate at probe (assigned-clock-rates) */
+	unsigned long scale_rate;	/* current rate */
+	unsigned long scale_steps[4];	/* rates below the maximum, ascending */
+	unsigned int scale_nsteps;
+	bool scale_active;		/* a stream is being decoded */
+	ktime_t scale_start;		/* start of the current frame */
+	ktime_t scale_last_end;		/* end of the previous frame */
+	ktime_t scale_win_start;	/* start of the measuring window */
+	u64 scale_busy_ns;		/* decode time within the window */
 };
+
+void tegra_vde_clk_scale_init(struct tegra_vde *vde);
+void tegra_vde_clk_scale_begin(struct tegra_vde *vde);
+void tegra_vde_clk_scale_end(struct tegra_vde *vde, int err);
 
 int tegra_vde_alloc_bo(struct tegra_vde *vde,
 		       struct tegra_vde_bo **ret_bo,

@@ -15,6 +15,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm_opp.h>
 #include <linux/pm_runtime.h>
 #include <linux/reset.h>
 #include <linux/slab.h>
@@ -179,6 +180,137 @@ static __maybe_unused int tegra_vde_runtime_suspend(struct device *dev)
 	reset_control_release(vde->rst_mc);
 
 	return 0;
+}
+
+/*
+ * Clock scaling (opt-in, tegra_vde.clk_scale=1).
+ *
+ * The VDE runs at its boot rate (assigned-clock-rates, 408 MHz on the Mi Pad), which in
+ * the core DVFS table needs 1050 mV while decoding. The stock Android stack decodes
+ * 1080p30 H.264 and VP8 at 120 MHz ("VDE LowCorner Freq"), bursting to its maximum only
+ * at stream start; this VDE decodes 1080p High at about 110 fps at 408 MHz, so 30 fps
+ * needs roughly a third of it.
+ *
+ * Busy-time governor: the first frame after an idle gap (> 1 s) or after a failed frame
+ * runs at the full rate. Then, every window of at least 250 ms, the decode time in the
+ * window gives the load at the current rate; the next rate is the lowest step that keeps
+ * the load at or below clk_scale_target percent, the full rate as soon as the load is
+ * above 90 %. Steps are the clock rates nearest below the VDE's core voltage levels
+ * (120, 216, 276 MHz: 800, 850, 900 mV) plus the full rate; the rate is set through the
+ * OPP table, so the core voltage vote follows. clk_scale_min_hz sets a floor.
+ */
+static bool clk_scale;
+module_param(clk_scale, bool, 0644);
+MODULE_PARM_DESC(clk_scale, "scale the VDE clock with the decode load (default off: fixed boot rate)");
+
+static uint clk_scale_target = 70;
+module_param(clk_scale_target, uint, 0644);
+MODULE_PARM_DESC(clk_scale_target, "clock scaling: target load in percent (default 70)");
+
+static uint clk_scale_min_hz;
+module_param(clk_scale_min_hz, uint, 0644);
+MODULE_PARM_DESC(clk_scale_min_hz, "clock scaling: lowest rate in Hz (default 0 = lowest step, about 120 MHz)");
+
+#define TEGRA_VDE_SCALE_WINDOW_NS	(250 * NSEC_PER_MSEC)
+#define TEGRA_VDE_SCALE_IDLE_MS		1000
+
+void tegra_vde_clk_scale_init(struct tegra_vde *vde)
+{
+	static const unsigned long levels[] = { 120000000, 216000000, 276000000 };
+	unsigned int i;
+	long r;
+
+	vde->scale_max = clk_get_rate(vde->clk);
+	vde->scale_rate = vde->scale_max;
+	vde->scale_nsteps = 0;
+
+	for (i = 0; i < ARRAY_SIZE(levels); i++) {
+		r = clk_round_rate(vde->clk, levels[i]);
+		if (r <= 0 || r > levels[i] || r >= vde->scale_max)
+			continue;
+		if (vde->scale_nsteps &&
+		    vde->scale_steps[vde->scale_nsteps - 1] == r)
+			continue;
+		vde->scale_steps[vde->scale_nsteps++] = r;
+	}
+}
+
+static void tegra_vde_clk_scale_set(struct tegra_vde *vde, unsigned long rate)
+{
+	int err;
+
+	if (rate == vde->scale_rate)
+		return;
+
+	if (dev_pm_opp_get_opp_count(vde->dev) > 0)
+		err = dev_pm_opp_set_rate(vde->dev, rate);
+	else
+		err = clk_set_rate(vde->clk, rate);
+	if (err) {
+		dev_warn_ratelimited(vde->dev, "clock %lu Hz: %d\n", rate, err);
+		return;
+	}
+
+	dev_dbg(vde->dev, "clock %lu -> %lu Hz\n", vde->scale_rate, rate);
+	vde->scale_rate = rate;
+}
+
+/* before a frame is started: the hardware lock is held and the VDE is powered */
+void tegra_vde_clk_scale_begin(struct tegra_vde *vde)
+{
+	ktime_t now = ktime_get();
+	unsigned long rate = vde->scale_max;
+
+	if (!READ_ONCE(clk_scale) || !vde->scale_nsteps) {
+		vde->scale_active = false;
+		tegra_vde_clk_scale_set(vde, rate);
+		return;
+	}
+
+	if (!vde->scale_active ||
+	    ktime_ms_delta(now, vde->scale_last_end) > TEGRA_VDE_SCALE_IDLE_MS) {
+		/* stream (re)start: full rate, new window */
+		vde->scale_active = true;
+		vde->scale_win_start = now;
+		vde->scale_busy_ns = 0;
+	} else {
+		s64 win = ktime_to_ns(ktime_sub(now, vde->scale_win_start));
+
+		rate = vde->scale_rate;
+		if (win >= TEGRA_VDE_SCALE_WINDOW_NS) {
+			u64 load = div64_u64(vde->scale_busy_ns * 100, win);
+			u64 need = div64_u64((u64)vde->scale_rate * load,
+					     max(clk_scale_target, 10U));
+			unsigned int i;
+
+			rate = vde->scale_max;
+			if (load <= 90) {
+				for (i = 0; i < vde->scale_nsteps; i++) {
+					if (vde->scale_steps[i] >= need &&
+					    vde->scale_steps[i] >= clk_scale_min_hz) {
+						rate = vde->scale_steps[i];
+						break;
+					}
+				}
+			}
+			vde->scale_win_start = now;
+			vde->scale_busy_ns = 0;
+		}
+	}
+
+	tegra_vde_clk_scale_set(vde, rate);
+	vde->scale_start = ktime_get();
+}
+
+/* after the frame completed (@err = 0) or failed */
+void tegra_vde_clk_scale_end(struct tegra_vde *vde, int err)
+{
+	ktime_t now = ktime_get();
+
+	vde->scale_busy_ns += ktime_to_ns(ktime_sub(now, vde->scale_start));
+	vde->scale_last_end = now;
+	if (err)
+		vde->scale_active = false;	/* next frame at the full rate */
 }
 
 static __maybe_unused int tegra_vde_runtime_resume(struct device *dev)
@@ -406,6 +538,7 @@ static int tegra_vde_probe(struct platform_device *pdev)
 	mutex_init(&vde->map_lock);
 	sema_init(&vde->lock, 1);
 	init_completion(&vde->decode_completion);
+	tegra_vde_clk_scale_init(vde);
 
 	err = tegra_vde_iommu_init(vde);
 	if (err) {

@@ -274,6 +274,8 @@ int tegra_vde_mpeg2_decode_run(struct tegra_ctx *ctx)
 	if (err)
 		goto put_runtime_pm;
 
+	tegra_vde_clk_scale_begin(vde);
+
 	err = tegra_mpeg2_setup(ctx, bitstream->dma_addr[0], bs_size);
 	if (err)
 		goto put_runtime_pm;
