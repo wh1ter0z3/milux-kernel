@@ -600,7 +600,7 @@ static int ov5693_mode_configure(struct ov5693_device *ov5693)
 	const struct ov5693_mode *mode = &ov5693->mode;
 	unsigned int xr = mode->binning_x ? 2 : 1;
 	unsigned int yr = mode->binning_y ? 2 : 1;
-	unsigned int off_x, off_y;
+	unsigned int off_x, off_y, x_start, x_end, w;
 	int ret = 0;
 
 	/*
@@ -613,9 +613,38 @@ static int ov5693_mode_configure(struct ov5693_device *ov5693)
 	off_x = min_t(unsigned int, OV5693_ISP_MARGIN, mode->crop.left / xr) & ~1U;
 	off_y = min_t(unsigned int, OV5693_ISP_MARGIN, mode->crop.top / yr) & ~1U;
 
+	/*
+	 * The horizontal array window must be a multiple of 8 pixels wide: with
+	 * a width of 4 (mod 8) the sensor emits broken lines at full resolution
+	 * (each output row shifted 8 pixels against the previous pair). A raw
+	 * capture hides it (the VI restarts every line at the CSI line start),
+	 * an inline ISP shows a sheared picture. Verified on the stock camera
+	 * stack of a Xiaomi Mi Pad 1 by rewriting the window while streaming
+	 * 2592x1944: widths 2596, 2604, 2612 shear, 2598..2624 in steps that are
+	 * not 4 (mod 8) are clean; the vendor modes always use a multiple of 8.
+	 * Widen the window to the right, or move its start left (and the ISP
+	 * offset with it) where the array ends.
+	 */
+	x_start = mode->crop.left - off_x * xr;
+	x_end = min_t(unsigned int, mode->crop.left + mode->crop.width - 1 +
+		      OV5693_ISP_MARGIN * xr, OV5693_NATIVE_WIDTH - 1);
+	w = min_t(unsigned int, round_up(x_end - x_start + 1, 8),
+		  OV5693_NATIVE_WIDTH);
+	if (x_start + w > OV5693_NATIVE_WIDTH) {
+		unsigned int d = round_up(x_start + w - OV5693_NATIVE_WIDTH,
+					  2 * xr);
+
+		if (d <= x_start) {
+			x_start -= d;
+			off_x += d / xr;
+		} else {
+			w = OV5693_NATIVE_WIDTH - x_start;
+		}
+	}
+	x_end = x_start + w - 1;
+
 	/* Crop Start X */
-	cci_write(ov5693->regmap, OV5693_CROP_START_X_REG,
-		  mode->crop.left - off_x * xr, &ret);
+	cci_write(ov5693->regmap, OV5693_CROP_START_X_REG, x_start, &ret);
 
 	/* Offset X */
 	cci_write(ov5693->regmap, OV5693_OFFSET_START_X_REG, off_x, &ret);
@@ -625,9 +654,7 @@ static int ov5693_mode_configure(struct ov5693_device *ov5693)
 		  &ret);
 
 	/* Crop End X */
-	cci_write(ov5693->regmap, OV5693_CROP_END_X_REG,
-		  min_t(unsigned int, mode->crop.left + mode->crop.width - 1 +
-		      OV5693_ISP_MARGIN * xr, OV5693_NATIVE_WIDTH - 1), &ret);
+	cci_write(ov5693->regmap, OV5693_CROP_END_X_REG, x_end, &ret);
 
 	/* Horizontal Total Size */
 	cci_write(ov5693->regmap, OV5693_TIMING_HTS_REG, ov5693->ppl,
