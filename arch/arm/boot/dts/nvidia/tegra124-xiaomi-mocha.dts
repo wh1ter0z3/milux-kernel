@@ -1361,6 +1361,8 @@
 			compatible = "ti,tps65913", "ti,palmas";
 			reg = <0x58>;
 			interrupts = <GIC_SPI 86 IRQ_TYPE_LEVEL_HIGH>;
+			/* INT active low; the PMC inverts it (nvidia,invert-interrupt), as stock */
+			ti,irq-externally-inverted;
 
 			#interrupt-cells = <2>;
 			interrupt-controller;
@@ -1650,6 +1652,13 @@
 		nvidia,core-pwr-off-time = <2000>;
 		nvidia,core-power-req-active-high;
 		nvidia,sys-clock-req-active-high;
+		/*
+		 * The Palmas INT line (PWR_INT_N, pulled up) is active low and the PMC
+		 * inverts it for the GIC, as on the stock kernel (PMC_CNTRL bit 17 set,
+		 * Palmas POLARITY_CTRL 0x01). The LP0 wake for the PMU interrupt
+		 * (wake18) is then level-low, as stock.
+		 */
+		nvidia,invert-interrupt;
 		core-supply = <&vdd_core>;
 
 		/* Clear DEV_ON bit in DEV_CTRL register of TPS65913 PMIC */
