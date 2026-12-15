@@ -21,6 +21,7 @@
  * each record: type, width, height, word count, words.
  */
 #include <linux/clk.h>
+#include <linux/clk-provider.h>
 #include <linux/delay.h>
 #include <linux/dma-fence.h>
 #include <linux/dma-mapping.h>
@@ -115,6 +116,23 @@ module_param(isp_pitch, bool, 0644);
 MODULE_PARM_DESC(isp_pitch,
 		 "Tegra124 ISP: pitch-linear YU12 output (experimental; default block-linear)");
 
+static bool isp_trace;
+module_param(isp_trace, bool, 0644);
+MODULE_PARM_DESC(isp_trace,
+		 "Tegra124 ISP: log every bring-up step (KERN_NOTICE, for pstore/ramoops after a hang)");
+
+/*
+ * Progress markers. They go out at KERN_NOTICE so that, with the console
+ * log level raised (dmesg -n 8), the ramoops console records each one
+ * synchronously before the next step touches the hardware.
+ */
+#define isp_step(isp, fmt, ...)						\
+	do {								\
+		if (isp_trace && !(isp)->quiet)			\
+			dev_notice((isp)->dev, "step: " fmt "\n",	\
+				   ##__VA_ARGS__);			\
+	} while (0)
+
 static uint isp_wb_r, isp_wb_b;
 module_param(isp_wb_r, uint, 0644);
 MODULE_PARM_DESC(isp_wb_r, "Tegra124 ISP: red gain, 4.12 (0 = keep)");
@@ -167,11 +185,45 @@ struct tegra_isp {
 
 	/* planes of the job being built */
 	dma_addr_t plane[3];
+
+	/* frames of this session; markers for the first ones only */
+	unsigned int frames;
+	bool quiet;
 };
 
 static void isp_writel(struct tegra_isp *isp, u32 value, unsigned int offset)
 {
 	writel(value, isp->regs + offset);
+}
+
+/*
+ * An access to a Tegra124 engine that is power gated, unclocked or held in
+ * reset never completes and stalls the CPU on the bus: the whole SoC hangs
+ * until the watchdog fires. Before the ISP is touched outside its own PM
+ * callbacks, or work is queued for it, make sure that it can answer.
+ */
+static int isp_hw_check(struct tegra_isp *isp, const char *what)
+{
+	int rst;
+
+	if (!pm_runtime_active(isp->dev)) {
+		dev_err(isp->dev, "%s: ISP not runtime active\n", what);
+		return -EIO;
+	}
+
+	if (!__clk_is_enabled(isp->clk)) {
+		dev_err(isp->dev, "%s: ISP clock off\n", what);
+		return -EIO;
+	}
+
+	/* the Tegra CAR has no reset status op (-ENOTSUPP): only "asserted" counts */
+	rst = reset_control_status(isp->rst);
+	if (rst > 0) {
+		dev_err(isp->dev, "%s: ISP held in reset\n", what);
+		return -EIO;
+	}
+
+	return 0;
 }
 
 void tegra124_isp_layout(unsigned int width, unsigned int height,
@@ -481,6 +533,13 @@ static int isp_run(struct tegra_isp *isp, const struct tegra_isp_vi_shot *shot,
 	if (isp->broken)
 		return -EIO;
 
+	/* a job for an ISP that can't answer would only stall the channel */
+	err = isp_hw_check(isp, what);
+	if (err) {
+		isp->broken = true;
+		return err;
+	}
+
 	/*
 	 * host1x_init_job() clears job->bo.vaddr, so it has to come before the
 	 * command buffer is allocated: the other way round the buffer leaks and
@@ -500,6 +559,10 @@ static int isp_run(struct tegra_isp *isp, const struct tegra_isp_vi_shot *shot,
 	memcpy(job->bo.vaddr, isp->cmd, isp->n * sizeof(u32));
 	job->num_words = isp->n;
 	job->num_incrs = isp->incrs;
+
+	isp_step(isp, "%s: submit %u words, %u incrs, sync point %u at %u",
+		 what, isp->n, isp->incrs, isp->sp->id,
+		 host1x_syncpt_read(isp->sp));
 
 	fence = host1x_channel_submit(isp->chan, job, NULL);
 	if (!fence) {
@@ -536,6 +599,8 @@ static int isp_run(struct tegra_isp *isp, const struct tegra_isp_vi_shot *shot,
 		/* the configuration is gone: the session must be reopened */
 		isp->broken = true;
 		err = ret < 0 ? ret : -ETIMEDOUT;
+	} else {
+		isp_step(isp, "%s: done", what);
 	}
 
 	dma_fence_put(fence);
@@ -667,7 +732,10 @@ int tegra124_isp_open(struct tegra_isp *isp, unsigned int width,
 	isp->width = width;
 	isp->height = height;
 	isp->broken = false;
+	isp->frames = 0;
+	isp->quiet = false;
 
+	isp_step(isp, "open %ux%u: firmware %s", width, height, isp_firmware);
 	err = request_firmware(&isp->fw, isp_firmware, isp->dev);
 	if (err) {
 		dev_err(isp->dev, "no configuration %s: %d\n", isp_firmware, err);
@@ -692,6 +760,9 @@ int tegra124_isp_open(struct tegra_isp *isp, unsigned int width,
 	if (!isp->cmd || !isp->work || !isp->stats || !isp->warm)
 		goto free;
 
+	isp_step(isp, "open: %u records, buffers work %pad stats %pad warm %pad",
+		 isp->nrecs, &isp->work_dma, &isp->stats_dma, &isp->warm_dma);
+
 	/* grate API, not the tegra-video compat macro */
 	isp->sp = (host1x_syncpt_request)(isp->host);
 	if (IS_ERR_OR_NULL(isp->sp)) {
@@ -708,15 +779,28 @@ int tegra124_isp_open(struct tegra_isp *isp, unsigned int width,
 		goto free;
 	}
 
+	isp_step(isp, "open: sync point %u, channel %u; powering up",
+		 isp->sp->id, isp->chan->id);
+
 	err = pm_runtime_resume_and_get(isp->dev);
-	if (err < 0)
+	if (err < 0) {
+		dev_err(isp->dev, "power up failed: %d\n", err);
 		goto free;
+	}
+
+	isp_step(isp, "open: powered, clock %lu Hz", clk_get_rate(isp->clk));
+
+	err = isp_hw_check(isp, "open");
+	if (err)
+		goto put;
 
 	if (isp->icc)
 		icc_set_bw(isp->icc, 0, MBps_to_icc(width * height * 3 / 2 *
 						    30 / 1000000 * 2 + 50));
 
+	isp_step(isp, "open: PIO 0x0fc");
 	isp_writel(isp, 0x20, ISP_PIO_0FC);
+	isp_step(isp, "open: PIO done, opening records");
 
 	for (i = 0; i < isp->nrecs; i++) {
 		if (isp->recs[i].type != ISP_REC_OPEN)
@@ -759,6 +843,7 @@ int tegra124_isp_open(struct tegra_isp *isp, unsigned int width,
 	isp->open = true;
 	mutex_unlock(&isp->lock);
 
+	isp_step(isp, "open: done");
 	dev_dbg(isp->dev, "session %ux%u open, sync point %u\n", width, height,
 		isp->sp->id);
 
@@ -799,6 +884,7 @@ int tegra124_isp_warmup(struct tegra_isp *isp,
 		switch (r->type) {
 		case ISP_REC_WARMUP:
 		case ISP_REC_PLAIN:
+			isp_step(isp, "warm-up: record %u type %u", i, r->type);
 			err = isp_run_record(isp, r, shot);
 			break;
 		case ISP_REC_REAL:
@@ -817,8 +903,13 @@ int tegra124_isp_warmup(struct tegra_isp *isp,
 		real = fallback;
 	}
 
+	if (!err && real)
+		isp_step(isp, "working configuration %ux%u", real->width,
+			 real->height);
 	if (!err)
 		err = real ? isp_run_record(isp, real, NULL) : -EINVAL;
+	if (!err)
+		isp_step(isp, "warm-up: done");
 
 unlock:
 	mutex_unlock(&isp->lock);
@@ -872,8 +963,12 @@ int tegra124_isp_frame(struct tegra_isp *isp, dma_addr_t addr,
 		err = isp_emit_loaded(isp);
 	if (!err && !shot->mmio_shot)
 		err = isp_emit_vi_shot(isp, shot);
-	if (!err)
+	if (!err) {
+		isp_step(isp, "frame %u", isp->frames);
 		err = isp_run(isp, shot, ISP_FRAME_TIMEOUT_MS, "frame");
+		/* markers for the first frames only */
+		isp->quiet = ++isp->frames >= 3;
+	}
 
 unlock:
 	mutex_unlock(&isp->lock);
@@ -889,6 +984,9 @@ void tegra124_isp_close(struct tegra_isp *isp)
 	mutex_lock(&isp->lock);
 
 	if (isp->open) {
+		isp->quiet = false;
+		isp_step(isp, "close after %u frames%s", isp->frames,
+			 isp->broken ? " (broken)" : "");
 		if (isp->icc)
 			icc_set_bw(isp->icc, 0, 0);
 		pm_runtime_put_sync(isp->dev);
