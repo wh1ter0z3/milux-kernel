@@ -51,6 +51,7 @@ enum {
 	ISP_REC_PLAIN,		/* plain job between the warm-ups */
 	ISP_REC_REAL,		/* working configuration for a frame size */
 	ISP_REC_CAL,		/* sent in front of every frame */
+	ISP_REC_STEADY,		/* diagnostics: steady-state config after the working one */
 };
 
 #define ISP_CLASS_A		0x32
@@ -213,6 +214,29 @@ MODULE_PARM_DESC(isp_pipeline, "Tegra124 ISP: frame jobs in flight, 1 or 2 (defa
 static uint isp_clk_src = 1;
 module_param(isp_clk_src, uint, 0644);
 MODULE_PARM_DESC(isp_clk_src, "Tegra124 ISP: clock source, 0 PLL_P (isp_clk_hz), 1 PLL_C4 600 MHz (default; falls back to 0)");
+
+/*
+ * Which event of a queued frame releases the next frame job: 5 STATS_DONE
+ * (as the stock camera's tick), 4 OP_DONE (output written).
+ */
+static uint isp_chain_cond = 5;
+module_param(isp_chain_cond, uint, 0644);
+MODULE_PARM_DESC(isp_chain_cond, "Tegra124 ISP: event that releases the next queued frame, 4 OP_DONE or 5 STATS_DONE (default)");
+
+/*
+ * Diagnostics for the frame size work: isp_formula uses the size-independent
+ * working configuration (recorded with width 0, geometry by formula) even when
+ * the container has one recorded for the size; isp_steady sends the
+ * container's steady-state records (type 5, the stock 3A updates) after the
+ * working configuration.
+ */
+static bool isp_formula;
+module_param(isp_formula, bool, 0644);
+MODULE_PARM_DESC(isp_formula, "Tegra124 ISP: ignore recorded working configurations, use the size-independent one (diagnostics)");
+
+static bool isp_steady;
+module_param(isp_steady, bool, 0644);
+MODULE_PARM_DESC(isp_steady, "Tegra124 ISP: send the container's steady-state records after the working configuration (diagnostics)");
 
 static uint isp_ispintf = 3;
 module_param(isp_ispintf, uint, 0644);
@@ -404,7 +428,7 @@ static int isp_parse_fw(struct tegra_isp *isp)
 		left -= 4;
 
 		if (r->nwords > left || r->nwords > ISP_CMD_WORDS / 2 ||
-		    r->type < ISP_REC_OPEN || r->type > ISP_REC_CAL)
+		    r->type < ISP_REC_OPEN || r->type > ISP_REC_STEADY)
 			return -EINVAL;
 
 		r->words = p;
@@ -1262,7 +1286,8 @@ int tegra124_isp_warmup(struct tegra_isp *isp,
 			err = isp_run_record(isp, r, shot);
 			break;
 		case ISP_REC_REAL:
-			if (r->width == isp->width && r->height == isp->height)
+			if (r->width == isp->width && r->height == isp->height &&
+			    !isp_formula)
 				real = r;
 			else if (!r->width && !fallback)
 				fallback = r;
@@ -1282,6 +1307,9 @@ int tegra124_isp_warmup(struct tegra_isp *isp,
 			 real->height);
 	if (!err)
 		err = real ? isp_run_record(isp, real, NULL) : -EINVAL;
+	for (i = 0; !err && isp_steady && i < isp->nrecs; i++)
+		if (isp->recs[i].type == ISP_REC_STEADY)
+			err = isp_run_record(isp, &isp->recs[i], NULL);
 	if (!err)
 		isp_step(isp, "warm-up: done");
 
@@ -1331,9 +1359,15 @@ static int isp_build_frame(struct tegra_isp *isp, dma_addr_t addr,
 			OP_INCR(ISP_OUT_U, 3), isp->plane[1], 0, lay.stride_uv,
 			OP_INCR(ISP_OUT_V, 3), isp->plane[2], 0, lay.stride_uv,
 			OP_INCR(ISP_PROC, 6), 0, 0, 0, 0, 0, (h << 16) | w,
-			OP_NONINCR(ISP_INCR_SYNCPT, 1), isp_arm(isp, ISP_SP_OP_DONE),
+		};
+		u32 g3[] = {
 			OP_NONINCR(ISP_INCR_SYNCPT, 1),
-			chain ? (ISP_SP_STATS_DONE << 8) | isp->chain_sp->id :
+			chain && isp_chain_cond == 4 ?
+				(ISP_SP_OP_DONE << 8) | isp->chain_sp->id :
+				isp_arm(isp, ISP_SP_OP_DONE),
+			OP_NONINCR(ISP_INCR_SYNCPT, 1),
+			chain && isp_chain_cond != 4 ?
+				(ISP_SP_STATS_DONE << 8) | isp->chain_sp->id :
 				isp_arm(isp, ISP_SP_STATS_DONE),
 			OP_NONINCR(ISP_INCR_SYNCPT, 1), isp_arm(isp, ISP_SP_RD_DONE),
 			OP_NONINCR(ISP_TRIGGER, 1), ISP_TRIGGER_SENSOR,
@@ -1341,6 +1375,8 @@ static int isp_build_frame(struct tegra_isp *isp, dma_addr_t addr,
 
 		for (i = 0; !err && i < ARRAY_SIZE(g); i++)
 			err = isp_put(isp, g[i]);
+		for (i = 0; !err && i < ARRAY_SIZE(g3); i++)
+			err = isp_put(isp, g3[i]);
 	}
 	if (!err)
 		err = isp_emit_loaded(isp);
