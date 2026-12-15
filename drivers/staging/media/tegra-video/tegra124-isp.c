@@ -89,6 +89,20 @@ enum {
 #define ISP_SP_STATS_DONE	5
 #define ISP_SP_RD_DONE		6
 
+/* events with a sync point of their own in isp_split mode */
+enum {
+	ISP_EV_OP_DONE,
+	ISP_EV_STATS_DONE,
+	ISP_EV_RD_DONE,
+	ISP_EV_VI_FS,
+	ISP_EV_VI_FE,
+	ISP_EV_NUM,
+};
+
+static const char * const isp_ev_names[ISP_EV_NUM] = {
+	"op", "stats", "rd", "vi-fs", "vi-fe",
+};
+
 /* YUV420, three planes, block-linear (what the stock camera writes) */
 #define ISP_FMT_YUV420_BL	0x04fe00e6
 /* YUV420, three planes, pitch-linear (experimental) */
@@ -133,6 +147,42 @@ MODULE_PARM_DESC(isp_trace,
 				   ##__VA_ARGS__);			\
 	} while (0)
 
+/*
+ * Diagnostics: every ISP condition (OP_DONE, STATS_DONE, RD_DONE) and the VI
+ * frame start/end of a capture job go to a sync point of their own, so that
+ * a job that does not complete says which events did arrive.
+ */
+static bool isp_split;
+module_param(isp_split, bool, 0644);
+MODULE_PARM_DESC(isp_split,
+		 "Tegra124 ISP: diagnostics, one sync point per ISP/VI event, report which arrive");
+
+static uint isp_clk_hz;
+module_param(isp_clk_hz, uint, 0644);
+MODULE_PARM_DESC(isp_clk_hz, "Tegra124 ISP: clock rate at session start (Hz, 0 = keep)");
+
+static bool isp_shot_full = true;
+module_param(isp_shot_full, bool, 0644);
+MODULE_PARM_DESC(isp_shot_full,
+		 "Tegra124 ISP: the VI shot rewrites ISPINTF and IMAGE_DEF..IMAGE_DT by method (default on)");
+
+/*
+ * Method 0x054 (next to the 0x053 enable): the stock opening and warm-up
+ * streams carry 0 there; its working and steady-state configurations carry
+ * 0 or a per-mode constant, not an address. The default 1 (a work buffer in
+ * the working configuration) is what our first ISP captures ran with; it is
+ * not confirmed by the stock trace. 0 = keep the recorded value
+ * everywhere, 1 = buffer in the working configuration only, 2 = everywhere.
+ */
+static uint isp_work = 1;
+module_param(isp_work, uint, 0644);
+MODULE_PARM_DESC(isp_work,
+		 "Tegra124 ISP: work buffer in method 0x054: 0 never, 1 working configuration only (default), 2 always");
+
+static bool isp_cg = true;
+module_param(isp_cg, bool, 0644);
+MODULE_PARM_DESC(isp_cg, "Tegra124 ISP: second-level clock gating (ISP_CG_CTRL, default on)");
+
 static uint isp_wb_r, isp_wb_b;
 module_param(isp_wb_r, uint, 0644);
 MODULE_PARM_DESC(isp_wb_r, "Tegra124 ISP: red gain, 4.12 (0 = keep)");
@@ -171,6 +221,12 @@ struct tegra_isp {
 	const struct isp_rec *cal;
 	struct host1x_channel *chan;
 	struct host1x_syncpt *sp;
+	struct host1x_syncpt *ev_sp[ISP_EV_NUM];
+	u32 ev_base[ISP_EV_NUM];
+	u32 ev_want[ISP_EV_NUM];
+	/* arms the CPU writes for an MMIO shot */
+	u32 vi_arms[2];
+	unsigned int vi_narms;
 	struct host1x_job job;
 	u32 *cmd;
 	unsigned int n;
@@ -329,6 +385,17 @@ static u32 isp_arm(struct tegra_isp *isp, u32 cond)
 	return (cond << 8) | isp->sp->id;
 }
 
+/* an event arm: its own sync point in isp_split mode, the job's otherwise */
+static u32 isp_arm_ev(struct tegra_isp *isp, u32 cond, unsigned int ev)
+{
+	if (isp_split && isp->ev_sp[ev]) {
+		isp->ev_want[ev]++;
+		return (cond << 8) | isp->ev_sp[ev]->id;
+	}
+
+	return isp_arm(isp, cond);
+}
+
 /* the active array width the sensor mode reads, in output pixels / 10 */
 static u32 isp_tile_array(unsigned int width)
 {
@@ -348,10 +415,21 @@ static u32 isp_patch(struct tegra_isp *isp, const struct isp_rec *r,
 
 	switch (method) {
 	case ISP_INCR_SYNCPT:
+		switch ((value >> 8) & 0xff) {
+		case ISP_SP_OP_DONE:
+			return isp_arm_ev(isp, ISP_SP_OP_DONE, ISP_EV_OP_DONE);
+		case ISP_SP_STATS_DONE:
+			return isp_arm_ev(isp, ISP_SP_STATS_DONE,
+					  ISP_EV_STATS_DONE);
+		case ISP_SP_RD_DONE:
+			return isp_arm_ev(isp, ISP_SP_RD_DONE, ISP_EV_RD_DONE);
+		}
 		return isp_arm(isp, (value >> 8) & 0xff);
 
 	case ISP_WORK_BUF:
-		return isp->work_dma;
+		if (isp_work == 2 || (isp_work == 1 && r->type == ISP_REC_REAL))
+			return isp->work_dma;
+		return value;
 
 	case ISP_WARM_STATS:
 	case ISP_STATS_A:
@@ -473,8 +551,17 @@ static int isp_emit_record(struct tegra_isp *isp, const struct isp_rec *r)
 
 static void isp_begin(struct tegra_isp *isp)
 {
+	unsigned int i;
+
 	isp->n = 0;
 	isp->incrs = 0;
+	isp->vi_narms = 0;
+
+	for (i = 0; i < ISP_EV_NUM; i++) {
+		isp->ev_want[i] = 0;
+		if (isp->ev_sp[i])
+			isp->ev_base[i] = host1x_syncpt_read(isp->ev_sp[i]);
+	}
 }
 
 /* immediate increment: "everything before this has been taken" */
@@ -489,27 +576,109 @@ static int isp_emit_loaded(struct tegra_isp *isp)
 	return err;
 }
 
-/* the VI single shot, by VI method, after the ISP has taken its job */
+/*
+ * The VI side of a capture job, after the ISP has taken its part: the routing
+ * words by VI method, then the frame start arm and the single shot (or, for
+ * an MMIO shot, the arms are left to the CPU).
+ */
 static int isp_emit_vi_shot(struct tegra_isp *isp,
 			    const struct tegra_isp_vi_shot *shot)
 {
 	u32 base = shot->csi_base / 4;
-	u32 words[] = {
-		OP_SETCLASS(VI_CLASS),
-		OP_INCR(base + 0x64 / 4, 1), 0x3,	/* ISPINTF_CONFIG */
-		OP_INCR(base + 0x0c / 4, 6),		/* IMAGE_DEF..IMAGE_DT */
-		shot->image_def, shot->rgb2y, 0, shot->image_size,
-		shot->word_count, shot->data_type,
-		OP_NONINCR(0, 1), isp_arm(isp, shot->fs_cond),
-		OP_NONINCR(base + 0x04 / 4, 1), 0x1,	/* SINGLE_SHOT */
-	};
-	unsigned int i;
+	u32 words[24];
+	unsigned int n = 0, i;
+	u32 fs, fe = 0;
 	int err = 0;
 
-	for (i = 0; !err && i < ARRAY_SIZE(words); i++)
+	fs = isp_arm_ev(isp, shot->fs_cond, ISP_EV_VI_FS);
+	if (isp_split && isp->ev_sp[ISP_EV_VI_FE])
+		fe = isp_arm_ev(isp, shot->fe_cond, ISP_EV_VI_FE);
+
+	if (isp_shot_full || !shot->mmio_shot)
+		words[n++] = OP_SETCLASS(VI_CLASS);
+
+	if (isp_shot_full) {
+		words[n++] = OP_INCR(base + 0x64 / 4, 1);	/* ISPINTF_CONFIG */
+		words[n++] = 0x3;
+		words[n++] = OP_INCR(base + 0x0c / 4, 6);	/* IMAGE_DEF..DT */
+		words[n++] = shot->image_def;
+		words[n++] = shot->rgb2y;
+		words[n++] = 0;
+		words[n++] = shot->image_size;
+		words[n++] = shot->word_count;
+		words[n++] = shot->data_type;
+	}
+
+	if (shot->mmio_shot) {
+		isp->vi_arms[isp->vi_narms++] = fs;
+		if (fe)
+			isp->vi_arms[isp->vi_narms++] = fe;
+	} else {
+		/* arms before the shot: a lone shot has no "next" frame */
+		words[n++] = OP_NONINCR(0, 1);
+		words[n++] = fs;
+		if (fe) {
+			words[n++] = OP_NONINCR(0, 1);
+			words[n++] = fe;
+		}
+		words[n++] = OP_NONINCR(base + 0x04 / 4, 1);	/* SINGLE_SHOT */
+		words[n++] = 0x1;
+	}
+
+	for (i = 0; !err && i < n; i++)
 		err = isp_put(isp, words[i]);
 
 	return err;
+}
+
+/*
+ * isp_split: the job's own sync point only carried "loaded"; wait for the
+ * events and say which arrived. Missing output or statistics = failure.
+ */
+static int isp_wait_events(struct tegra_isp *isp,
+			   const struct tegra_isp_vi_shot *shot,
+			   unsigned int timeout_ms, const char *what)
+{
+	unsigned long deadline = jiffies + msecs_to_jiffies(timeout_ms);
+	u32 got[ISP_EV_NUM];
+	unsigned int i, want = 0;
+	bool all;
+
+	for (i = 0; i < ISP_EV_NUM; i++)
+		want += isp->ev_want[i];
+	if (!want)
+		return 0;
+
+	for (;;) {
+		all = true;
+		for (i = 0; i < ISP_EV_NUM; i++) {
+			got[i] = isp->ev_sp[i] ?
+				 host1x_syncpt_read(isp->ev_sp[i]) - isp->ev_base[i] : 0;
+			if (got[i] < isp->ev_want[i])
+				all = false;
+		}
+		if (all || time_after(jiffies, deadline))
+			break;
+		usleep_range(500, 1000);
+	}
+
+	dev_info(isp->dev,
+		 "%s events: %s %u/%u, %s %u/%u, %s %u/%u, %s %u/%u, %s %u/%u\n",
+		 what,
+		 isp_ev_names[0], got[0], isp->ev_want[0],
+		 isp_ev_names[1], got[1], isp->ev_want[1],
+		 isp_ev_names[2], got[2], isp->ev_want[2],
+		 isp_ev_names[3], got[3], isp->ev_want[3],
+		 isp_ev_names[4], got[4], isp->ev_want[4]);
+
+	if (shot && shot->dump)
+		shot->dump(shot->priv, what);
+
+	if (got[ISP_EV_OP_DONE] < isp->ev_want[ISP_EV_OP_DONE] ||
+	    got[ISP_EV_STATS_DONE] < isp->ev_want[ISP_EV_STATS_DONE])
+		return -ETIMEDOUT;
+
+	return 0;
 }
 
 static void isp_hw_reset(struct tegra_isp *isp)
@@ -517,7 +686,7 @@ static void isp_hw_reset(struct tegra_isp *isp)
 	reset_control_assert(isp->rst);
 	usleep_range(10, 20);
 	reset_control_deassert(isp->rst);
-	isp_writel(isp, ISP_CG_2ND_LEVEL_EN, ISP_CG_CTRL);
+	isp_writel(isp, isp_cg ? ISP_CG_2ND_LEVEL_EN : 0, ISP_CG_CTRL);
 }
 
 static int isp_run(struct tegra_isp *isp, const struct tegra_isp_vi_shot *shot,
@@ -527,7 +696,7 @@ static int isp_run(struct tegra_isp *isp, const struct tegra_isp_vi_shot *shot,
 	struct dma_fence *fence;
 	bool mmio = shot && shot->mmio_shot;
 	long ret;
-	u32 val;
+	u32 val, start;
 	int err;
 
 	if (isp->broken)
@@ -564,6 +733,10 @@ static int isp_run(struct tegra_isp *isp, const struct tegra_isp_vi_shot *shot,
 		 what, isp->n, isp->incrs, isp->sp->id,
 		 host1x_syncpt_read(isp->sp));
 
+	if (shot && shot->prepare)
+		shot->prepare(shot->priv);
+
+	start = host1x_syncpt_read(isp->sp);
 	fence = host1x_channel_submit(isp->chan, job, NULL);
 	if (!fence) {
 		host1x_cleanup_job(isp->host, job);
@@ -571,11 +744,15 @@ static int isp_run(struct tegra_isp *isp, const struct tegra_isp_vi_shot *shot,
 	}
 
 	if (mmio) {
-		/* wait until the ISP has taken its job, then shoot */
-		err = read_poll_timeout(host1x_syncpt_read, val, val >= 1, 100,
-					200000, false, isp->sp);
+		/*
+		 * Wait until the ISP has taken its job (the immediate "loaded"
+		 * increment; nothing else can fire before the shot), then shoot.
+		 */
+		err = read_poll_timeout(host1x_syncpt_read, val, val != start,
+					50, 200000, false, isp->sp);
 		if (!err)
-			err = shot->mmio_shot(shot->priv);
+			err = shot->mmio_shot(shot->priv, isp->vi_arms,
+					      isp->vi_narms);
 		if (err)
 			dev_err(isp->dev, "%s: job not taken (sync point %u)\n",
 				what, val);
@@ -585,9 +762,13 @@ static int isp_run(struct tegra_isp *isp, const struct tegra_isp_vi_shot *shot,
 				     msecs_to_jiffies(timeout_ms));
 	if (ret <= 0) {
 		dev_err(isp->dev,
-			"%s: timeout, sync point %u at %u of %u (%u words)\n",
+			"%s: timeout, sync point %u at %u, %u of %u increments (%u words)\n",
 			what, isp->sp->id, host1x_syncpt_read(isp->sp),
-			isp->incrs + 1, isp->n);
+			host1x_syncpt_read(isp->sp) - start, isp->incrs, isp->n);
+		if (isp_split)
+			isp_wait_events(isp, shot, 0, what);
+		else if (shot && shot->dump)
+			shot->dump(shot->priv, what);
 
 		host1x_channel_reset(isp->chan);
 		host1x_syncpt_detach_fences(isp->sp);
@@ -599,6 +780,12 @@ static int isp_run(struct tegra_isp *isp, const struct tegra_isp_vi_shot *shot,
 		/* the configuration is gone: the session must be reopened */
 		isp->broken = true;
 		err = ret < 0 ? ret : -ETIMEDOUT;
+	} else if (isp_split && shot &&
+		   isp_wait_events(isp, shot, timeout_ms, what)) {
+		dev_err(isp->dev, "%s: no output\n", what);
+		isp_hw_reset(isp);
+		isp->broken = true;
+		err = -ETIMEDOUT;
 	} else {
 		isp_step(isp, "%s: done", what);
 	}
@@ -629,7 +816,7 @@ static int isp_run_record(struct tegra_isp *isp, const struct isp_rec *r,
 
 	if (r->type == ISP_REC_WARMUP) {
 		err = isp_emit_loaded(isp);
-		if (!err && !shot->mmio_shot)
+		if (!err)
 			err = isp_emit_vi_shot(isp, shot);
 		if (err)
 			return err;
@@ -686,11 +873,18 @@ u32 tegra124_isp_vi_dest(struct tegra_isp *isp)
 
 static void isp_free_session(struct tegra_isp *isp)
 {
+	unsigned int i;
+
 	if (isp->chan)
 		host1x_channel_put(isp->chan);
 	isp->chan = NULL;
 	host1x_syncpt_put(isp->sp);
 	isp->sp = NULL;
+	for (i = 0; i < ISP_EV_NUM; i++) {
+		if (isp->ev_sp[i])
+			host1x_syncpt_put(isp->ev_sp[i]);
+		isp->ev_sp[i] = NULL;
+	}
 
 	if (isp->warm)
 		dma_free_coherent(isp->dev, ISP_WARM_SIZE, isp->warm,
@@ -772,6 +966,18 @@ int tegra124_isp_open(struct tegra_isp *isp, unsigned int width,
 	}
 	host1x_syncpt_associate_device(isp->sp, isp->dev);
 
+	if (isp_split) {
+		for (i = 0; i < ISP_EV_NUM; i++) {
+			struct host1x_syncpt *sp;
+
+			sp = (host1x_syncpt_request)(isp->host);
+			if (IS_ERR_OR_NULL(sp))
+				break;
+			host1x_syncpt_associate_device(sp, isp->dev);
+			isp->ev_sp[i] = sp;
+		}
+	}
+
 	isp->chan = host1x_channel_request(isp->host, isp->dev, 1024);
 	if (IS_ERR(isp->chan)) {
 		err = PTR_ERR(isp->chan);
@@ -781,6 +987,15 @@ int tegra124_isp_open(struct tegra_isp *isp, unsigned int width,
 
 	isp_step(isp, "open: sync point %u, channel %u; powering up",
 		 isp->sp->id, isp->chan->id);
+
+	if (isp_clk_hz) {
+		/* ISP-B is a gate below the "isp" divider */
+		struct clk *parent = clk_get_parent(isp->clk);
+
+		err = clk_set_rate(parent ? parent : isp->clk, isp_clk_hz);
+		if (err)
+			dev_warn(isp->dev, "clock %u Hz: %d\n", isp_clk_hz, err);
+	}
 
 	err = pm_runtime_resume_and_get(isp->dev);
 	if (err < 0) {
@@ -825,7 +1040,7 @@ int tegra124_isp_open(struct tegra_isp *isp, unsigned int width,
 	}
 
 	/* VI routing by method before the sensor streams (stock order) */
-	if (!err && !shot->mmio_shot) {
+	if (!err) {
 		u32 base = shot->csi_base / 4;
 		u32 rt[] = { OP_SETCLASS(VI_CLASS),
 			     OP_INCR(base + 0x64 / 4, 1), 0x3,
@@ -961,7 +1176,7 @@ int tegra124_isp_frame(struct tegra_isp *isp, dma_addr_t addr,
 	}
 	if (!err)
 		err = isp_emit_loaded(isp);
-	if (!err && !shot->mmio_shot)
+	if (!err)
 		err = isp_emit_vi_shot(isp, shot);
 	if (!err) {
 		isp_step(isp, "frame %u", isp->frames);
@@ -1030,7 +1245,7 @@ static int tegra124_isp_runtime_resume(struct device *dev)
 
 	usleep_range(10, 20);
 	reset_control_deassert(isp->rst);
-	isp_writel(isp, ISP_CG_2ND_LEVEL_EN, ISP_CG_CTRL);
+	isp_writel(isp, isp_cg ? ISP_CG_2ND_LEVEL_EN : 0, ISP_CG_CTRL);
 
 	return 0;
 }

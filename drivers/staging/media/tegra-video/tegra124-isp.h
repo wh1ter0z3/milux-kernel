@@ -33,8 +33,17 @@ struct tegra_isp_vi_shot {
 	u32 word_count;
 	u32 data_type;
 	u32 fs_cond;		/* VI frame start condition of the channel */
-	/* if set, the shot is fired from the CPU (MMIO) instead */
-	int (*mmio_shot)(void *priv);
+	u32 fe_cond;		/* VI frame end condition (diagnostics only) */
+	/*
+	 * If set, the sync point arms and the single shot are written by the
+	 * CPU (MMIO) once the ISP has taken its job; the routing words still
+	 * go by host1x method.
+	 */
+	int (*mmio_shot)(void *priv, const u32 *arms, unsigned int narms);
+	/* optional: called right before a job with a shot is submitted */
+	void (*prepare)(void *priv);
+	/* optional: log the VI/CSI state (diagnostics) */
+	void (*dump)(void *priv, const char *what);
 	void *priv;
 };
 

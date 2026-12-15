@@ -45,6 +45,8 @@
 /* fixed condition numbers on Tegra124 (Tegra210 uses a formula) */
 #define   T124_VI_PP_FRAME_START(pp)			((pp) ? 10 : 9)
 #define   T124_VI_MW_ACK_DONE(pp)			((pp) ? 7 : 6)
+/* condition 15 (TRM 28.5.1: VI_ISPB_DONE), as the stock camera arms it on VI_CSI_1 (diagnostics only) */
+#define   T124_VI_FRAME_END				0xf
 #define TEGRA_VI_CFG_VI_INCR_SYNCPT_CNTRL		0x004
 #define   VI_INCR_SYNCPT_NO_STALL			BIT(8)
 #define TEGRA_VI_CFG_VI_INCR_SYNCPT_ERROR		0x008
@@ -157,7 +159,22 @@ MODULE_PARM_DESC(isp,
 static bool isp_vi_mmio;
 module_param(isp_vi_mmio, bool, 0644);
 MODULE_PARM_DESC(isp_vi_mmio,
-		 "Tegra124 ISP: fire the VI shot by MMIO instead of by host1x method");
+		 "Tegra124 ISP: arm and fire the VI shot by MMIO once the ISP has its job (routing stays by method)");
+
+static uint isp_vi_clk_hz;
+module_param(isp_vi_clk_hz, uint, 0644);
+MODULE_PARM_DESC(isp_vi_clk_hz,
+		 "Tegra124 ISP: VI clock while streaming through the ISP (Hz, 0 = from the pixel rate)");
+
+static bool pp_stock;
+module_param(pp_stock, bool, 0644);
+MODULE_PARM_DESC(pp_stock,
+		 "Tegra124: pixel parser CONTROL0/CONTROL1/INPUT_STREAM_CONTROL as the stock camera writes them (frame padding on, no field mask, packet-skip 0x7f)");
+
+static bool isp_pp_rearm;
+module_param(isp_pp_rearm, bool, 0644);
+MODULE_PARM_DESC(isp_pp_rearm,
+		 "Tegra124 ISP: re-arm the CSI pixel parser (single shot) before every ISP shot");
 
 /*
  * VI clock. 204 MHz (PLL_P / 2) is the default: the VI takes one pixel per
@@ -393,14 +410,54 @@ static void release_buffer(struct tegra_vi_channel *chan,
 	vb2_buffer_done(&vb->vb2_buf, state);
 }
 
-static int tegra124_isp_mmio_shot(void *priv)
+/* the CSI block sits at VI + 0x838; VI_CSI_0 takes pixel parser A, 1 takes B */
+#define T124_VI_CSI_OFFSET		0x838
+
+static u32 tegra124_vi_pp(struct tegra_vi_channel *chan, unsigned int reg)
+{
+	return T124_VI_CSI_OFFSET + (chan->portnos[0] ? T124_CSI_PP_B : T124_CSI_PP_A) +
+	       reg;
+}
+
+static int tegra124_isp_mmio_shot(void *priv, const u32 *arms,
+				  unsigned int narms)
 {
 	struct tegra_vi_channel *chan = priv;
+	unsigned int i;
 
+	for (i = 0; i < narms; i++)
+		tegra_vi_write(chan, TEGRA_VI_CFG_VI_INCR_SYNCPT, arms[i]);
 	vi_csi_write(chan, chan->portnos[0], TEGRA_VI_CSI_SINGLE_SHOT,
 		     SINGLE_SHOT_CAPTURE);
 
 	return 0;
+}
+
+/* the parser in single-shot mode, armed for the next frame */
+static void tegra124_isp_prepare(void *priv)
+{
+	struct tegra_vi_channel *chan = priv;
+
+	tegra_vi_write(chan, tegra124_vi_pp(chan, TEGRA_CSI_PIXEL_STREAM_PP_COMMAND),
+		       CSI_PP_START_MARKER_FRAME_MAX(0xf) |
+		       CSI_PP_SINGLE_SHOT_ENABLE | CSI_PP_ENABLE);
+}
+
+static void tegra124_isp_dump(void *priv, const char *what)
+{
+	struct tegra_vi_channel *chan = priv;
+	u8 portno = chan->portnos[0];
+
+	dev_info(&chan->video.dev,
+		 "%s: VI_CSI_%u error 0x%08x image_def 0x%08x ispintf 0x%08x size 0x%08x; syncpt error 0x%08x; PP status 0x%08x command 0x%08x\n",
+		 what, portno,
+		 vi_csi_read(chan, portno, TEGRA_VI_CSI_ERROR_STATUS),
+		 vi_csi_read(chan, portno, TEGRA_VI_CSI_IMAGE_DEF),
+		 vi_csi_read(chan, portno, TEGRA_VI_CSI_ISPINTF_CONFIG),
+		 vi_csi_read(chan, portno, TEGRA_VI_CSI_IMAGE_SIZE),
+		 tegra_vi_read(chan, TEGRA_VI_CFG_VI_INCR_SYNCPT_ERROR),
+		 tegra_vi_read(chan, tegra124_vi_pp(chan, TEGRA_CSI_PIXEL_PARSER_STATUS)),
+		 tegra_vi_read(chan, tegra124_vi_pp(chan, TEGRA_CSI_PIXEL_STREAM_PP_COMMAND)));
 }
 
 static void tegra124_isp_shot(struct tegra_vi_channel *chan,
@@ -417,7 +474,10 @@ static void tegra124_isp_shot(struct tegra_vi_channel *chan,
 	shot->word_count = (width * chan->fmtinfo->bit_width) / 8;
 	shot->data_type = chan->fmtinfo->img_dt;
 	shot->fs_cond = T124_VI_PP_FRAME_START(portno);
+	shot->fe_cond = T124_VI_FRAME_END;
 	shot->mmio_shot = isp_vi_mmio ? tegra124_isp_mmio_shot : NULL;
+	shot->prepare = isp_pp_rearm ? tegra124_isp_prepare : NULL;
+	shot->dump = tegra124_isp_dump;
 	shot->priv = chan;
 }
 
@@ -628,6 +688,8 @@ static void tegra124_vi_update_clock(struct tegra_vi_channel *chan, bool on)
 
 	if (on) {
 		pixel_rate = tegra124_source_pixel_rate(chan);
+		if (chan->vi->isp && isp_vi_clk_hz)
+			pixel_rate = div_u64((u64)isp_vi_clk_hz * 5, 6);
 		if (pixel_rate > 0)
 			need = min_t(u64, div_u64(pixel_rate * 6, 5), ULONG_MAX);
 		if (need > cap)
@@ -1099,12 +1161,15 @@ static int tegra124_csi_start_streaming(struct tegra_csi_channel *csi_chan)
 		 CSI_PP_SINGLE_SHOT_ENABLE | CSI_PP_RST);
 	pp_write(csi, portno, TEGRA_CSI_PIXEL_PARSER_INTERRUPT_MASK, 0);
 	pp_write(csi, portno, TEGRA_CSI_PIXEL_STREAM_CONTROL0,
-		 T124_PP_CONTROL0 | tegra124_csi_ports[portno].source);
-	pp_write(csi, portno, TEGRA_CSI_PIXEL_STREAM_CONTROL1, T124_PP_CONTROL1);
+		 (pp_stock ? 0x080301f0 : T124_PP_CONTROL0) |
+		 tegra124_csi_ports[portno].source);
+	pp_write(csi, portno, TEGRA_CSI_PIXEL_STREAM_CONTROL1,
+		 pp_stock ? 0 : T124_PP_CONTROL1);
 	pp_write(csi, portno, TEGRA_CSI_PIXEL_STREAM_GAP, PP_FRAME_MIN_GAP(0x14));
 	pp_write(csi, portno, TEGRA_CSI_PIXEL_STREAM_EXPECTED_FRAME, 0);
 	pp_write(csi, portno, TEGRA_CSI_INPUT_STREAM_CONTROL,
-		 CSI_SKIP_PACKET_THRESHOLD(0x3f) | (lanes - 1));
+		 pp_stock ? 0x007f0014 | (lanes - 1) :
+			    CSI_SKIP_PACKET_THRESHOLD(0x3f) | (lanes - 1));
 
 	tegra124_csi_phy_command(csi, portno, lanes, true);
 
