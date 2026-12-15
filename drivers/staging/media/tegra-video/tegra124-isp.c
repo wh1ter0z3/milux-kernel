@@ -114,7 +114,6 @@ static const char * const isp_ev_names[ISP_EV_NUM] = {
 #define ISP_CMD_WORDS		8192
 
 #define ISP_JOB_TIMEOUT_MS	500
-#define ISP_FRAME_TIMEOUT_MS	1000
 
 #define OP_SETCLASS(c)		((c) << 6)
 #define OP_INCR(m, n)		((1u << 28) | ((m) << 16) | (n))
@@ -157,9 +156,14 @@ module_param(isp_split, bool, 0644);
 MODULE_PARM_DESC(isp_split,
 		 "Tegra124 ISP: diagnostics, one sync point per ISP/VI event, report which arrive");
 
-static uint isp_clk_hz;
+/*
+ * 408 MHz (PLL_P / 1) is the fastest rate on PLL_P and, per NVIDIA's Tegra124
+ * core DVFS table (L4T R21 tegra12_dvfs.c, "isp"), needs only the lowest core
+ * voltage level. The ISP is slow per pixel (see tegra124.c, isp_clk_per_px).
+ */
+static uint isp_clk_hz = 408000000;
 module_param(isp_clk_hz, uint, 0644);
-MODULE_PARM_DESC(isp_clk_hz, "Tegra124 ISP: clock rate at session start (Hz, 0 = keep)");
+MODULE_PARM_DESC(isp_clk_hz, "Tegra124 ISP: clock rate at session start (Hz, default 408 MHz, 0 = keep)");
 
 static bool isp_shot_full = true;
 module_param(isp_shot_full, bool, 0644);
@@ -182,6 +186,11 @@ MODULE_PARM_DESC(isp_work,
 static bool isp_cg = true;
 module_param(isp_cg, bool, 0644);
 MODULE_PARM_DESC(isp_cg, "Tegra124 ISP: second-level clock gating (ISP_CG_CTRL, default on)");
+
+/* a capture job waits for the next frame start and a whole (slow) frame */
+static uint isp_frame_timeout_ms = 2500;
+module_param(isp_frame_timeout_ms, uint, 0644);
+MODULE_PARM_DESC(isp_frame_timeout_ms, "Tegra124 ISP: timeout of a capture job (ms, default 2500)");
 
 static uint isp_wb_r, isp_wb_b;
 module_param(isp_wb_r, uint, 0644);
@@ -820,7 +829,7 @@ static int isp_run_record(struct tegra_isp *isp, const struct isp_rec *r,
 			err = isp_emit_vi_shot(isp, shot);
 		if (err)
 			return err;
-		timeout = ISP_FRAME_TIMEOUT_MS;
+		timeout = isp_frame_timeout_ms;
 	} else {
 		shot = NULL;
 	}
@@ -863,6 +872,11 @@ void tegra124_isp_put(struct tegra_isp *isp)
 struct device *tegra124_isp_dev(struct tegra_isp *isp)
 {
 	return isp->dev;
+}
+
+unsigned long tegra124_isp_clk_rate(struct tegra_isp *isp)
+{
+	return clk_get_rate(isp->clk);
 }
 
 /* VI_CSI_n IMAGE_DEF destination bit of this ISP */
@@ -1180,7 +1194,7 @@ int tegra124_isp_frame(struct tegra_isp *isp, dma_addr_t addr,
 		err = isp_emit_vi_shot(isp, shot);
 	if (!err) {
 		isp_step(isp, "frame %u", isp->frames);
-		err = isp_run(isp, shot, ISP_FRAME_TIMEOUT_MS, "frame");
+		err = isp_run(isp, shot, isp_frame_timeout_ms, "frame");
 		/* markers for the first frames only */
 		isp->quiet = ++isp->frames >= 3;
 	}

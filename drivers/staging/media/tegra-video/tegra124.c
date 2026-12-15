@@ -166,10 +166,26 @@ module_param(isp_vi_clk_hz, uint, 0644);
 MODULE_PARM_DESC(isp_vi_clk_hz,
 		 "Tegra124 ISP: VI clock while streaming through the ISP (Hz, 0 = from the pixel rate)");
 
-static bool pp_stock;
-module_param(pp_stock, bool, 0644);
+/*
+ * Pixel parser words as the stock camera writes them (bit 0 CONTROL0 with
+ * frame padding, bit 1 CONTROL1 = 0, bit 2 INPUT_STREAM_CONTROL 0x007f0014).
+ */
+static uint pp_stock;
+module_param(pp_stock, uint, 0644);
 MODULE_PARM_DESC(pp_stock,
-		 "Tegra124: pixel parser CONTROL0/CONTROL1/INPUT_STREAM_CONTROL as the stock camera writes them (frame padding on, no field mask, packet-skip 0x7f)");
+		 "Tegra124: stock pixel parser words, bitmask: 1 CONTROL0, 2 CONTROL1, 4 INPUT_STREAM_CONTROL");
+
+/*
+ * The ISP takes each line from the VI as it arrives and drops the lines that
+ * come in while it is still busy with the previous one (a squashed picture,
+ * parser status 0xbc). Measured on a Mi Pad 1 at 1280 wide: the ISP needs
+ * about 33 of its clocks per pixel of a line. Before streaming through the
+ * ISP, stretch the sensor's line (HBLANK) to fit.
+ */
+static uint isp_clk_per_px = 36;
+module_param(isp_clk_per_px, uint, 0644);
+MODULE_PARM_DESC(isp_clk_per_px,
+		 "Tegra124 ISP: ISP clocks per pixel to leave in each sensor line (0 = leave HBLANK alone)");
 
 static bool isp_pp_rearm;
 module_param(isp_pp_rearm, bool, 0644);
@@ -481,6 +497,60 @@ static void tegra124_isp_shot(struct tegra_vi_channel *chan,
 	shot->priv = chan;
 }
 
+static s64 tegra124_source_pixel_rate(struct tegra_vi_channel *chan);
+
+/*
+ * Give the ISP time for every line: HBLANK of the source so that a line
+ * lasts at least width x isp_clk_per_px ISP clocks. Returns the previous
+ * HBLANK (to restore at stream stop), or -1 if nothing was changed.
+ */
+static s64 tegra124_isp_pace_source(struct tegra_vi_channel *chan)
+{
+	struct v4l2_subdev *src = tegra_channel_get_remote_source_subdev(chan);
+	unsigned long isp_rate = tegra124_isp_clk_rate(chan->vi->isp);
+	u32 width = chan->format.width;
+	struct v4l2_ctrl *ctrl;
+	s64 pixel_rate, old, hblank;
+	u64 ppl;
+
+	if (!isp_clk_per_px || !src || !src->ctrl_handler || !isp_rate)
+		return -1;
+
+	pixel_rate = tegra124_source_pixel_rate(chan);
+	ctrl = v4l2_ctrl_find(src->ctrl_handler, V4L2_CID_HBLANK);
+	if (pixel_rate <= 0 || !ctrl || (ctrl->flags & V4L2_CTRL_FLAG_READ_ONLY))
+		return -1;
+
+	ppl = div_u64((u64)width * isp_clk_per_px * pixel_rate, isp_rate);
+	old = v4l2_ctrl_g_ctrl(ctrl);
+	hblank = clamp_t(s64, (s64)ppl - width, ctrl->minimum, ctrl->maximum);
+	if (hblank <= old)
+		return -1;
+
+	if (v4l2_ctrl_s_ctrl(ctrl, hblank))
+		return -1;
+
+	dev_info(&chan->video.dev,
+		 "ISP at %lu Hz: sensor line %u -> %lld pixels (HBLANK %lld)\n",
+		 isp_rate, width + (u32)old, width + hblank, hblank);
+
+	return old;
+}
+
+static void tegra124_isp_unpace_source(struct tegra_vi_channel *chan)
+{
+	struct v4l2_subdev *src = tegra_channel_get_remote_source_subdev(chan);
+	struct v4l2_ctrl *ctrl;
+
+	if (chan->isp_hblank < 0 || !src || !src->ctrl_handler)
+		return;
+
+	ctrl = v4l2_ctrl_find(src->ctrl_handler, V4L2_CID_HBLANK);
+	if (ctrl)
+		v4l2_ctrl_s_ctrl(ctrl, chan->isp_hblank);
+	chan->isp_hblank = -1;
+}
+
 /* one frame through the ISP: the ISP job carries the VI shot */
 static int tegra124_channel_capture_frame_isp(struct tegra_vi_channel *chan,
 					      struct tegra_channel_buffer *buf)
@@ -769,6 +839,10 @@ static int tegra124_vi_start_streaming(struct vb2_queue *vq, u32 count)
 			goto error_set_stream;
 	}
 
+	chan->isp_hblank = -1;
+	if (chan->vi->isp)
+		chan->isp_hblank = tegra124_isp_pace_source(chan);
+
 	vi_step(chan, "sensor on");
 	ret = tegra_channel_set_stream(chan, true);
 	if (ret < 0)
@@ -822,8 +896,10 @@ error_kthread_done:
 error_kthread_start:
 	tegra_channel_set_stream(chan, false);
 error_isp:
-	if (chan->vi->isp)
+	if (chan->vi->isp) {
 		tegra124_isp_close(chan->vi->isp);
+		tegra124_isp_unpace_source(chan);
+	}
 error_set_stream:
 	video_device_pipeline_stop(&chan->video);
 	tegra124_vi_update_clock(chan, false);
@@ -848,8 +924,10 @@ static void tegra124_vi_stop_streaming(struct vb2_queue *vq)
 
 	vi_step(chan, "stop: capture threads stopped, sensor off");
 	tegra_channel_set_stream(chan, false);
-	if (chan->vi->isp)
+	if (chan->vi->isp) {
 		tegra124_isp_close(chan->vi->isp);
+		tegra124_isp_unpace_source(chan);
+	}
 
 	/*
 	 * Leave the channel idle, as the vendor driver does after a capture,
@@ -1161,14 +1239,14 @@ static int tegra124_csi_start_streaming(struct tegra_csi_channel *csi_chan)
 		 CSI_PP_SINGLE_SHOT_ENABLE | CSI_PP_RST);
 	pp_write(csi, portno, TEGRA_CSI_PIXEL_PARSER_INTERRUPT_MASK, 0);
 	pp_write(csi, portno, TEGRA_CSI_PIXEL_STREAM_CONTROL0,
-		 (pp_stock ? 0x080301f0 : T124_PP_CONTROL0) |
+		 ((pp_stock & 1) ? 0x080301f0 : T124_PP_CONTROL0) |
 		 tegra124_csi_ports[portno].source);
 	pp_write(csi, portno, TEGRA_CSI_PIXEL_STREAM_CONTROL1,
-		 pp_stock ? 0 : T124_PP_CONTROL1);
+		 (pp_stock & 2) ? 0 : T124_PP_CONTROL1);
 	pp_write(csi, portno, TEGRA_CSI_PIXEL_STREAM_GAP, PP_FRAME_MIN_GAP(0x14));
 	pp_write(csi, portno, TEGRA_CSI_PIXEL_STREAM_EXPECTED_FRAME, 0);
 	pp_write(csi, portno, TEGRA_CSI_INPUT_STREAM_CONTROL,
-		 pp_stock ? 0x007f0014 | (lanes - 1) :
+		 (pp_stock & 4) ? 0x007f0014 | (lanes - 1) :
 			    CSI_SKIP_PACKET_THRESHOLD(0x3f) | (lanes - 1));
 
 	tegra124_csi_phy_command(csi, portno, lanes, true);
