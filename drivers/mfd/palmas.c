@@ -547,11 +547,17 @@ static int palmas_i2c_probe(struct i2c_client *i2c)
 		goto no_irq;
 	}
 
-	/* Change interrupt line output polarity */
+	/*
+	 * Change interrupt line output polarity. With ti,irq-externally-inverted
+	 * the line reaches the interrupt controller through an inverter (e.g. the
+	 * Tegra PMC with nvidia,invert-interrupt), so drive the opposite level.
+	 */
 	if (pdata->irq_flags & IRQ_TYPE_LEVEL_HIGH)
 		reg = PALMAS_POLARITY_CTRL_INT_POLARITY;
 	else
 		reg = 0;
+	if (of_property_read_bool(palmas->dev->of_node, "ti,irq-externally-inverted"))
+		reg ^= PALMAS_POLARITY_CTRL_INT_POLARITY;
 	ret = palmas_update_bits(palmas, PALMAS_PU_PD_OD_BASE,
 			PALMAS_POLARITY_CTRL, PALMAS_POLARITY_CTRL_INT_POLARITY,
 			reg);

@@ -29,6 +29,10 @@ and also the generic series names
 Optional properties:
   ti,mux-padX : set the pad register X (1-2) to the correct muxing for the
 		hardware, if not set will use muxing in OTP.
+  ti,irq-externally-inverted : the INT line is inverted between the PMIC and
+		the interrupt controller (for example by the Tegra PMC with
+		nvidia,invert-interrupt). The PMIC then drives the opposite of
+		the level given by the interrupt trigger type.
 
 Example:
 
