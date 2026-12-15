@@ -193,6 +193,20 @@ struct sdhci_tegra {
 	bool in_system_pm;
 };
 
+/*
+ * Tegra124 does not enable SDR50/SDR104 in SDHCI_TEGRA_VENDOR_MISC_CTRL (no
+ * NVQUIRK_ENABLE_SDR104), which is the likely reason why a host with
+ * sd-uhs-sdr104 never completes its tuning: CMD19 tuning times out ("tuning
+ * execution failed: -110") and the host falls back to a fixed sample point.
+ * sdr50_mask: bit N (mmc alias N) runs that host in SDR50 instead of SDR104,
+ * which needs no tuning on Tegra124 (the controller does not ask for SDR50
+ * tuning); the clock stays at max-frequency. Default 0 (no change).
+ */
+static uint sdr50_mask;
+module_param(sdr50_mask, uint, 0444);
+MODULE_PARM_DESC(sdr50_mask,
+		 "Bit N: run mmcN in SDR50 instead of SDR104 (no tuning), default 0");
+
 static bool idle_runtime_pm = true;
 module_param(idle_runtime_pm, bool, 0444);
 MODULE_PARM_DESC(idle_runtime_pm,
@@ -1760,6 +1774,14 @@ static int sdhci_tegra_probe(struct platform_device *pdev)
 
 	if (tegra_host->soc_data->nvquirks & NVQUIRK_ENABLE_DDR50)
 		host->mmc->caps |= MMC_CAP_1_8V_DDR;
+
+	if (host->mmc->index < 32 && (sdr50_mask & BIT(host->mmc->index)) &&
+	    (host->mmc->caps & MMC_CAP_UHS_SDR104)) {
+		host->mmc->caps &= ~MMC_CAP_UHS_SDR104;
+		host->mmc->caps |= MMC_CAP_UHS_SDR50 | MMC_CAP_UHS_SDR25 |
+				   MMC_CAP_UHS_SDR12;
+		dev_info(&pdev->dev, "SDR50 instead of SDR104 (sdr50_mask)\n");
+	}
 
 	/* HW busy detection is supported, but R1B responses are required. */
 	host->mmc->caps |= MMC_CAP_WAIT_WHILE_BUSY | MMC_CAP_NEED_RSP_BUSY;
