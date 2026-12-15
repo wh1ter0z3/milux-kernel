@@ -5399,6 +5399,23 @@ static int tegra_pm_lp0_wb;
 static void *tegra_pmc_lp0_wb_buf;
 static u32 tegra_pmc_lp0_wb_phys;
 
+/*
+ * tegra_pm.lp0_pmc (Mi Pad LP0 bring-up, PMC side):
+ *  bit 0: no IO deep power down at all
+ *  bit 1: leave the USB pads (IO_DPD bits 9-12) out of deep power down
+ *  bit 2: vendor core power timers (COREPWRGOOD 0x157e, COREPWROFF 10) instead of 0x207e/0x42
+ *  bit 3: tristate the system clock request (clear SYSCLK_OE) for the LP0 transition
+ *  bit 4: clear PMC_SCRATCH43 (vendor: SE context pointer for the warm boot; holds junk here)
+ */
+#define LP0_PMC_NO_DPD		BIT(0)
+#define LP0_PMC_USB_NO_DPD	BIT(1)
+#define LP0_PMC_VENDOR_TIMERS	BIT(2)
+#define LP0_PMC_NO_SYSCLK_OE	BIT(3)
+#define LP0_PMC_CLEAR_SCRATCH43	BIT(4)
+#define PMC_SCRATCH43		0x22c
+static unsigned int tegra_pm_lp0_pmc;
+static u32 tegra_pmc_lp0_saved[4];
+
 static bool tegra_pm_lp0;
 static bool tegra_pmc_lp0_wb_ok;
 static bool tegra_pmc_lp0_was_entered;
@@ -5569,13 +5586,32 @@ void tegra_pmc_lp0_prepare(u32 resume)
 	tegra_pmc_writel(pmc, value | PMC_DPD_ENABLE_TSC_MULT, PMC_DPD_ENABLE);
 
 	/* pads hold their state in deep power down (vendor kernel values) */
-	tegra_pmc_writel(pmc, DPD_SAMPLE_ENABLE, DPD_SAMPLE);
-	tegra_pmc_writel(pmc, 0x800fdfff, PMC_IO_DPD_REQ_LP0);
-	tegra_pmc_readl(pmc, PMC_IO_DPD_REQ_LP0);
-	udelay(700);
-	tegra_pmc_writel(pmc, 0x80001fff, PMC_IO_DPD2_REQ_LP0);
-	tegra_pmc_readl(pmc, PMC_IO_DPD2_REQ_LP0);
-	udelay(700);
+	if (!(tegra_pm_lp0_pmc & LP0_PMC_NO_DPD)) {
+		u32 dpd = 0x800fdfff;
+
+		if (tegra_pm_lp0_pmc & LP0_PMC_USB_NO_DPD)
+			dpd &= ~GENMASK(12, 9);
+		tegra_pmc_writel(pmc, DPD_SAMPLE_ENABLE, DPD_SAMPLE);
+		tegra_pmc_writel(pmc, dpd, PMC_IO_DPD_REQ_LP0);
+		tegra_pmc_readl(pmc, PMC_IO_DPD_REQ_LP0);
+		udelay(700);
+		tegra_pmc_writel(pmc, 0x80001fff, PMC_IO_DPD2_REQ_LP0);
+		tegra_pmc_readl(pmc, PMC_IO_DPD2_REQ_LP0);
+		udelay(700);
+	}
+
+	tegra_pmc_lp0_saved[0] = tegra_pmc_readl(pmc, PMC_COREPWRGOOD_TIMER);
+	tegra_pmc_lp0_saved[1] = tegra_pmc_readl(pmc, PMC_COREPWROFF_TIMER);
+	tegra_pmc_lp0_saved[2] = tegra_pmc_readl(pmc, PMC_SCRATCH43);
+	if (tegra_pm_lp0_pmc & LP0_PMC_VENDOR_TIMERS) {
+		tegra_pmc_writel(pmc, 0x157e, PMC_COREPWRGOOD_TIMER);
+		tegra_pmc_writel(pmc, 10, PMC_COREPWROFF_TIMER);
+	}
+	if (tegra_pm_lp0_pmc & LP0_PMC_CLEAR_SCRATCH43)
+		tegra_pmc_32k_writel(0, PMC_SCRATCH43);
+	pr_info("LP0: lp0_pmc %#x: COREPWRGOOD %#x COREPWROFF %#x SCRATCH43 %#x\n", tegra_pm_lp0_pmc,
+		tegra_pmc_readl(pmc, PMC_COREPWRGOOD_TIMER), tegra_pmc_readl(pmc, PMC_COREPWROFF_TIMER),
+		tegra_pmc_readl(pmc, PMC_SCRATCH43));
 
 	/* warm boot flag, warm boot code, resume address */
 	value = tegra_pmc_readl(pmc, pmc->soc->regs->scratch0);
@@ -5590,6 +5626,8 @@ void tegra_pmc_lp0_prepare(u32 resume)
 	 */
 	value = tegra_pmc_readl(pmc, PMC_CNTRL);
 	value |= PMC_CNTRL_SIDE_EFFECT_LP0 | PMC_CNTRL_CPU_PWRREQ_OE;
+	if (tegra_pm_lp0_pmc & LP0_PMC_NO_SYSCLK_OE)
+		value &= ~PMC_CNTRL_SYSCLK_OE;
 	tegra_pmc_32k_writel(value, PMC_CNTRL);
 }
 
@@ -5609,7 +5647,13 @@ void tegra_pmc_lp0_finish(bool entered)
 
 	value = tegra_pmc_readl(pmc, PMC_CNTRL);
 	value &= ~PMC_CNTRL_SIDE_EFFECT_LP0;
+	value |= PMC_CNTRL_SYSCLK_OE;
 	tegra_pmc_32k_writel(value, PMC_CNTRL);
+
+	tegra_pmc_writel(pmc, tegra_pmc_lp0_saved[0], PMC_COREPWRGOOD_TIMER);
+	tegra_pmc_writel(pmc, tegra_pmc_lp0_saved[1], PMC_COREPWROFF_TIMER);
+	if (tegra_pm_lp0_pmc & LP0_PMC_CLEAR_SCRATCH43)
+		tegra_pmc_32k_writel(tegra_pmc_lp0_saved[2], PMC_SCRATCH43);
 
 	value = tegra_pmc_readl(pmc, pmc->soc->regs->scratch0);
 	tegra_pmc_32k_writel(value & ~PMC_SCRATCH0_WARMBOOT, pmc->soc->regs->scratch0);
@@ -5625,13 +5669,15 @@ void tegra_pmc_lp0_finish(bool entered)
 	}
 
 	/* pads out of deep power down */
-	tegra_pmc_writel(pmc, 0x400fdfff, PMC_IO_DPD_REQ_LP0);
-	tegra_pmc_readl(pmc, PMC_IO_DPD_REQ_LP0);
-	udelay(700);
-	tegra_pmc_writel(pmc, 0x40001fff, PMC_IO_DPD2_REQ_LP0);
-	tegra_pmc_readl(pmc, PMC_IO_DPD2_REQ_LP0);
-	udelay(700);
-	tegra_pmc_writel(pmc, DPD_SAMPLE_DISABLE, DPD_SAMPLE);
+	if (!(tegra_pm_lp0_pmc & LP0_PMC_NO_DPD)) {
+		tegra_pmc_writel(pmc, 0x400fdfff, PMC_IO_DPD_REQ_LP0);
+		tegra_pmc_readl(pmc, PMC_IO_DPD_REQ_LP0);
+		udelay(700);
+		tegra_pmc_writel(pmc, 0x40001fff, PMC_IO_DPD2_REQ_LP0);
+		tegra_pmc_readl(pmc, PMC_IO_DPD2_REQ_LP0);
+		udelay(700);
+		tegra_pmc_writel(pmc, DPD_SAMPLE_DISABLE, DPD_SAMPLE);
+	}
 
 	tegra_pmc_writel(pmc, 0, PMC_WAKE_MASK);
 	tegra_pmc_writel(pmc, 0, PMC_WAKE2_MASK);
@@ -5726,6 +5772,8 @@ early_initcall(tegra_pmc_early_init);
 #define MODULE_PARAM_PREFIX "tegra_pm."
 module_param_named(lp0, tegra_pm_lp0, bool, 0644);
 module_param_named(lp0_wb, tegra_pm_lp0_wb, int, 0644);
+module_param_named(lp0_pmc, tegra_pm_lp0_pmc, uint, 0644);
+MODULE_PARM_DESC(lp0_pmc, "Mi Pad LP0 debug (PMC): bit0 no IO DPD, bit1 USB pads out of DPD, bit2 vendor core timers, bit3 no SYSCLK_OE, bit4 clear SCRATCH43");
 MODULE_PARM_DESC(lp0_wb, "LP0 warm boot code: 0 bootloader copy, 1 kernel copy, 2 mocha-wb0-debug.bin");
 MODULE_PARM_DESC(lp0, "Mi Pad: system suspend in LP0 (SoC off) instead of LP1 (experimental)");
 #endif
