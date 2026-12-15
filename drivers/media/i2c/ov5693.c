@@ -76,6 +76,7 @@
 #define OV5693_TIMING_HTS_REG			CCI_REG16(0x380c)
 /* Line length with two data lanes; one lane doubles it */
 #define OV5693_FIXED_PPL			2688U
+#define OV5693_TIMING_MAX_HTS			0x7fff
 #define OV5693_TIMING_VTS_REG			CCI_REG16(0x380e)
 #define OV5693_TIMING_MAX_VTS			0xffff
 #define OV5693_TIMING_MIN_VTS			0x04
@@ -182,6 +183,7 @@ struct ov5693_device {
 	const struct ov5693_clk_cfg *clk_cfg;
 	unsigned int lanes;
 	unsigned int ppl;
+	unsigned int ppl_min;
 	u64 pixel_rate;
 
 	struct ov5693_mode {
@@ -513,6 +515,10 @@ static int ov5693_s_ctrl(struct v4l2_ctrl *ctrl)
 	    container_of(ctrl->handler, struct ov5693_device, ctrls.handler);
 	int ret = 0;
 
+	/* the line length follows HBLANK, written at the next stream start */
+	if (ctrl->id == V4L2_CID_HBLANK)
+		ov5693->ppl = ov5693->mode.format.width + ctrl->val;
+
 	/* If VBLANK is altered we need to update exposure to compensate */
 	if (ctrl->id == V4L2_CID_VBLANK) {
 		int exposure_max;
@@ -549,6 +555,10 @@ static int ov5693_s_ctrl(struct v4l2_ctrl *ctrl)
 		break;
 	case V4L2_CID_VBLANK:
 		ret = ov5693_vts_configure(ov5693, ctrl->val);
+		break;
+	case V4L2_CID_HBLANK:
+		cci_write(ov5693->regmap, OV5693_TIMING_HTS_REG, ov5693->ppl,
+			  &ret);
 		break;
 	case V4L2_CID_TEST_PATTERN:
 		ret = ov5693_test_pattern_configure(ov5693, ctrl->val);
@@ -938,6 +948,9 @@ static int ov5693_set_fmt(struct v4l2_subdev *sd,
 
 	mutex_lock(&ov5693->lock);
 
+	/* a new format starts from the shortest line */
+	ov5693->ppl = ov5693->ppl_min;
+
 	ov5693->mode.binning_x = hratio > 1;
 	ov5693->mode.inc_x_odd = hratio > 1 ? 3 : 1;
 	ov5693->mode.binning_y = vratio > 1;
@@ -953,8 +966,9 @@ static int ov5693_set_fmt(struct v4l2_subdev *sd,
 			   ov5693->mode.vts - fmt->height);
 
 	hblank = ov5693->ppl - fmt->width;
-	__v4l2_ctrl_modify_range(ov5693->ctrls.hblank, hblank, hblank, 1,
-				 hblank);
+	__v4l2_ctrl_modify_range(ov5693->ctrls.hblank, hblank,
+				 OV5693_TIMING_MAX_HTS - fmt->width, 1, hblank);
+	__v4l2_ctrl_s_ctrl(ov5693->ctrls.hblank, hblank);
 
 	exposure_max = ov5693->mode.vts - OV5693_INTEGRATION_TIME_MARGIN;
 	__v4l2_ctrl_modify_range(ov5693->ctrls.exposure,
@@ -1236,10 +1250,8 @@ static int ov5693_init_controls(struct ov5693_device *ov5693)
 	hblank = ov5693->ppl - ov5693->mode.format.width;
 	ctrls->hblank = v4l2_ctrl_new_std(&ctrls->handler, ops,
 					  V4L2_CID_HBLANK, hblank,
-					  hblank, 1, hblank);
-
-	if (ctrls->hblank)
-		ctrls->hblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+					  OV5693_TIMING_MAX_HTS -
+					  ov5693->mode.format.width, 1, hblank);
 
 	vblank_max = OV5693_TIMING_MAX_VTS - ov5693->mode.format.height;
 	vblank_def = ov5693->mode.vts - ov5693->mode.format.height;
@@ -1344,6 +1356,7 @@ static int ov5693_check_hwcfg(struct ov5693_device *ov5693)
 
 	/* The sensor pixel clock is fixed; one lane needs twice the line time */
 	ov5693->ppl = OV5693_FIXED_PPL * 2 / ov5693->lanes;
+	ov5693->ppl_min = ov5693->ppl;
 	ov5693->pixel_rate = div_u64(ov5693->clk_cfg->link_freq * 2 * 2, 10);
 
 	if (!bus_cfg.nr_of_link_frequencies) {
