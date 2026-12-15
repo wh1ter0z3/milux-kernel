@@ -5432,9 +5432,9 @@ static u32 tegra_pmc_lp0_wb_phys;
  *  bit 2: vendor core power timers (COREPWRGOOD 0x157e, COREPWROFF 10) instead of 0x207e/0x42
  *  bit 3: (r158: clear SYSCLK_OE) ignored since r159: the stock kernel keeps SYSCLK_OE and
  *         PWRREQ_OE set into LP0, so the system clock request always stays driven
- *  bit 4: clear PMC_SCRATCH43 (vendor: physical address of the SE context saved on every
- *         suspend by tegra-se; mainline has no Tegra124 SE driver, so it holds the bootloader's
- *         0x03afdfxx, which is not an address)
+ *  bit 4: clear PMC_SCRATCH43 for the transition (it normally holds the physical address of
+ *         the SE context saved by tegra124-se-lp0 with tegra_pm.lp0_se=1, the default, or the
+ *         bootloader's 0x03afdfxx, which is not an address, with lp0_se=0)
  *  bit 5: stock CPU power timers for LP0 (CPUPWRGOOD 0x1770, CPUPWROFF 0xe10, as read at the
  *         stock LP0 entry) instead of mainline's 32 kHz values (500/300 us = 17/10)
  */
@@ -5585,6 +5585,16 @@ bool tegra_pmc_lp0_emc_ok(void)
 	return tegra_pmc_lp0_emc_good;
 }
 EXPORT_SYMBOL_GPL(tegra_pmc_lp0_emc_ok);
+
+/*
+ * PMC_SCRATCH43: physical address of the Security Engine context that the boot ROM restores on
+ * LP0 exit (drivers/soc/tegra/tegra124-se-lp0.c saves it right before an LP0 suspend)
+ */
+void tegra_pmc_lp0_set_se_context(u32 phys)
+{
+	tegra_pmc_32k_writel(phys, PMC_SCRATCH43);
+}
+EXPORT_SYMBOL_GPL(tegra_pmc_lp0_set_se_context);
 
 /* called with interrupts off, right before the CPU_SUSPEND call to the secure monitor */
 void tegra_pmc_lp0_prepare(u32 resume)

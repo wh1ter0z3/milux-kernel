@@ -246,6 +246,7 @@ bool tegra_pmc_lp0_armed(void);
 void tegra_pmc_lp0_veto(bool veto);
 bool tegra_pmc_lp0_entered(void);
 bool tegra_pmc_lp0_emc_ok(void);
+void tegra_pmc_lp0_set_se_context(u32 phys);
 #else
 static inline bool tegra_pmc_lp0_armed(void)
 {
@@ -264,6 +265,10 @@ static inline bool tegra_pmc_lp0_entered(void)
 static inline bool tegra_pmc_lp0_emc_ok(void)
 {
 	return true;
+}
+
+static inline void tegra_pmc_lp0_set_se_context(u32 phys)
+{
 }
 #endif
 
