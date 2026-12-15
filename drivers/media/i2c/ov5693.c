@@ -863,8 +863,13 @@ static int ov5693_get_fmt(struct v4l2_subdev *sd,
 			  struct v4l2_subdev_format *format)
 {
 	struct ov5693_device *ov5693 = to_ov5693_sensor(sd);
+	struct v4l2_mbus_framefmt *fmt;
 
-	format->format = ov5693->mode.format;
+	fmt = __ov5693_get_pad_format(ov5693, state, format->pad, format->which);
+	if (!fmt)
+		return -EINVAL;
+
+	format->format = *fmt;
 
 	return 0;
 }
@@ -1139,6 +1144,19 @@ static const struct v4l2_subdev_ops ov5693_ops = {
 	.pad = &ov5693_pad_ops,
 };
 
+static int ov5693_init_state(struct v4l2_subdev *sd,
+			     struct v4l2_subdev_state *state)
+{
+	*v4l2_subdev_state_get_crop(state, 0) = ov5693_default_crop;
+	*v4l2_subdev_state_get_format(state, 0) = ov5693_default_fmt;
+
+	return 0;
+}
+
+static const struct v4l2_subdev_internal_ops ov5693_internal_ops = {
+	.init_state = ov5693_init_state,
+};
+
 /* Sensor and Driver Configuration Functions */
 
 static int ov5693_init_controls(struct ov5693_device *ov5693)
@@ -1372,6 +1390,7 @@ static int ov5693_probe(struct i2c_client *client)
 	mutex_init(&ov5693->lock);
 
 	v4l2_i2c_subdev_init(&ov5693->sd, client, &ov5693_ops);
+	ov5693->sd.internal_ops = &ov5693_internal_ops;
 
 	ret = ov5693_configure_gpios(ov5693);
 	if (ret)
