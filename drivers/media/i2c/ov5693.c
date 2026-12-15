@@ -656,8 +656,17 @@ static int ov5693_sw_reset(struct ov5693_device *ov5693)
 	int ret = 0;
 
 	cci_write(ov5693->regmap, OV5693_SW_RESET_REG, OV5693_SW_RESET, &ret);
+	if (ret)
+		return ret;
 
-	return ret;
+	/*
+	 * Let the soft reset finish before the register table is written;
+	 * programming straight away occasionally gets a write NACKed
+	 * part-way through the table on a cold power-up.
+	 */
+	usleep_range(10000, 12000);
+
+	return 0;
 }
 
 static int ov5693_sensor_init(struct ov5693_device *ov5693)
