@@ -97,7 +97,11 @@ struct tegra_vi_soc {
  * @soc: pointer to SoC data structure
  * @ops: vi operations
  * @vi_chans: list head for VI channels
+ * @dma_dev: device the capture buffers are allocated and mapped for
+ * @isp: Tegra124 ISP the frames are routed through (NULL: raw to memory)
  */
+struct tegra_isp;
+
 struct tegra_vi {
 	struct device *dev;
 	struct host1x_client client;
@@ -106,6 +110,10 @@ struct tegra_vi {
 	const struct tegra_vi_soc *soc;
 	const struct tegra_vi_ops *ops;
 	struct list_head vi_chans;
+	/* device the capture buffers are mapped for (default: @dev) */
+	struct device *dma_dev;
+	/* Tegra124: ISP the channels capture through, if any */
+	struct tegra_isp *isp;
 };
 
 /**

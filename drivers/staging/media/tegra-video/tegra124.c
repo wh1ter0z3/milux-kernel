@@ -11,16 +11,23 @@
  * receiver programming follow the Tegra K1 TRM (26.16 CSI, 28 VI), NVIDIA's
  * L4T Tegra124 VI2 driver (soc_camera/tegra_camera/vi2.c, GPL-2.0) and the
  * Mi Pad 1 VI2/CSI-E bring-up by Pisces-Moze (GPL-2.0).
+ *
+ * Optionally (module parameter "isp" and an "nvidia,isp" phandle on the VI
+ * node) the channels capture through the Tegra124 ISP and deliver YUV 4:2:0.
+ * The VI-side routing values are the stock camera's (our trace of the stock
+ * MIUI camera: IMAGE_DEF, RGB2Y, ISPINTF_CONFIG, VI_CFG_DVFS by method).
  */
 #include <linux/bitfield.h>
 #include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/kthread.h>
 #include <linux/module.h>
+#include <linux/of.h>
 
 #include "host1x-compat.h"
 #include "csi.h"
 #include "vi.h"
+#include "tegra124-isp.h"
 
 #define TEGRA124_MIN_WIDTH	32U
 #define TEGRA124_MAX_WIDTH	32768U
@@ -42,16 +49,22 @@
 #define TEGRA_VI_CFG_VI_INCR_SYNCPT_ERROR		0x008
 #define TEGRA_VI_CFG_CG_CTRL				0x0b8
 #define   VI_CG_2ND_LEVEL_EN				0x1
+#define TEGRA_VI_CFG_DVFS				0x0f0
+#define   T124_VI_DVFS_ISP				0x10100010 /* stock, ISP path */
 
 /* VI_CSI_n registers (n = 0, 1), same layout as Tegra210 */
 #define TEGRA124_VI_CSI_BASE(x)				(0x100 + (x) * 0x100)
 #define TEGRA_VI_CSI_SW_RESET				0x000
 #define TEGRA_VI_CSI_SINGLE_SHOT			0x004
 #define   SINGLE_SHOT_CAPTURE				0x1
+#define TEGRA_VI_CSI_SINGLE_SHOT_STATE_UPDATE		0x008
 #define TEGRA_VI_CSI_IMAGE_DEF				0x00c
 #define   BYPASS_PXL_TRANSFORM_OFFSET			24
 #define   IMAGE_DEF_FORMAT_OFFSET			16
 #define   IMAGE_DEF_DEST_MEM				0x1
+#define TEGRA_VI_CSI_RGB2Y_CTRL				0x010
+#define   T124_RGB2Y_ISP				0x001c984c /* stock, ISP path */
+#define TEGRA_VI_CSI_MEM_TILING				0x014
 #define TEGRA_VI_CSI_IMAGE_SIZE				0x018
 #define   IMAGE_SIZE_HEIGHT_OFFSET			16
 #define TEGRA_VI_CSI_IMAGE_SIZE_WC			0x01c
@@ -59,6 +72,8 @@
 #define TEGRA_VI_CSI_SURFACE0_OFFSET_MSB		0x024
 #define TEGRA_VI_CSI_SURFACE0_OFFSET_LSB		0x028
 #define TEGRA_VI_CSI_SURFACE0_STRIDE			0x054
+#define TEGRA_VI_CSI_ISPINTF_CONFIG			0x064
+#define   ISPINTF_CONFIG_ENABLE				0x3
 #define TEGRA_VI_CSI_ERROR_STATUS			0x084
 
 /*
@@ -132,6 +147,16 @@ enum {
 	T124_CSI_PORT_E,
 	T124_CSI_NUM_PORTS,
 };
+
+static bool isp;
+module_param(isp, bool, 0444);
+MODULE_PARM_DESC(isp,
+		 "Tegra124: capture through the ISP named by the VI node's nvidia,isp (YUV 4:2:0)");
+
+static bool isp_vi_mmio;
+module_param(isp_vi_mmio, bool, 0644);
+MODULE_PARM_DESC(isp_vi_mmio,
+		 "Tegra124 ISP: fire the VI shot by MMIO instead of by host1x method");
 
 static bool pp_single_shot;
 module_param(pp_single_shot, bool, 0644);
@@ -207,6 +232,18 @@ static void tegra124_fmt_align(struct v4l2_pix_format *pix, unsigned int bpp)
 	pix->width = clamp(pix->width, TEGRA124_MIN_WIDTH, TEGRA124_MAX_WIDTH);
 	pix->height = clamp(pix->height, TEGRA124_MIN_HEIGHT, TEGRA124_MAX_HEIGHT);
 
+	if (pix->pixelformat == V4L2_PIX_FMT_YUV420) {
+		struct tegra_isp_layout lay;
+
+		/* ISP output: the layout decides stride and size */
+		pix->width = ALIGN(pix->width, 2);
+		pix->height = ALIGN(pix->height, 2);
+		tegra124_isp_layout(pix->width, pix->height, &lay);
+		pix->bytesperline = lay.stride_y;
+		pix->sizeimage = lay.size;
+		return;
+	}
+
 	min_bpl = roundup(pix->width * bpp, SURFACE_ALIGN_BYTES);
 	max_bpl = rounddown(TEGRA124_MAX_WIDTH, SURFACE_ALIGN_BYTES);
 	bpl = roundup(pix->bytesperline, SURFACE_ALIGN_BYTES);
@@ -223,6 +260,25 @@ static void tegra124_channel_capture_setup(struct tegra_vi_channel *chan)
 	u32 format = chan->fmtinfo->img_fmt;
 	u32 data_type = chan->fmtinfo->img_dt;
 	u32 word_count = (width * chan->fmtinfo->bit_width) / 8;
+
+	if (chan->vi->isp) {
+		/* to the ISP: pixel transformation on, ISP interface enabled */
+		tegra_vi_write(chan, TEGRA_VI_CFG_DVFS, T124_VI_DVFS_ISP);
+		vi_csi_write(chan, portno, TEGRA_VI_CSI_ERROR_STATUS, 0xffffffff);
+		vi_csi_write(chan, portno, TEGRA_VI_CSI_SINGLE_SHOT_STATE_UPDATE, 1);
+		vi_csi_write(chan, portno, TEGRA_VI_CSI_IMAGE_DEF,
+			     (format << IMAGE_DEF_FORMAT_OFFSET) |
+			     tegra124_isp_vi_dest(chan->vi->isp));
+		vi_csi_write(chan, portno, TEGRA_VI_CSI_RGB2Y_CTRL, T124_RGB2Y_ISP);
+		vi_csi_write(chan, portno, TEGRA_VI_CSI_MEM_TILING, 0);
+		vi_csi_write(chan, portno, TEGRA_VI_CSI_ISPINTF_CONFIG,
+			     ISPINTF_CONFIG_ENABLE);
+		vi_csi_write(chan, portno, TEGRA_VI_CSI_IMAGE_DT, data_type);
+		vi_csi_write(chan, portno, TEGRA_VI_CSI_IMAGE_SIZE_WC, word_count);
+		vi_csi_write(chan, portno, TEGRA_VI_CSI_IMAGE_SIZE,
+			     (height << IMAGE_SIZE_HEIGHT_OFFSET) | width);
+		return;
+	}
 
 	/* RAW formats only: bypass the pixel transformation, straight to memory */
 	vi_csi_write(chan, portno, TEGRA_VI_CSI_ERROR_STATUS, 0xffffffff);
@@ -298,6 +354,52 @@ static void release_buffer(struct tegra_vi_channel *chan,
 	vb->field = V4L2_FIELD_NONE;
 	vb->vb2_buf.timestamp = ktime_get_ns();
 	vb2_buffer_done(&vb->vb2_buf, state);
+}
+
+static int tegra124_isp_mmio_shot(void *priv)
+{
+	struct tegra_vi_channel *chan = priv;
+
+	vi_csi_write(chan, chan->portnos[0], TEGRA_VI_CSI_SINGLE_SHOT,
+		     SINGLE_SHOT_CAPTURE);
+
+	return 0;
+}
+
+static void tegra124_isp_shot(struct tegra_vi_channel *chan,
+			      struct tegra_isp_vi_shot *shot)
+{
+	u8 portno = chan->portnos[0];
+	u32 width = chan->format.width, height = chan->format.height;
+
+	shot->csi_base = TEGRA124_VI_CSI_BASE(portno);
+	shot->image_def = (chan->fmtinfo->img_fmt << IMAGE_DEF_FORMAT_OFFSET) |
+			  tegra124_isp_vi_dest(chan->vi->isp);
+	shot->rgb2y = T124_RGB2Y_ISP;
+	shot->image_size = (height << IMAGE_SIZE_HEIGHT_OFFSET) | width;
+	shot->word_count = (width * chan->fmtinfo->bit_width) / 8;
+	shot->data_type = chan->fmtinfo->img_dt;
+	shot->fs_cond = T124_VI_PP_FRAME_START(portno);
+	shot->mmio_shot = isp_vi_mmio ? tegra124_isp_mmio_shot : NULL;
+	shot->priv = chan;
+}
+
+/* one frame through the ISP: the ISP job carries the VI shot */
+static int tegra124_channel_capture_frame_isp(struct tegra_vi_channel *chan,
+					      struct tegra_channel_buffer *buf)
+{
+	struct tegra_isp_vi_shot shot;
+	int err;
+
+	tegra124_isp_shot(chan, &shot);
+	err = tegra124_isp_frame(chan->vi->isp, buf->addr, &shot);
+	if (err)
+		dev_err_ratelimited(&chan->video.dev, "ISP frame failed: %d\n",
+				    err);
+
+	release_buffer(chan, buf, err ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE);
+
+	return err;
 }
 
 static int tegra124_channel_capture_frame(struct tegra_vi_channel *chan,
@@ -403,7 +505,10 @@ static int chan_capture_kthread_start(void *data)
 		list_del_init(&buf->queue);
 		spin_unlock(&chan->start_lock);
 
-		err = tegra124_channel_capture_frame(chan, buf);
+		if (chan->vi->isp)
+			err = tegra124_channel_capture_frame_isp(chan, buf);
+		else
+			err = tegra124_channel_capture_frame(chan, buf);
 		if (!err) {
 			retries = 0;
 			continue;
@@ -465,9 +570,31 @@ static int tegra124_vi_start_streaming(struct vb2_queue *vq, u32 count)
 	tegra124_channel_vi_soft_reset(chan);
 	tegra124_channel_capture_setup(chan);
 
+	if (chan->vi->isp) {
+		struct tegra_isp_vi_shot shot;
+
+		tegra124_isp_shot(chan, &shot);
+		ret = tegra124_isp_open(chan->vi->isp, chan->format.width,
+					chan->format.height, &shot);
+		if (ret < 0)
+			goto error_set_stream;
+	}
+
 	ret = tegra_channel_set_stream(chan, true);
 	if (ret < 0)
-		goto error_set_stream;
+		goto error_isp;
+
+	if (chan->vi->isp) {
+		struct tegra_isp_vi_shot shot;
+
+		/* the warm-up frames need the sensor streaming */
+		tegra124_isp_shot(chan, &shot);
+		ret = tegra124_isp_warmup(chan->vi->isp, &shot);
+		if (ret < 0) {
+			dev_err(&chan->video.dev, "ISP warm-up failed: %d\n", ret);
+			goto error_kthread_start;
+		}
+	}
 
 	chan->sequence = 0;
 
@@ -503,6 +630,9 @@ error_kthread_done:
 	kthread_stop(chan->kthread_start_capture);
 error_kthread_start:
 	tegra_channel_set_stream(chan, false);
+error_isp:
+	if (chan->vi->isp)
+		tegra124_isp_close(chan->vi->isp);
 error_set_stream:
 	video_device_pipeline_stop(&chan->video);
 error_pipeline_start:
@@ -526,6 +656,8 @@ static void tegra124_vi_stop_streaming(struct vb2_queue *vq)
 
 	tegra_channel_release_buffers(chan, VB2_BUF_STATE_ERROR);
 	tegra_channel_set_stream(chan, false);
+	if (chan->vi->isp)
+		tegra124_isp_close(chan->vi->isp);
 	video_device_pipeline_stop(&chan->video);
 
 	/* leave the channel idle, as the vendor driver does after a capture */
@@ -569,7 +701,63 @@ static const struct tegra_video_format tegra124_video_formats[] = {
 	TEGRA124_VIDEO_FMT(RAW12, 12, SBGGR12_1X12, 2, T_R16_I, SBGGR12),
 };
 
+/* through the ISP: Bayer RAW10 on the wire, YUV 4:2:0 in memory */
+static const struct tegra_video_format tegra124_isp_video_formats[] = {
+	TEGRA124_VIDEO_FMT(RAW10, 10, SBGGR10_1X10, 1, T_R16_I, YUV420),
+};
+
+static const struct tegra_vi_soc tegra124_vi_isp_soc;
+
+static int tegra124_vi_enable(struct tegra_vi *vi, bool on)
+{
+	struct device_node *np;
+	struct tegra_isp *tisp;
+
+	if (!on) {
+		if (vi->isp) {
+			tegra124_isp_put(vi->isp);
+			vi->isp = NULL;
+			vi->dma_dev = NULL;
+			vi->soc = &tegra124_vi_soc;
+		}
+		return 0;
+	}
+
+	if (!isp)
+		return 0;
+
+	np = of_parse_phandle(vi->dev->of_node, "nvidia,isp", 0);
+	if (!np)
+		return 0;
+
+	if (!of_device_is_available(np)) {
+		of_node_put(np);
+		return 0;
+	}
+
+	tisp = tegra124_isp_get(np);
+	of_node_put(np);
+	if (IS_ERR(tisp)) {
+		if (PTR_ERR(tisp) == -EPROBE_DEFER)
+			return -EPROBE_DEFER;
+		dev_warn(vi->dev, "ISP unavailable (%pe), raw capture\n", tisp);
+		return 0;
+	}
+
+	if (!device_link_add(vi->dev, tegra124_isp_dev(tisp),
+			     DL_FLAG_AUTOREMOVE_CONSUMER))
+		dev_warn(vi->dev, "failed to link to the ISP\n");
+
+	vi->isp = tisp;
+	vi->dma_dev = tegra124_isp_dev(tisp);
+	vi->soc = &tegra124_vi_isp_soc;
+	dev_info(vi->dev, "capturing through %s\n", dev_name(vi->dma_dev));
+
+	return 0;
+}
+
 static const struct tegra_vi_ops tegra124_vi_ops = {
+	.vi_enable = tegra124_vi_enable,
 	.channel_host1x_syncpt_init = tegra124_channel_host1x_syncpt_init,
 	.channel_host1x_syncpt_free = tegra124_channel_host1x_syncpt_free,
 	.vi_fmt_align = tegra124_fmt_align,
@@ -585,6 +773,16 @@ const struct tegra_vi_soc tegra124_vi_soc = {
 	.hw_revision = 2,
 	.vi_max_channels = 2,
 	/* the rate the Mi Pad 1 bring-up captured with; no VI DVFS entry yet */
+	.vi_max_clk_hz = 204000000,
+};
+
+static const struct tegra_vi_soc tegra124_vi_isp_soc = {
+	.video_formats = tegra124_isp_video_formats,
+	.nformats = ARRAY_SIZE(tegra124_isp_video_formats),
+	.default_video_format = &tegra124_isp_video_formats[0],
+	.ops = &tegra124_vi_ops,
+	.hw_revision = 2,
+	.vi_max_channels = 2,
 	.vi_max_clk_hz = 204000000,
 };
 

@@ -1193,7 +1193,7 @@ static int tegra_channel_init(struct tegra_vi_channel *chan)
 	chan->queue.mem_ops = &vb2_dma_contig_memops;
 	chan->queue.timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
 	chan->queue.min_queued_buffers = 2;
-	chan->queue.dev = vi->dev;
+	chan->queue.dev = vi->dma_dev ?: vi->dev;
 	ret = vb2_queue_init(&chan->queue);
 	if (ret < 0) {
 		dev_err(vi->dev, "failed to initialize vb2 queue: %d\n", ret);
@@ -1932,8 +1932,13 @@ static int tegra_vi_probe(struct platform_device *pdev)
 	vi->client.ops = &vi_client_ops;
 	vi->client.dev = &pdev->dev;
 
-	if (vi->ops->vi_enable)
-		vi->ops->vi_enable(vi, true);
+	if (vi->ops->vi_enable) {
+		ret = vi->ops->vi_enable(vi, true);
+		if (ret < 0) {
+			pm_runtime_disable(&pdev->dev);
+			return ret;
+		}
+	}
 
 	ret = host1x_client_register(&vi->client);
 	if (ret < 0) {
