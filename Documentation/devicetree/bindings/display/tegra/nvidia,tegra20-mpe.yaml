@@ -39,12 +39,16 @@ properties:
       - description: module clock
 
   resets:
+    minItems: 1
     items:
       - description: module reset
+      - description: memory client reset (flush)
 
   reset-names:
+    minItems: 1
     items:
       - const: mpe
+      - const: mc
 
   iommus:
     maxItems: 1
