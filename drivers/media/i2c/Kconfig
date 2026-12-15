@@ -147,6 +147,16 @@ config VIDEO_IMX111
 	  To compile this driver as a module, choose M here: the
 	  module will be called imx111.
 
+config VIDEO_IMX179
+	tristate "Sony IMX179 sensor support"
+	select V4L2_CCI_I2C
+	help
+	  This is a V4L2 sensor driver for the Sony IMX179 8 Mpixel camera
+	  sensor (as in the Xiaomi Mi Pad 1 rear camera).
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called imx179.
+
 config VIDEO_IMX208
 	tristate "Sony IMX208 sensor support"
 	help
