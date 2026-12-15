@@ -9,6 +9,7 @@
 
 #include <media/v4l2-event.h>
 
+#include "tegra124-isp.h"
 #include "video.h"
 
 static void tegra_v4l2_dev_release(struct v4l2_device *v4l2_dev)
@@ -167,6 +168,9 @@ static struct platform_driver * const drivers[] = {
 	&tegra_csi_driver,
 	&tegra_vip_driver,
 	&tegra_vi_driver,
+#if IS_ENABLED(CONFIG_GRATE_HOST1X) && defined(CONFIG_ARCH_TEGRA_124_SOC)
+	&tegra124_isp_driver,
+#endif
 };
 
 static int __init host1x_video_init(void)

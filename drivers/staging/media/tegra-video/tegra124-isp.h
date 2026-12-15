@@ -1,0 +1,90 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * Tegra124 camera ISP (ISP-A/ISP-B) used inline behind the VI.
+ */
+#ifndef __TEGRA124_ISP_H__
+#define __TEGRA124_ISP_H__
+
+#include <linux/types.h>
+
+struct device;
+struct device_node;
+struct platform_driver;
+struct tegra_isp;
+
+/* output surface layout inside one capture buffer */
+struct tegra_isp_layout {
+	u32 stride_y;
+	u32 stride_uv;
+	u32 offset_u;
+	u32 offset_v;
+	u32 size;
+};
+
+/*
+ * The VI side of one ISP frame: the VI_CSI_n registers the ISP job writes by
+ * host1x method before it fires the channel's single shot.
+ */
+struct tegra_isp_vi_shot {
+	u32 csi_base;		/* VI_CSI_n byte offset in the VI aperture */
+	u32 image_def;
+	u32 rgb2y;
+	u32 image_size;
+	u32 word_count;
+	u32 data_type;
+	u32 fs_cond;		/* VI frame start condition of the channel */
+	/* if set, the shot is fired from the CPU (MMIO) instead */
+	int (*mmio_shot)(void *priv);
+	void *priv;
+};
+
+#if IS_ENABLED(CONFIG_GRATE_HOST1X) && defined(CONFIG_ARCH_TEGRA_124_SOC)
+extern struct platform_driver tegra124_isp_driver;
+
+struct tegra_isp *tegra124_isp_get(struct device_node *np);
+void tegra124_isp_put(struct tegra_isp *isp);
+struct device *tegra124_isp_dev(struct tegra_isp *isp);
+u32 tegra124_isp_vi_dest(struct tegra_isp *isp);
+void tegra124_isp_layout(unsigned int width, unsigned int height,
+			 struct tegra_isp_layout *lay);
+int tegra124_isp_open(struct tegra_isp *isp, unsigned int width,
+		      unsigned int height, const struct tegra_isp_vi_shot *shot);
+int tegra124_isp_warmup(struct tegra_isp *isp,
+			const struct tegra_isp_vi_shot *shot);
+int tegra124_isp_frame(struct tegra_isp *isp, dma_addr_t addr,
+		       const struct tegra_isp_vi_shot *shot);
+void tegra124_isp_close(struct tegra_isp *isp);
+#else
+#include <linux/err.h>
+static inline struct tegra_isp *tegra124_isp_get(struct device_node *np)
+{
+	return ERR_PTR(-ENODEV);
+}
+static inline void tegra124_isp_put(struct tegra_isp *isp) { }
+static inline struct device *tegra124_isp_dev(struct tegra_isp *isp)
+{
+	return NULL;
+}
+static inline u32 tegra124_isp_vi_dest(struct tegra_isp *isp) { return 0; }
+static inline void tegra124_isp_layout(unsigned int width, unsigned int height,
+				       struct tegra_isp_layout *lay) { }
+static inline int tegra124_isp_open(struct tegra_isp *isp, unsigned int width,
+				    unsigned int height,
+				    const struct tegra_isp_vi_shot *shot)
+{
+	return -ENODEV;
+}
+static inline int tegra124_isp_warmup(struct tegra_isp *isp,
+				      const struct tegra_isp_vi_shot *shot)
+{
+	return -ENODEV;
+}
+static inline int tegra124_isp_frame(struct tegra_isp *isp, dma_addr_t addr,
+				     const struct tegra_isp_vi_shot *shot)
+{
+	return -ENODEV;
+}
+static inline void tegra124_isp_close(struct tegra_isp *isp) { }
+#endif
+
+#endif

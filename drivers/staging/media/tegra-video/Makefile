@@ -6,6 +6,9 @@ tegra-video-objs := \
 		csi.o
 
 tegra-video-$(CONFIG_GRATE_HOST1X) += host1x-compat.o
+ifdef CONFIG_ARCH_TEGRA_124_SOC
+tegra-video-$(CONFIG_GRATE_HOST1X) += tegra124-isp.o
+endif
 
 tegra-video-$(CONFIG_ARCH_TEGRA_2x_SOC)  += tegra20.o
 tegra-video-$(CONFIG_ARCH_TEGRA_3x_SOC)  += tegra20.o
