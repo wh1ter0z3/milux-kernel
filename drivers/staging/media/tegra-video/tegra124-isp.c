@@ -253,6 +253,23 @@ static bool isp_steady;
 module_param(isp_steady, bool, 0644);
 MODULE_PARM_DESC(isp_steady, "Tegra124 ISP: send the container's steady-state records after the working configuration (diagnostics)");
 
+/*
+ * The stock MIUI camera, when it switches the sensor mode while streaming,
+ * runs its two 8x8 warm-up jobs with a working configuration already loaded
+ * (the previous mode's), and those complete within the frame on the sensor's
+ * normal line (720p: 24 ms after frame start, 11 ISP clocks per pixel). Our
+ * warm-ups follow the opening configuration, whose geometry words are
+ * placeholders (tile engine 0xc00 = one row, 0xc02 width 0, statistics
+ * windows 0x0), and need about 33 ISP clocks per pixel. isp_warmup_real sends
+ * the working configuration for the frame size before the warm-ups too (and
+ * again after them), so that the warm-ups may run on the sensor's own line
+ * (with isp_clk_per_px=0 on the VI side).
+ */
+static bool isp_warmup_real;
+module_param(isp_warmup_real, bool, 0644);
+MODULE_PARM_DESC(isp_warmup_real,
+		 "Tegra124 ISP: send the working configuration before the warm-ups as well (stock mode-switch order; experimental)");
+
 static uint isp_ispintf = 3;
 module_param(isp_ispintf, uint, 0644);
 MODULE_PARM_DESC(isp_ispintf, "Tegra124 ISP: VI_CSI_n ISPINTF_CONFIG value written by method (stock 3)");
@@ -1300,30 +1317,38 @@ int tegra124_isp_warmup(struct tegra_isp *isp,
 		goto unlock;
 	}
 
-	for (i = 0; i < isp->nrecs && !err; i++) {
+	for (i = 0; i < isp->nrecs; i++) {
 		const struct isp_rec *r = &isp->recs[i];
 
-		switch (r->type) {
-		case ISP_REC_WARMUP:
-		case ISP_REC_PLAIN:
-			isp_step(isp, "warm-up: record %u type %u", i, r->type);
-			err = isp_run_record(isp, r, shot);
-			break;
-		case ISP_REC_REAL:
-			if (r->width == isp->width && r->height == isp->height &&
-			    !isp_formula)
-				real = r;
-			else if (!r->width && !fallback)
-				fallback = r;
-			break;
-		}
+		if (r->type != ISP_REC_REAL)
+			continue;
+		if (r->width == isp->width && r->height == isp->height &&
+		    !isp_formula)
+			real = r;
+		else if (!r->width && !fallback)
+			fallback = r;
 	}
 
-	if (!err && !real) {
+	if (!real) {
 		dev_info(isp->dev,
 			 "no recorded configuration for %ux%u, geometry by formula\n",
 			 isp->width, isp->height);
 		real = fallback;
+	}
+
+	if (isp_warmup_real && real) {
+		isp_step(isp, "working configuration %ux%u before the warm-ups",
+			 real->width, real->height);
+		err = isp_run_record(isp, real, NULL);
+	}
+
+	for (i = 0; i < isp->nrecs && !err; i++) {
+		const struct isp_rec *r = &isp->recs[i];
+
+		if (r->type != ISP_REC_WARMUP && r->type != ISP_REC_PLAIN)
+			continue;
+		isp_step(isp, "warm-up: record %u type %u", i, r->type);
+		err = isp_run_record(isp, r, shot);
 	}
 
 	if (!err && real)
