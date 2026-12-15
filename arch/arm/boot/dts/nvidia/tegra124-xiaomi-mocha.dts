@@ -2668,7 +2668,7 @@
 		device-chemistry = "lithium-ion-polymer";
 
 		charge-full-design-microamp-hours = <6520000>;
-		energy-full-design-microwatt-hours = <2478000>;
+		energy-full-design-microwatt-hours = <25201000>;
 
 		voltage-min-design-microvolt = <4300000>;
 		voltage-max-design-microvolt = <4350000>;
