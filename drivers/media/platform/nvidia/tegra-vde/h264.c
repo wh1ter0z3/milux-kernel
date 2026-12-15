@@ -56,7 +56,7 @@ struct h264_reflists {
 	struct v4l2_h264_reference b1[V4L2_H264_NUM_DPB_ENTRIES];
 };
 
-static int tegra_vde_wait_mbe(struct tegra_vde *vde)
+int tegra_vde_wait_mbe(struct tegra_vde *vde)
 {
 	u32 tmp;
 
@@ -144,7 +144,7 @@ static int tegra124_vde_setup_mbe_pocs(struct tegra_vde *vde,
 	return 0;
 }
 
-static void tegra_vde_mbe_set_0xa_reg(struct tegra_vde *vde, int reg, u32 val)
+void tegra_vde_mbe_set_0xa_reg(struct tegra_vde *vde, int reg, u32 val)
 {
 	tegra_vde_writel(vde, 0xA0000000 | (reg << 24) | (val & 0xFFFF),
 			 vde->mbe, 0x80);
@@ -185,7 +185,7 @@ static int tegra_vde_wait_bsev(struct tegra_vde *vde, bool wait_dma)
 	return 0;
 }
 
-static int tegra_vde_push_to_bsev_icmdqueue(struct tegra_vde *vde,
+int tegra_vde_push_to_bsev_icmdqueue(struct tegra_vde *vde,
 					    u32 value, bool wait_dma)
 {
 	tegra_vde_writel(vde, value, vde->bsev, ICMDQUE_WR);
@@ -879,7 +879,7 @@ static void tegra_vde_decode_abort(struct tegra_vde *vde)
 	up(&vde->lock);
 }
 
-static int tegra_vde_decode_end(struct tegra_vde *vde)
+int tegra_vde_decode_end(struct tegra_vde *vde)
 {
 	unsigned int read_bytes, macroblocks_nb;
 	struct device *dev = vde->dev;

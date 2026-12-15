@@ -138,6 +138,7 @@ struct tegra_vde {
 	struct iova *iova_resv_last_page;
 	const struct tegra_vde_soc *soc;
 	struct tegra_vde_bo *secure_bo;
+	struct tegra_vde_bo *mpeg2_bo;	/* MBE working buffer (MPEG-2) */
 	dma_addr_t bitstream_data_addr;
 	dma_addr_t iram_lists_addr;
 	u32 *iram;
@@ -162,9 +163,16 @@ struct tegra_ctx_h264 {
 	const struct v4l2_ctrl_h264_pps *pps;
 };
 
+struct tegra_ctx_mpeg2 {
+	const struct v4l2_ctrl_mpeg2_sequence *sequence;
+	const struct v4l2_ctrl_mpeg2_picture *picture;
+	const struct v4l2_ctrl_mpeg2_quantisation *quantisation;
+};
+
 struct tegra_ctx {
 	struct tegra_vde *vde;
 	struct tegra_ctx_h264 h264;
+	struct tegra_ctx_mpeg2 mpeg2;
 	struct work_struct work;
 	struct v4l2_fh fh;
 	struct v4l2_ctrl_handler hdl;
@@ -203,6 +211,15 @@ void tegra_vde_set_bits(struct tegra_vde *vde, u32 mask, void __iomem *base,
 
 int tegra_vde_h264_decode_run(struct tegra_ctx *ctx);
 int tegra_vde_h264_decode_wait(struct tegra_ctx *ctx);
+int tegra_vde_mpeg2_decode_run(struct tegra_ctx *ctx);
+int tegra_vde_mpeg2_decode_wait(struct tegra_ctx *ctx);
+
+/* shared by the H.264 and MPEG-2 decoders */
+int tegra_vde_wait_mbe(struct tegra_vde *vde);
+void tegra_vde_mbe_set_0xa_reg(struct tegra_vde *vde, int reg, u32 val);
+int tegra_vde_push_to_bsev_icmdqueue(struct tegra_vde *vde, u32 value,
+				     bool wait_dma);
+int tegra_vde_decode_end(struct tegra_vde *vde);
 
 int tegra_vde_iommu_init(struct tegra_vde *vde);
 void tegra_vde_iommu_deinit(struct tegra_vde *vde);

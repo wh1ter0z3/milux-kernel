@@ -44,7 +44,18 @@ static const struct v4l2_ctrl_config ctrl_cfgs[] = {
 		.min = V4L2_MPEG_VIDEO_H264_LEVEL_1_0,
 		.max = V4L2_MPEG_VIDEO_H264_LEVEL_5_1,
 	},
+	/* Tegra124 only */
+	{	.id = V4L2_CID_STATELESS_MPEG2_SEQUENCE,	},
+	{	.id = V4L2_CID_STATELESS_MPEG2_PICTURE,		},
+	{	.id = V4L2_CID_STATELESS_MPEG2_QUANTISATION,	},
 };
+
+static bool tegra_ctrl_is_mpeg2(u32 id)
+{
+	return id == V4L2_CID_STATELESS_MPEG2_SEQUENCE ||
+	       id == V4L2_CID_STATELESS_MPEG2_PICTURE ||
+	       id == V4L2_CID_STATELESS_MPEG2_QUANTISATION;
+}
 
 static inline struct tegra_ctx *file_to_tegra_ctx(struct file *file)
 {
@@ -63,6 +74,15 @@ static void tegra_set_control_data(struct tegra_ctx *ctx, void *data, u32 id)
 	case V4L2_CID_STATELESS_H264_PPS:
 		ctx->h264.pps = data;
 		break;
+	case V4L2_CID_STATELESS_MPEG2_SEQUENCE:
+		ctx->mpeg2.sequence = data;
+		break;
+	case V4L2_CID_STATELESS_MPEG2_PICTURE:
+		ctx->mpeg2.picture = data;
+		break;
+	case V4L2_CID_STATELESS_MPEG2_QUANTISATION:
+		ctx->mpeg2.quantisation = data;
+		break;
 	}
 }
 
@@ -71,7 +91,7 @@ void tegra_vde_prepare_control_data(struct tegra_ctx *ctx, u32 id)
 	unsigned int i;
 
 	for (i = 0; i < ARRAY_SIZE(ctrl_cfgs); i++) {
-		if (ctx->ctrls[i]->id == id) {
+		if (ctx->ctrls[i] && ctx->ctrls[i]->id == id) {
 			tegra_set_control_data(ctx, ctx->ctrls[i]->p_cur.p, id);
 			return;
 		}
@@ -797,6 +817,12 @@ static int tegra_init_ctrls(struct tegra_ctx *ctx)
 
 	for (i = 0; i < ARRAY_SIZE(ctrl_cfgs); i++) {
 		struct v4l2_ctrl_config cfg = ctrl_cfgs[i];
+
+		if (tegra_ctrl_is_mpeg2(cfg.id) &&
+		    !ctx->vde->soc->supports_high_profile) {
+			ctx->ctrls[i] = NULL;
+			continue;
+		}
 
 		if (cfg.id == V4L2_CID_MPEG_VIDEO_H264_PROFILE &&
 		    ctx->vde->soc->supports_high_profile) {

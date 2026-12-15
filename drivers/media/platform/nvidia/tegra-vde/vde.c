@@ -434,6 +434,14 @@ static int tegra_vde_probe(struct platform_device *pdev)
 		goto err_pm_runtime;
 	}
 
+	/* MPEG-2: MBE working buffer, 2 x 0x60 bytes per macroblock (MP@HL) */
+	if (vde->soc->supports_high_profile) {
+		err = tegra_vde_alloc_bo(vde, &vde->mpeg2_bo, DMA_BIDIRECTIONAL,
+					 8160 * 0x60 * 2);
+		if (err)
+			goto err_free_secure_bo;
+	}
+
 	err = tegra_vde_v4l2_init(vde);
 	if (err) {
 		dev_err(dev, "Failed to initialize V4L2: %d\n", err);
@@ -443,6 +451,8 @@ static int tegra_vde_probe(struct platform_device *pdev)
 	return 0;
 
 err_free_secure_bo:
+	if (vde->mpeg2_bo)
+		tegra_vde_free_bo(vde->mpeg2_bo);
 	tegra_vde_free_bo(vde->secure_bo);
 err_pm_runtime:
 	pm_runtime_dont_use_autosuspend(dev);
@@ -463,6 +473,8 @@ static void tegra_vde_remove(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 
 	tegra_vde_v4l2_deinit(vde);
+	if (vde->mpeg2_bo)
+		tegra_vde_free_bo(vde->mpeg2_bo);
 	tegra_vde_free_bo(vde->secure_bo);
 
 	/*
@@ -556,6 +568,22 @@ static const struct tegra_coded_fmt_desc tegra124_coded_fmts[] = {
 		.decoded_fmts = tegra124_decoded_fmts,
 		.decode_run = tegra_vde_h264_decode_run,
 		.decode_wait = tegra_vde_h264_decode_wait,
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_MPEG2_SLICE,
+		/* MP@HL; progressive frames */
+		.frmsize = {
+			.min_width = 16,
+			.max_width = 1920,
+			.step_width = 16,
+			.min_height = 16,
+			.max_height = 1088,
+			.step_height = 16,
+		},
+		.num_decoded_fmts = ARRAY_SIZE(tegra124_decoded_fmts),
+		.decoded_fmts = tegra124_decoded_fmts,
+		.decode_run = tegra_vde_mpeg2_decode_run,
+		.decode_wait = tegra_vde_mpeg2_decode_wait,
 	},
 };
 
