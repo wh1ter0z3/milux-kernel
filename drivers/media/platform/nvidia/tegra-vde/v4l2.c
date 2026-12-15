@@ -689,6 +689,15 @@ static int tegra_try_coded_fmt(struct file *file, void *priv,
 				       &pix_mp->height,
 				       &desc->frmsize);
 
+	/* the per-dimension limits allow more macroblocks than the hardware */
+	if (soc->max_mbs) {
+		unsigned int mbs_w = DIV_ROUND_UP(pix_mp->width, 16);
+		unsigned int max_h = soc->max_mbs / mbs_w * 16;
+
+		if (pix_mp->height > max_h)
+			pix_mp->height = max_h;
+	}
+
 	pix_mp->plane_fmt[0].sizeimage = max(ALIGN(size, SXE_BUFFER), SZ_2M);
 	pix_mp->field = V4L2_FIELD_NONE;
 	pix_mp->num_planes = 1;
