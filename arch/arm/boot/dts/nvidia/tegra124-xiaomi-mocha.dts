@@ -1670,6 +1670,17 @@
 		};
 	};
 
+	/*
+	 * Security Engine: only used to save its context for the boot ROM before LP0
+	 * (tegra124-se-lp0; PMC_SCRATCH43 points at it, the SRK goes to the PMC secure scratch).
+	 */
+	crypto@70012000 {
+		compatible = "nvidia,tegra124-se";
+		reg = <0x0 0x70012000 0x0 0x2000>;
+		clocks = <&tegra_car TEGRA124_CLK_SE>, <&tegra_car TEGRA124_CLK_ENTROPY>;
+		clock-names = "se", "entropy";
+	};
+
 	memory-controller@70019000 {
 		emc-timings-0 {
 			/* Hynix H9CKNNNBKTMTDR DDR3 924MHz */
