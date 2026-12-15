@@ -481,15 +481,23 @@ static int isp_run(struct tegra_isp *isp, const struct tegra_isp_vi_shot *shot,
 	if (isp->broken)
 		return -EIO;
 
+	/*
+	 * host1x_init_job() clears job->bo.vaddr, so it has to come before the
+	 * command buffer is allocated: the other way round the buffer leaks and
+	 * host1x_soc_channel_submit() appends its RESTART opcode through a NULL
+	 * pointer (oops in the first job of every session).
+	 */
 	memset(job, 0, sizeof(*job));
+	host1x_init_job(job, host1x_syncpt_get(isp->sp), isp->fence_context);
 
 	err = host1x_bo_alloc_data(isp->host, &job->bo,
 				   (isp->n + 8) * sizeof(u32), true);
-	if (err)
+	if (err) {
+		host1x_cleanup_job(isp->host, job);
 		return err;
+	}
 
 	memcpy(job->bo.vaddr, isp->cmd, isp->n * sizeof(u32));
-	host1x_init_job(job, host1x_syncpt_get(isp->sp), isp->fence_context);
 	job->num_words = isp->n;
 	job->num_incrs = isp->incrs;
 
