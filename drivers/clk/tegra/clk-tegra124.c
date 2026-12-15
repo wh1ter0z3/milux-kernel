@@ -367,6 +367,7 @@ static struct tegra_clk_pll_params pll_c4_params = {
 	.ext_misc_reg[0] = 0x5ac,
 	.ext_misc_reg[1] = 0x5b0,
 	.ext_misc_reg[2] = 0x5b4,
+	.max_p = 14,
 	.freq_table = pll_c4_freq_table,
 	.flags = TEGRA_PLL_USE_LOCK | TEGRA_PLL_HAS_LOCK_ENABLE,
 };
