@@ -234,6 +234,11 @@ struct tegra_vi_channel {
 
 	bool hflip:1;
 	bool vflip:1;
+
+	/* Tegra124: VI clock this channel needs while it streams (Hz, 0 = none) */
+	unsigned long vi_clk_need;
+	/* Tegra124: a memory write timed out, reset the channel before the next shot */
+	bool mw_recover;
 };
 
 /**

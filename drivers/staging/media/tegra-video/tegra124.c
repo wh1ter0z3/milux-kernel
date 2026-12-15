@@ -22,6 +22,7 @@
 #include <linux/delay.h>
 #include <linux/kthread.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 
 #include "host1x-compat.h"
@@ -157,6 +158,42 @@ static bool isp_vi_mmio;
 module_param(isp_vi_mmio, bool, 0644);
 MODULE_PARM_DESC(isp_vi_mmio,
 		 "Tegra124 ISP: fire the VI shot by MMIO instead of by host1x method");
+
+/*
+ * VI clock. 204 MHz (PLL_P / 2) is the default: the VI takes one pixel per
+ * clock, which is too slow for the IMX179 at full width (3280 pixels in a
+ * 13.27 us line = 247 Mpix/s on average, 259.2 Mpix/s within the line); the
+ * memory writer then never acknowledges the frame (MW_ACK_DONE timeouts).
+ * While a channel streams, the clock is raised to the source's pixel rate
+ * plus 20 % (rounded up to what the divider can make), up to vi_clk_max_hz.
+ *
+ * Core voltage: NVIDIA's Tegra124 core DVFS table (L4T R21 tegra12_dvfs.c,
+ * "vi") allows 408 MHz (speedo 0 process 0; 420 MHz otherwise) from 825 mV,
+ * 480 MHz from 900 mV and 600 MHz from 950 mV. The VI has no core-domain
+ * vote (it sits in the VENC partition domain), so it relies on the PMC floor
+ * (tegra_pmc.core_floor_uv, 900 mV by default): the default cap of 408 MHz
+ * (PLL_P / 1) needs 825 mV, inside the floor with 75 mV to spare. Do not
+ * raise the cap above 480 MHz without a core-domain vote for the VI.
+ */
+static uint vi_clk_max_hz = 408000000;
+module_param(vi_clk_max_hz, uint, 0644);
+MODULE_PARM_DESC(vi_clk_max_hz,
+		 "Tegra124: highest VI clock while streaming (Hz, default 408 MHz; 204 MHz = fixed)");
+
+static bool vi_trace;
+module_param(vi_trace, bool, 0644);
+MODULE_PARM_DESC(vi_trace,
+		 "Tegra124: log stream start/stop steps (KERN_NOTICE, for pstore/ramoops after a hang)");
+
+#define vi_step(chan, fmt, ...)						\
+	do {								\
+		if (vi_trace)						\
+			dev_notice(&(chan)->video.dev, "step: " fmt "\n",	\
+				   ##__VA_ARGS__);			\
+	} while (0)
+
+/* serialises the VI clock changes of both channels */
+static DEFINE_MUTEX(tegra124_vi_clk_lock);
 
 static bool pp_single_shot;
 module_param(pp_single_shot, bool, 0644);
@@ -409,6 +446,20 @@ static int tegra124_channel_capture_frame(struct tegra_vi_channel *chan,
 	u32 thresh, value, fs_thresh;
 	int err;
 
+	/*
+	 * A frame whose memory write never completed leaves the writer stuck
+	 * on it: reset the channel (and the CSI side) before the next shot,
+	 * so that later frames and the stream stop find it idle.
+	 */
+	if (READ_ONCE(chan->mw_recover)) {
+		WRITE_ONCE(chan->mw_recover, false);
+		dev_warn_ratelimited(&chan->video.dev,
+				     "VI_CSI_%u: resetting after a memory write timeout (error 0x%08x)\n",
+				     portno,
+				     vi_csi_read(chan, portno, TEGRA_VI_CSI_ERROR_STATUS));
+		tegra124_channel_capture_error_recover(chan);
+	}
+
 	vi_csi_write(chan, portno, TEGRA_VI_CSI_SURFACE0_OFFSET_MSB,
 		     upper_32_bits((u64)buf->addr));
 	vi_csi_write(chan, portno, TEGRA_VI_CSI_SURFACE0_OFFSET_LSB,
@@ -474,6 +525,8 @@ static void tegra124_channel_capture_done(struct tegra_vi_channel *chan,
 		spin_unlock(&chan->sp_incr_lock[0]);
 		dev_err_ratelimited(&chan->video.dev,
 				    "MW_ACK_DONE syncpt timeout: %d\n", ret);
+		/* the start thread resets the channel before its next shot */
+		WRITE_ONCE(chan->mw_recover, true);
 	}
 
 	release_buffer(chan, buf, state);
@@ -546,6 +599,74 @@ static int chan_capture_kthread_finish(void *data)
 	return 0;
 }
 
+static s64 tegra124_source_pixel_rate(struct tegra_vi_channel *chan)
+{
+	struct v4l2_subdev *src = tegra_channel_get_remote_source_subdev(chan);
+	struct v4l2_ctrl *ctrl;
+
+	if (!src || !src->ctrl_handler)
+		return 0;
+
+	ctrl = v4l2_ctrl_find(src->ctrl_handler, V4L2_CID_PIXEL_RATE);
+
+	return ctrl ? v4l2_ctrl_g_ctrl_int64(ctrl) : 0;
+}
+
+/*
+ * Set the VI clock to what the streaming channels need: the default rate,
+ * or above it the highest pixel rate + 20 %, capped at vi_clk_max_hz.
+ */
+static void tegra124_vi_update_clock(struct tegra_vi_channel *chan, bool on)
+{
+	struct tegra_vi *vi = chan->vi;
+	unsigned long base = vi->soc->vi_max_clk_hz;
+	unsigned long cap = max_t(unsigned long, vi_clk_max_hz, base);
+	unsigned long need = 0, rate, old;
+	struct tegra_vi_channel *c;
+	s64 pixel_rate;
+	int err;
+
+	if (on) {
+		pixel_rate = tegra124_source_pixel_rate(chan);
+		if (pixel_rate > 0)
+			need = min_t(u64, div_u64(pixel_rate * 6, 5), ULONG_MAX);
+		if (need > cap)
+			dev_warn(&chan->video.dev,
+				 "pixel rate %lld needs a %lu Hz VI clock, capped at %lu Hz: expect MW_ACK_DONE timeouts\n",
+				 pixel_rate, need, cap);
+	}
+
+	mutex_lock(&tegra124_vi_clk_lock);
+
+	chan->vi_clk_need = need;
+
+	rate = base;
+	list_for_each_entry(c, &vi->vi_chans, list)
+		rate = max(rate, c->vi_clk_need);
+	rate = min(rate, cap);
+
+	/* the divider rounds down: if that falls short, take the cap */
+	if (rate > base) {
+		long r = clk_round_rate(vi->clk, rate);
+
+		if (r > 0 && r < rate)
+			rate = cap;
+	}
+
+	old = clk_get_rate(vi->clk);
+	if (clk_round_rate(vi->clk, rate) != old) {
+		err = clk_set_rate(vi->clk, rate);
+		if (err)
+			dev_err(&chan->video.dev, "VI clock %lu Hz: %d\n",
+				rate, err);
+		else
+			dev_info(&chan->video.dev, "VI clock %lu -> %lu Hz\n",
+				 old, clk_get_rate(vi->clk));
+	}
+
+	mutex_unlock(&tegra124_vi_clk_lock);
+}
+
 static int tegra124_vi_start_streaming(struct vb2_queue *vq, u32 count)
 {
 	struct tegra_vi_channel *chan = vb2_get_drv_priv(vq);
@@ -567,8 +688,14 @@ static int tegra124_vi_start_streaming(struct vb2_queue *vq, u32 count)
 	if (ret < 0)
 		goto error_pipeline_start;
 
+	vi_step(chan, "start VI_CSI_%u %ux%u%s", portno, chan->format.width,
+		chan->format.height, chan->vi->isp ? " through the ISP" : "");
+	tegra124_vi_update_clock(chan, true);
+
+	chan->mw_recover = false;
 	tegra124_channel_vi_soft_reset(chan);
 	tegra124_channel_capture_setup(chan);
+	vi_step(chan, "VI channel set up");
 
 	if (chan->vi->isp) {
 		struct tegra_isp_vi_shot shot;
@@ -580,9 +707,11 @@ static int tegra124_vi_start_streaming(struct vb2_queue *vq, u32 count)
 			goto error_set_stream;
 	}
 
+	vi_step(chan, "sensor on");
 	ret = tegra_channel_set_stream(chan, true);
 	if (ret < 0)
 		goto error_isp;
+	vi_step(chan, "sensor streaming");
 
 	if (chan->vi->isp) {
 		struct tegra_isp_vi_shot shot;
@@ -635,6 +764,7 @@ error_isp:
 		tegra124_isp_close(chan->vi->isp);
 error_set_stream:
 	video_device_pipeline_stop(&chan->video);
+	tegra124_vi_update_clock(chan, false);
 error_pipeline_start:
 	tegra_channel_release_buffers(chan, VB2_BUF_STATE_QUEUED);
 	return ret;
@@ -654,15 +784,24 @@ static void tegra124_vi_stop_streaming(struct vb2_queue *vq)
 		chan->kthread_finish_capture = NULL;
 	}
 
-	tegra_channel_release_buffers(chan, VB2_BUF_STATE_ERROR);
+	vi_step(chan, "stop: capture threads stopped, sensor off");
 	tegra_channel_set_stream(chan, false);
 	if (chan->vi->isp)
 		tegra124_isp_close(chan->vi->isp);
-	video_device_pipeline_stop(&chan->video);
 
-	/* leave the channel idle, as the vendor driver does after a capture */
+	/*
+	 * Leave the channel idle, as the vendor driver does after a capture,
+	 * and reset it before the buffers go back: after a memory write
+	 * timeout the writer may still own one of them.
+	 */
 	vi_csi_write(chan, chan->portnos[0], TEGRA_VI_CSI_IMAGE_DEF, 0);
 	tegra124_channel_vi_soft_reset(chan);
+	chan->mw_recover = false;
+
+	tegra_channel_release_buffers(chan, VB2_BUF_STATE_ERROR);
+	video_device_pipeline_stop(&chan->video);
+	tegra124_vi_update_clock(chan, false);
+	vi_step(chan, "stopped");
 }
 
 /* VI pixel memory formats used here (Tegra210 numbering) */
