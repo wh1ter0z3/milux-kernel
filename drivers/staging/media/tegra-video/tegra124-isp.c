@@ -224,6 +224,12 @@ static uint isp_pllc4_hz = 420000000;
 module_param(isp_pllc4_hz, uint, 0644);
 MODULE_PARM_DESC(isp_pllc4_hz, "Tegra124 ISP: PLL_C4 rate with isp_clk_src=1 (Hz, default 420 MHz as stock; 600000000 = the r156 rate)");
 
+/* the PLL_C4 rate a session runs at unless the VI side asks for another */
+unsigned long tegra124_isp_pllc4_rate(void)
+{
+	return isp_clk_src == 1 ? isp_pllc4_hz : 0;
+}
+
 /*
  * Which event of a queued frame releases the next frame job: 5 STATS_DONE
  * (as the stock camera's tick), 4 OP_DONE (output written).
@@ -1065,7 +1071,8 @@ static void isp_free_session(struct tegra_isp *isp)
  * it. Called before the sensor starts streaming.
  */
 int tegra124_isp_open(struct tegra_isp *isp, unsigned int width,
-		      unsigned int height, const struct tegra_isp_vi_shot *shot)
+		      unsigned int height, unsigned long pllc4_hz,
+		      const struct tegra_isp_vi_shot *shot)
 {
 	unsigned int i;
 	int err;
@@ -1159,6 +1166,8 @@ int tegra124_isp_open(struct tegra_isp *isp, unsigned int width,
 
 	isp->clk_parent_saved = NULL;
 	err = -ENOENT;
+	if (!pllc4_hz)
+		pllc4_hz = isp_pllc4_hz;
 	if (isp_clk_src == 1) {
 		/* ISP-B is a gate below the "isp" mux/divider */
 		struct clk *mux = clk_get_parent(isp->clk);
@@ -1169,7 +1178,7 @@ int tegra124_isp_open(struct tegra_isp *isp, unsigned int width,
 
 			int e1, e2 = 0, e3 = 0;
 
-			e1 = clk_set_rate(pllc4, isp_pllc4_hz);
+			e1 = clk_set_rate(pllc4, pllc4_hz);
 			if (!e1)
 				e2 = clk_set_parent(mux, pllc4);
 			if (!e1 && !e2)
@@ -1178,8 +1187,8 @@ int tegra124_isp_open(struct tegra_isp *isp, unsigned int width,
 			if (!e1 && !e2)
 				isp->clk_parent_saved = old;
 			if (err)
-				dev_warn(isp->dev, "PLL_C4 %u Hz: rate %d parent %d mux rate %d (pll_c4 %lu Hz)\n",
-					 isp_pllc4_hz, e1, e2, e3, clk_get_rate(pllc4));
+				dev_warn(isp->dev, "PLL_C4 %lu Hz: rate %d parent %d mux rate %d (pll_c4 %lu Hz)\n",
+					 pllc4_hz, e1, e2, e3, clk_get_rate(pllc4));
 			clk_put(pllc4);
 		}
 	}

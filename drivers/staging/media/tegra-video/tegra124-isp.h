@@ -58,8 +58,10 @@ unsigned long tegra124_isp_clk_rate(struct tegra_isp *isp);
 bool tegra124_isp_on_pllc4(struct tegra_isp *isp);
 void tegra124_isp_layout(unsigned int width, unsigned int height,
 			 struct tegra_isp_layout *lay);
+unsigned long tegra124_isp_pllc4_rate(void);
 int tegra124_isp_open(struct tegra_isp *isp, unsigned int width,
-		      unsigned int height, const struct tegra_isp_vi_shot *shot);
+		      unsigned int height, unsigned long pllc4_hz,
+		      const struct tegra_isp_vi_shot *shot);
 int tegra124_isp_warmup(struct tegra_isp *isp,
 			const struct tegra_isp_vi_shot *shot);
 int tegra124_isp_frame(struct tegra_isp *isp, dma_addr_t addr,
@@ -90,8 +92,12 @@ static inline unsigned long tegra124_isp_clk_rate(struct tegra_isp *isp)
 }
 static inline void tegra124_isp_layout(unsigned int width, unsigned int height,
 				       struct tegra_isp_layout *lay) { }
+static inline unsigned long tegra124_isp_pllc4_rate(void)
+{
+	return 0;
+}
 static inline int tegra124_isp_open(struct tegra_isp *isp, unsigned int width,
-				    unsigned int height,
+				    unsigned int height, unsigned long pllc4_hz,
 				    const struct tegra_isp_vi_shot *shot)
 {
 	return -ENODEV;
