@@ -37,6 +37,8 @@
 #define PMC_CTRL_SIDE_EFFECT_LP0 (1 << 14) /* enter LP0 when CPU pwr gated */
 
 #define PMC_PLLP_WB0_OVERRIDE		0xf8
+#define PMC_SCRATCH2			0x58
+#define PMC_PLLM_WB0_OVERRIDE		0x1dc
 #define PMC_IO_DPD_REQ			0x1b8
 #define PMC_IO_DPD_STATUS		0x1bc
 
@@ -706,6 +708,23 @@ tegra30_tear_down_core:
  * r10= SoC ID
  */
 tegra30_switch_cpu_to_clk32k:
+	/*
+	 * LP0 (Mi Pad, through TLK): the core powers off, so leave the PLLs alone and let the PMC
+	 * restart PLLM on the wake (BCT parameters from SCRATCH2) for the boot ROM's SDRAM restore, as
+	 * the vendor kernel does. Clearing PLLM_ENABLE as LP1 does would keep PLLM off under the PMC
+	 * override the bootloader enabled, and the warm boot would never reach SDRAM.
+	 */
+	ldr	r0, [r4, #PMC_CTRL]
+	tst	r0, #PMC_CTRL_SIDE_EFFECT_LP0
+	beq	1f
+	ldr	r0, [r4, #PMC_SCRATCH2]
+	str	r0, [r4, #PMC_PLLM_WB0_OVERRIDE]
+	ldr	r0, [r4, #PMC_PLLP_WB0_OVERRIDE]
+	orr	r0, r0, #((1 << 12) | (1 << 11))	@ PLLM_ENABLE, PLLM_OVERRIDE_ENABLE
+	str	r0, [r4, #PMC_PLLP_WB0_OVERRIDE]
+	dsb
+	ret	lr
+1:
 	/*
 	 * start by jumping to CLKM to safely disable PLLs, then jump to
 	 * CLKS.
