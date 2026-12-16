@@ -622,7 +622,7 @@ static int tegra_vde_setup_hw_context(struct tegra_vde *vde,
 	tegra_vde_writel(vde, value, vde->sxe, 0x4C);
 
 	value = 0x03800000;
-	value |= bitstream_data_size & GENMASK(19, 15);
+	value |= bitstream_data_size & tegra_vde_sxe_size_mask(vde);
 
 	tegra_vde_writel(vde, value, vde->sxe, 0x68);
 
@@ -1327,6 +1327,12 @@ int tegra_vde_h264_decode_run(struct tegra_ctx *ctx)
 	struct tegra_vde_h264_decoder_ctx h264;
 	struct tegra_vde *vde = ctx->vde;
 	int err;
+
+	if (bitstream_size > tegra_vde_sxe_size_mask(vde)) {
+		dev_err(vde->dev, "Too large coded frame: %zu bytes\n",
+			bitstream_size);
+		return -EINVAL;
+	}
 
 	err = tegra_vde_h264_setup_context(ctx, &h264);
 	if (err)

@@ -194,7 +194,8 @@ static int tegra_mpeg2_setup(struct tegra_ctx *ctx, dma_addr_t bs_addr,
 		!large << 23 | 0x01000000;
 	tegra_vde_writel(vde, value, vde->sxe, 0x100);
 
-	tegra_vde_writel(vde, 0x03800000 | (bs_size & GENMASK(19, 15)),
+	tegra_vde_writel(vde, 0x03800000 |
+			 (bs_size & tegra_vde_sxe_size_mask(vde)),
 			 vde->sxe, 0x68);
 	tegra_vde_writel(vde, bs_addr, vde->sxe, 0x6C);
 	tegra_vde_writel(vde, 0x00000000, vde->sxe, 0xDC);
@@ -255,6 +256,11 @@ int tegra_vde_mpeg2_decode_run(struct tegra_ctx *ctx)
 
 	if (ctx->mpeg2.sequence->chroma_format != 1)
 		return -EOPNOTSUPP;
+
+	if (bs_size > tegra_vde_sxe_size_mask(vde)) {
+		dev_err(dev, "Too large coded frame: %zu bytes\n", bs_size);
+		return -EINVAL;
+	}
 
 	v4l2_m2m_buf_copy_metadata(src, dst);
 

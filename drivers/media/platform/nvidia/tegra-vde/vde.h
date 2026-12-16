@@ -232,6 +232,17 @@ u32 tegra_vde_readl(struct tegra_vde *vde, void __iomem *base, u32 offset);
 void tegra_vde_set_bits(struct tegra_vde *vde, u32 mask, void __iomem *base,
 			u32 offset);
 
+/*
+ * Coded data size for SXE 0x68, a multiple of SXE_BUFFER: Tegra20/30 take
+ * bits 19:15 (up to 1 MiB), Tegra124 bits 22:15 as NVIDIA's firmware
+ * programs it (up to 8 MiB; 4K intra frames are often above 1 MiB).
+ */
+static inline u32 tegra_vde_sxe_size_mask(struct tegra_vde *vde)
+{
+	return vde->soc->supports_high_profile ? GENMASK(22, 15) :
+						 GENMASK(19, 15);
+}
+
 int tegra_vde_h264_decode_run(struct tegra_ctx *ctx);
 int tegra_vde_h264_decode_wait(struct tegra_ctx *ctx);
 int tegra_vde_mpeg2_decode_run(struct tegra_ctx *ctx);
