@@ -361,6 +361,12 @@ static void *tegra_lp0_iram;
  */
 #define TEGRA_LP0_DEBUG_LP1_STATE	BIT(0)
 #define TEGRA_LP0_DEBUG_NO_SIDE_EFFECT	BIT(1)
+/*
+ * bit 2: TLK's LP1 power_state with tegra_resume as the non-secure entry. TLK's LP0 branch does not
+ * fill its TZRAM save block (0x7c011000: return address, 0x7c011010: stack), which its warm entry
+ * (PMC 0x338, where the warm boot code starts the CPU) reads; its LP1 branch does, from this entry.
+ */
+#define TEGRA_LP0_DEBUG_LP1_STATE_RESUME	BIT(2)
 static unsigned int tegra_lp0_debug;
 static u32 __iomem *tegra_lp0_trace;
 
@@ -481,7 +487,9 @@ static int tegra_sleep_core_lp0(unsigned long v2p)
 	}
 	if (tegra_lp0_trace)
 		writel(tegra_lp0_debug, tegra_lp0_trace + 2);
-	if (tegra_lp0_debug & TEGRA_LP0_DEBUG_LP1_STATE)
+	if (tegra_lp0_debug & TEGRA_LP0_DEBUG_LP1_STATE_RESUME)
+		err = tegra30_sleep_core_tlk(__pa_symbol(tegra_resume), TEGRA_TLK_PSCI_LP1);
+	else if (tegra_lp0_debug & TEGRA_LP0_DEBUG_LP1_STATE)
 		/* debug: TLK's LP1 path with the PMC set up for LP0 (WB0 starts the CPU) */
 		err = tegra30_sleep_core_tlk(tegra_tlk_lp1_resume, TEGRA_TLK_PSCI_LP1);
 	else

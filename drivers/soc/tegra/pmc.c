@@ -5435,6 +5435,9 @@ static u32 tegra_pmc_lp0_wb_phys;
  *  bit 4: clear PMC_SCRATCH43 for the transition (it normally holds the physical address of
  *         the SE context saved by tegra124-se-lp0 with tegra_pm.lp0_se=1, the default, or the
  *         bootloader's 0x03afdfxx, which is not an address, with lp0_se=0)
+ *  bit 6: set PMC_SCRATCH4 bit 31 for the transition: the warm boot code then powers up and
+ *         starts the LP cluster (C1NC/CELP) instead of the G cluster, as on the stock kernel,
+ *         which always enters LP0 from the LP cluster (debug: mainline cannot run there)
  *  bit 5: stock CPU power timers for LP0 (CPUPWRGOOD 0x1770, CPUPWROFF 0xe10, as read at the
  *         stock LP0 entry) instead of mainline's 32 kHz values (500/300 us = 17/10)
  */
@@ -5443,9 +5446,11 @@ static u32 tegra_pmc_lp0_wb_phys;
 #define LP0_PMC_VENDOR_TIMERS	BIT(2)
 #define LP0_PMC_CLEAR_SCRATCH43	BIT(4)
 #define LP0_PMC_STOCK_CPU_TIMERS	BIT(5)
+#define LP0_PMC_LP_CLUSTER_WAKE	BIT(6)
+#define PMC_SCRATCH4_LP0		0x60
 #define PMC_SCRATCH43		0x22c
 static unsigned int tegra_pm_lp0_pmc;
-static u32 tegra_pmc_lp0_saved[5];
+static u32 tegra_pmc_lp0_saved[6];
 
 static bool tegra_pm_lp0;
 static bool tegra_pmc_lp0_wb_ok;
@@ -5705,6 +5710,9 @@ void tegra_pmc_lp0_prepare(u32 resume)
 	}
 	if (tegra_pm_lp0_pmc & LP0_PMC_CLEAR_SCRATCH43)
 		tegra_pmc_32k_writel(0, PMC_SCRATCH43);
+	tegra_pmc_lp0_saved[5] = tegra_pmc_readl(pmc, PMC_SCRATCH4_LP0);
+	if (tegra_pm_lp0_pmc & LP0_PMC_LP_CLUSTER_WAKE)
+		tegra_pmc_32k_writel(tegra_pmc_lp0_saved[5] | BIT(31), PMC_SCRATCH4_LP0);
 	pr_info("LP0: lp0_pmc %#x: COREPWRGOOD %#x COREPWROFF %#x CPUPWRGOOD %#x CPUPWROFF %#x SCRATCH43 %#x\n",
 		tegra_pm_lp0_pmc,
 		tegra_pmc_readl(pmc, PMC_COREPWRGOOD_TIMER), tegra_pmc_readl(pmc, PMC_COREPWROFF_TIMER),
@@ -5768,6 +5776,8 @@ void tegra_pmc_lp0_finish(bool entered)
 	tegra_pmc_writel(pmc, tegra_pmc_lp0_saved[4], PMC_CPUPWROFF_TIMER);
 	if (tegra_pm_lp0_pmc & LP0_PMC_CLEAR_SCRATCH43)
 		tegra_pmc_32k_writel(tegra_pmc_lp0_saved[2], PMC_SCRATCH43);
+	if (tegra_pm_lp0_pmc & LP0_PMC_LP_CLUSTER_WAKE)
+		tegra_pmc_32k_writel(tegra_pmc_lp0_saved[5], PMC_SCRATCH4_LP0);
 
 	value = tegra_pmc_readl(pmc, pmc->soc->regs->scratch0);
 	tegra_pmc_32k_writel(value & ~PMC_SCRATCH0_WARMBOOT, pmc->soc->regs->scratch0);
