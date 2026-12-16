@@ -5535,6 +5535,22 @@ static void tegra_pmc_lp0_check(struct tegra_pmc *pmc)
 	if (!pmc->lp0_vec_phys || pmc->lp0_vec_size < 0x240)
 		return;
 
+	/*
+	 * Read-only snapshot of the always-on state this boot started with, before
+	 * the LP0 code touches anything: after a reset that kept VDD_RTC (Tegra
+	 * watchdog, short power press) it tells whether a wake was latched (WAKE*,
+	 * SW_WAKE*), whether the boot ROM took the warm boot path (RST_STATUS 4 = LP0,
+	 * SCRATCH0 bit 0) and what SCRATCH1/41/43 and the PLLM overrides held.
+	 */
+	dev_info(pmc->dev,
+		 "LP0: boot PMC rst %#x cntrl %#x wake %#x/%#x sw_wake %#x/%#x scratch0 %#x scratch1 %#x scratch41 %#x scratch43 %#x pllp_wb0 %#x pllm_wb0 %#x\n",
+		 tegra_pmc_readl(pmc, 0x1b4), tegra_pmc_readl(pmc, PMC_CNTRL),
+		 tegra_pmc_readl(pmc, 0x14), tegra_pmc_readl(pmc, 0x168),
+		 tegra_pmc_readl(pmc, 0x18), tegra_pmc_readl(pmc, 0x16c),
+		 tegra_pmc_readl(pmc, 0x50), tegra_pmc_readl(pmc, 0x54),
+		 tegra_pmc_readl(pmc, 0x140), tegra_pmc_readl(pmc, 0x22c),
+		 tegra_pmc_readl(pmc, 0xf8), tegra_pmc_readl(pmc, 0x1dc));
+
 	wb = memremap(pmc->lp0_vec_phys, pmc->lp0_vec_size, MEMREMAP_WB);
 	if (!wb) {
 		dev_warn(pmc->dev, "LP0: cannot map warm boot code at %#x\n", pmc->lp0_vec_phys);
