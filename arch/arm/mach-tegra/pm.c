@@ -364,7 +364,7 @@ static void *tegra_lp0_iram;
 static unsigned int tegra_lp0_debug;
 static u32 __iomem *tegra_lp0_trace;
 
-static void tegra_lp0_trace_step(unsigned int step)
+void tegra_lp0_trace_step(unsigned int step)
 {
 	if (!tegra_lp0_trace)
 		return;
@@ -441,6 +441,7 @@ static void tegra_lp0_trace_report(void)
 
 	pr_warn("LP0: previous boot stopped in LP0 at step %#x (0x01 armed, 0x02 secure monitor call, 0x10 tegra_resume, 0x20 back in the kernel, 0x21 IRAM, 0x22 clocks, 0x23 PMC, 0x24 CPU complex, 0x40 all resumed)\n",
 		readl(tegra_lp0_trace + 1));
+	pr_warn("LP0:   detail word %#x (IRAM offset reached while saving)\n", readl(tegra_lp0_trace + 3));
 	pr_warn("LP0:   lp0_debug %#x, warm boot code markers %#x (entry) %#x (end, watchdog armed)\n", readl(tegra_lp0_trace + 2),
 		readl(tegra_lp0_trace + 4), readl(tegra_lp0_trace + 5));
 	pr_warn("LP0:   at entry: wake mask %#x %#x level %#x %#x status %#x %#x, PMC_CNTRL %#x, SCRATCH1 %#x\n",
@@ -501,13 +502,30 @@ static void tegra_suspend_enter_lp0(void)
 	tegra_lp0_trace_arm();
 	tegra_lp0_trace_step(0x01);
 	tegra_cpu_car_ops->lp0_suspend();
+	tegra_lp0_trace_step(0x03);
 
-	/* all of IRAM, then the SDRAM self-refresh code that TLK enters into the LPx area */
-	memcpy_fromio(tegra_lp0_iram, IO_ADDRESS(TEGRA_IRAM_BASE), TEGRA_IRAM_SIZE);
+	/*
+	 * all of IRAM, then the SDRAM self-refresh code that TLK enters into the LPx area; the IRAM
+	 * copy goes in 4 KiB pieces with the offset in trace word 3, to find a stalling address
+	 */
+	{
+		unsigned int off;
+
+		for (off = 0; off < TEGRA_IRAM_SIZE; off += SZ_4K) {
+			if (tegra_lp0_trace)
+				writel(off, tegra_lp0_trace + 3);
+			memcpy_fromio(tegra_lp0_iram + off, IO_ADDRESS(TEGRA_IRAM_BASE) + off, SZ_4K);
+		}
+		if (tegra_lp0_trace)
+			writel(off, tegra_lp0_trace + 3);
+	}
+	tegra_lp0_trace_step(0x05);
 	memcpy_toio(IO_ADDRESS(TEGRA_IRAM_LPx_RESUME_AREA), tegra_lp1_iram.start_addr,
 		    iram_save_size);
+	tegra_lp0_trace_step(0x06);
 
 	tegra_pmc_lp0_prepare(__pa_symbol(tegra_resume));
+	tegra_lp0_trace_step(0x0f);
 }
 
 static void tegra_suspend_exit_lp0(int err)

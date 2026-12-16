@@ -5612,6 +5612,11 @@ void tegra_pmc_lp0_set_se_context(u32 phys)
 }
 EXPORT_SYMBOL_GPL(tegra_pmc_lp0_set_se_context);
 
+/* LP0 entry trace (arch/arm/mach-tegra/pm.c on the Mi Pad); nothing elsewhere */
+void __weak tegra_lp0_trace_step(unsigned int step)
+{
+}
+
 /* called with interrupts off, right before the CPU_SUSPEND call to the secure monitor */
 void tegra_pmc_lp0_prepare(u32 resume)
 {
@@ -5637,10 +5642,12 @@ void tegra_pmc_lp0_prepare(u32 resume)
 	tegra_pmc_writel(pmc, upper_32_bits(TEGRA124_LP0_WAKE_LEVEL), PMC_WAKE2_LEVEL);
 	tegra_pmc_writel(pmc, lower_32_bits(TEGRA124_LP0_WAKE_MASK), PMC_WAKE_MASK);
 	tegra_pmc_writel(pmc, upper_32_bits(TEGRA124_LP0_WAKE_MASK), PMC_WAKE2_MASK);
+	tegra_lp0_trace_step(0x07);
 
 	/* keep the TSC (arch timer counter) running through the PMC */
 	value = tegra_pmc_readl(pmc, PMC_DPD_ENABLE);
 	tegra_pmc_writel(pmc, value | PMC_DPD_ENABLE_TSC_MULT, PMC_DPD_ENABLE);
+	tegra_lp0_trace_step(0x08);
 
 	/* pads hold their state in deep power down (vendor kernel values) */
 	if (!(tegra_pm_lp0_pmc & LP0_PMC_NO_DPD)) {
@@ -5649,12 +5656,15 @@ void tegra_pmc_lp0_prepare(u32 resume)
 		if (tegra_pm_lp0_pmc & LP0_PMC_USB_NO_DPD)
 			dpd &= ~GENMASK(12, 9);
 		tegra_pmc_writel(pmc, DPD_SAMPLE_ENABLE, DPD_SAMPLE);
+	tegra_lp0_trace_step(0x09);
 		tegra_pmc_writel(pmc, dpd, PMC_IO_DPD_REQ_LP0);
 		tegra_pmc_readl(pmc, PMC_IO_DPD_REQ_LP0);
 		udelay(700);
+	tegra_lp0_trace_step(0x0a);
 		tegra_pmc_writel(pmc, 0x80001fff, PMC_IO_DPD2_REQ_LP0);
 		tegra_pmc_readl(pmc, PMC_IO_DPD2_REQ_LP0);
 		udelay(700);
+	tegra_lp0_trace_step(0x0b);
 	}
 
 	tegra_pmc_lp0_saved[0] = tegra_pmc_readl(pmc, PMC_COREPWRGOOD_TIMER);
@@ -5678,11 +5688,13 @@ void tegra_pmc_lp0_prepare(u32 resume)
 		tegra_pmc_readl(pmc, PMC_CPUPWRGOOD_TIMER), tegra_pmc_readl(pmc, PMC_CPUPWROFF_TIMER),
 		tegra_pmc_readl(pmc, PMC_SCRATCH43));
 
+	tegra_lp0_trace_step(0x0c);
 	/* warm boot flag, warm boot code, resume address */
 	value = tegra_pmc_readl(pmc, pmc->soc->regs->scratch0);
 	tegra_pmc_32k_writel(value | PMC_SCRATCH0_WARMBOOT, pmc->soc->regs->scratch0);
 	tegra_pmc_32k_writel(tegra_pmc_lp0_wb_phys ?: pmc->lp0_vec_phys, PMC_SCRATCH1);
 	tegra_pmc_writel(pmc, resume, PMC_SCRATCH41);
+	tegra_lp0_trace_step(0x0d);
 
 	/*
 	 * LP0 when the CPU powers down. The bootloader already enabled the core power request output
@@ -5692,6 +5704,7 @@ void tegra_pmc_lp0_prepare(u32 resume)
 	value = tegra_pmc_readl(pmc, PMC_CNTRL);
 	value |= PMC_CNTRL_SIDE_EFFECT_LP0 | PMC_CNTRL_CPU_PWRREQ_OE | PMC_CNTRL_SYSCLK_OE;
 	tegra_pmc_32k_writel(value, PMC_CNTRL);
+	tegra_lp0_trace_step(0x0e);
 }
 
 /*

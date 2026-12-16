@@ -223,6 +223,7 @@ enum tegra_suspend_mode tegra_pmc_get_suspend_mode(void);
 void tegra_pmc_set_suspend_mode(enum tegra_suspend_mode mode);
 void tegra_pmc_enter_suspend_mode(enum tegra_suspend_mode mode);
 void tegra_pmc_lp0_prepare(u32 resume);
+void tegra_lp0_trace_step(unsigned int step);
 void tegra_pmc_lp0_finish(bool entered);
 void tegra_pmc_lp0_set_result(bool entered, bool emc_ok);
 #else
