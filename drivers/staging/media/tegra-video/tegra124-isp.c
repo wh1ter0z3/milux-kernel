@@ -22,6 +22,7 @@
  */
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
+#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/dma-fence.h>
 #include <linux/dma-mapping.h>
@@ -37,7 +38,10 @@
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/reset.h>
+#include <linux/seq_file.h>
 #include <linux/slab.h>
+#include <linux/string.h>
+#include <linux/uaccess.h>
 
 #include "host1x-compat.h"
 #include "tegra124-isp.h"
@@ -74,6 +78,13 @@ enum {
 #define ISP_WARM_STATS		0x100
 #define ISP_PROC		0x500	/* 6 words */
 #define ISP_LS_CTRL		0xd00	/* 10 words */
+#define ISP_CSC			0x600	/* RGB -> YCbCr, 16 words */
+#define  ISP_CSC_COEF		5	/* 6 words: Cr, Y, Cb rows, s3.12 pairs */
+#define ISP_TONE		0x650	/* tone curve control */
+#define ISP_TONE_LUT		0x651	/* 4 x {index, data port}, 257 entries */
+#define  ISP_TONE_ENTRIES	257
+#define  ISP_TONE_ON		1	/* stock steady state */
+#define  ISP_TONE_OFF		3	/* stock opening state */
 #define ISP_WB			0x700
 #define  ISP_WB_B		5
 #define  ISP_WB_R		11
@@ -106,15 +117,22 @@ static const char * const isp_ev_names[ISP_EV_NUM] = {
 	"op", "stats", "rd", "vi-fs", "vi-fe",
 };
 
-/* YUV420, three planes, block-linear (what the stock camera writes) */
+/*
+ * Output format word 0xe02: the low half is the memory format in the VI's
+ * numbering, 230 = T_Y8__U8__V8_N420 (TRM 28.6.4, VI_CSI_n_IMAGE_DEF
+ * FORMAT), the third byte the surface layout, 254 = BLOCK_LINEAR or
+ * 0 = PITCH_LINEAR (TRM 28.6.6, VI_CSI_n_MEM_TILING), the top byte the
+ * block height (log2 GOBs, 4 = 16 GOBs = 128 rows, TRM 16.6.1). The stock
+ * camera writes 0x04fe00e6: YUV420, three planes, block-linear.
+ */
 #define ISP_FMT_YUV420_BL	0x04fe00e6
-/* YUV420, three planes, pitch-linear (experimental) */
-#define ISP_FMT_YUV420_PL	0x01fe00e6
+#define ISP_FMT_YUV420_PL	0x000000e6
 
 #define ISP_WORK_SIZE		SZ_512K
 #define ISP_STATS_SIZE		SZ_512K
 #define ISP_WARM_SIZE		SZ_64K
 #define ISP_CMD_WORDS		8192
+#define ISP_INJECT_WORDS	512
 
 #define ISP_JOB_TIMEOUT_MS	500
 
@@ -130,7 +148,7 @@ MODULE_PARM_DESC(isp_firmware, "Tegra124 ISP: configuration container");
 static bool isp_pitch;
 module_param(isp_pitch, bool, 0644);
 MODULE_PARM_DESC(isp_pitch,
-		 "Tegra124 ISP: pitch-linear YU12 output (experimental; default block-linear)");
+		 "Tegra124 ISP: pitch-linear YU12 output, readable by any application (experimental; default block-linear as stock)");
 
 static bool isp_trace;
 module_param(isp_trace, bool, 0644);
@@ -284,6 +302,39 @@ MODULE_PARM_DESC(isp_wb_r, "Tegra124 ISP: red gain, 4.12 (0 = keep)");
 module_param(isp_wb_b, uint, 0644);
 MODULE_PARM_DESC(isp_wb_b, "Tegra124 ISP: blue gain, 4.12 (0 = keep)");
 
+/*
+ * Image controls applied while streaming. Like the stock camera's per-frame
+ * 3A updates (our MIUI trace: tone curves 0x650-0x658, white balance 0x700,
+ * then the 0x053 latch, then the frame job), they go into the configuration
+ * part of the next frame job, and only when they change.
+ *
+ * Tone curve: four 257-entry tables (0x651/0x652, 0x653/0x654, ...), one
+ * value per input step, 4.12 like the rest of the pixel path. In the stock
+ * steady state, entry i holds 0x1000 + 0x2000 * ((i - 64) / 128)^(1 / 2.2),
+ * clamped to 0x1000..0x3000 (fitted to the traced tables: rms 0.5 LSB), so
+ * the pixel range is 0x1000 (black) .. 0x3000 (white). 0x650 = 1 uses the
+ * tables, the opening value 3 leaves them out. We generate the table from
+ * the gamma below; 0 keeps the opening state (no curve, linear output).
+ *
+ * Colour conversion: 0x605-0x60a carry the RGB -> YCbCr matrix as signed
+ * 4.12 pairs, rows Cr, Y, Cb; the stock values are BT.601 truncated to
+ * multiples of 16. Saturation scales the Cr and Cb rows.
+ */
+static uint isp_gamma = 220;
+module_param(isp_gamma, uint, 0644);
+MODULE_PARM_DESC(isp_gamma,
+		 "Tegra124 ISP: tone curve gamma x100 (default 220 = the stock curve, 100-500; 0 = no curve, linear output)");
+
+static uint isp_saturation = 100;
+module_param(isp_saturation, uint, 0644);
+MODULE_PARM_DESC(isp_saturation,
+		 "Tegra124 ISP: colour saturation in percent of BT.601 (default 100, 0-200)");
+
+static bool isp_wb_swap;
+module_param(isp_wb_swap, bool, 0644);
+MODULE_PARM_DESC(isp_wb_swap,
+		 "Tegra124 ISP: the red gain is 0x705 and the blue gain 0x70b (default: blue 0x705, red 0x70b)");
+
 struct isp_rec {
 	u32 type;
 	u32 width;
@@ -356,6 +407,22 @@ struct tegra_isp {
 	/* frames of this session; markers for the first ones only */
 	unsigned int frames;
 	bool quiet;
+
+	/* run-time image controls (3A), 4.12; 0 = the recorded value */
+	u32 wb_r, wb_b;
+	/* white balance of the working configuration */
+	u32 wb_rec_r, wb_rec_b;
+	/* state of the ISP after the jobs sent so far; ~0 = not known */
+	u32 cur_gamma, cur_sat, cur_wb_r, cur_wb_b;
+	/* output code -> linear light (0..4096) under cur_gamma */
+	u16 lin[256];
+	u32 lin_gamma;
+	/* tone table being sent */
+	u32 tone[ISP_TONE_ENTRIES];
+	/* debugfs: method writes for the next frame job */
+	u32 inject[ISP_INJECT_WORDS];
+	unsigned int ninject;
+	struct dentry *debugfs;
 };
 
 static void isp_writel(struct tegra_isp *isp, u32 value, unsigned int offset)
@@ -578,12 +645,24 @@ static u32 isp_patch(struct tegra_isp *isp, const struct isp_rec *r,
 		break;
 
 	case ISP_WB + ISP_WB_B:
-		if (r->type == ISP_REC_REAL && isp_wb_b)
-			return isp_wb_b;
+		if (r->type == ISP_REC_REAL) {
+			if (isp_wb_swap)
+				isp->wb_rec_r = value;
+			else
+				isp->wb_rec_b = value;
+		}
+		if (r->type == ISP_REC_REAL && (isp_wb_swap ? isp_wb_r : isp_wb_b))
+			return isp_wb_swap ? isp_wb_r : isp_wb_b;
 		break;
 	case ISP_WB + ISP_WB_R:
-		if (r->type == ISP_REC_REAL && isp_wb_r)
-			return isp_wb_r;
+		if (r->type == ISP_REC_REAL) {
+			if (isp_wb_swap)
+				isp->wb_rec_b = value;
+			else
+				isp->wb_rec_r = value;
+		}
+		if (r->type == ISP_REC_REAL && (isp_wb_swap ? isp_wb_b : isp_wb_r))
+			return isp_wb_swap ? isp_wb_b : isp_wb_r;
 		break;
 	}
 
@@ -661,6 +740,368 @@ static int isp_emit_record(struct tegra_isp *isp, const struct isp_rec *r)
 	}
 
 	return 0;
+}
+
+/*
+ * Run-time image controls
+ */
+
+/* log2(x) of a Q16 value 0 < x <= 1 << 16, Q16 result (<= 0) */
+static s32 isp_log2_q16(u32 x)
+{
+	u64 v = x;
+	s32 r = 0;
+	int i;
+
+	while (v < (1u << 16)) {
+		v <<= 1;
+		r -= 1 << 16;
+	}
+	/* v in [1, 2): one result bit per squaring */
+	for (i = 15; i >= 0; i--) {
+		v = (v * v) >> 16;
+		if (v >= (2u << 16)) {
+			v >>= 1;
+			r += 1 << i;
+		}
+	}
+
+	return r;
+}
+
+/* 2^e of a Q16 value e <= 0, Q16 result */
+static u32 isp_exp2_q16(s32 e)
+{
+	/* 2^(2^-i), i = 1..16, Q30 */
+	static const u32 k[16] = {
+		0x5a82799a, 0x4c1bf829, 0x45cae0f2, 0x42d561b4,
+		0x4166c34c, 0x40b268fa, 0x4058f6a8, 0x402c6be9,
+		0x4016321b, 0x400b1818, 0x40058bce, 0x4002c5d8,
+		0x400162e8, 0x4000b173, 0x400058b9, 0x40002c5d,
+	};
+	u32 ip = (u32)(-(s64)e) >> 16, frac;
+	u64 v = 1ull << 30;
+	int i;
+
+	if (ip >= 31)
+		return 0;
+
+	/* 2^e = 2^-(ip + 1) * 2^(1 - f), f = the fractional part of -e */
+	frac = (u32)(-(s64)e) & 0xffff;
+	if (frac) {
+		ip++;
+		frac = 0x10000 - frac;
+	}
+	for (i = 0; i < 16; i++)
+		if (frac & (0x8000 >> i))
+			v = (v * k[i]) >> 30;
+
+	return (u32)((v >> 14) >> ip);
+}
+
+/* x^(num/den) for a Q16 value 0 <= x <= 1 << 16 */
+static u32 isp_pow_q16(u32 x, u32 num, u32 den)
+{
+	s64 l;
+
+	if (!x)
+		return 0;
+	if (x >= (1u << 16))
+		return 1u << 16;
+
+	l = (s64)isp_log2_q16(x) * num;
+
+	return isp_exp2_q16((s32)div_s64(l, den));
+}
+
+/* one tone table: entry i = input (i - 64) / 128 of black..white */
+static void isp_tone_table(u32 gamma, u32 *t)
+{
+	unsigned int i;
+
+	for (i = 0; i < ISP_TONE_ENTRIES; i++) {
+		u32 y;
+
+		if (i <= 64)
+			y = 0;
+		else if (i >= 192)
+			y = 1u << 16;
+		else
+			y = isp_pow_q16((i - 64) << 9, 100, gamma);
+		t[i] = 0x1000 + ((y * 0x2000 + 0x8000) >> 16);
+	}
+}
+
+/* output code (0..255) -> linear light (0..4096) for a gamma (0 = linear) */
+static void isp_lin_table(struct tegra_isp *isp, u32 gamma)
+{
+	unsigned int v;
+
+	for (v = 0; v < 256; v++) {
+		u32 x = DIV_ROUND_CLOSEST(v << 16, 255);
+
+		isp->lin[v] = gamma ? isp_pow_q16(x, gamma, 100) >> 4 : x >> 4;
+	}
+	isp->lin_gamma = gamma;
+}
+
+/* BT.601 coefficient, 4.12, scaled by a percentage, multiple of 16 */
+static u32 isp_csc_coef(s32 c, u32 pct)
+{
+	s32 v = DIV_ROUND_CLOSEST(c * (s32)pct, 100 * 16) * 16;
+
+	return (u32)v & 0xffff;
+}
+
+static void isp_wb_wanted(struct tegra_isp *isp, u32 *r, u32 *b)
+{
+	*r = isp_wb_r ?: READ_ONCE(isp->wb_r) ?: isp->wb_rec_r;
+	*b = isp_wb_b ?: READ_ONCE(isp->wb_b) ?: isp->wb_rec_b;
+}
+
+/*
+ * The configuration part of a frame job: whatever changed since the last
+ * job, and the debugfs injections. The CAL record (0x053 latch) follows.
+ */
+static int isp_emit_params(struct tegra_isp *isp)
+{
+	u32 gamma = isp_gamma, sat = min(isp_saturation, 200u), r, b;
+	unsigned int i, t;
+	int err;
+
+	if (gamma)
+		gamma = clamp(gamma, 100u, 500u);
+	isp_wb_wanted(isp, &r, &b);
+
+	err = isp_put(isp, OP_SETCLASS(isp->class_id));
+
+	if (!err && gamma != isp->cur_gamma) {
+		if (gamma) {
+			u32 *tab = isp->tone;
+
+			isp_tone_table(gamma, tab);
+			/* the stock order: control, then each table's index and port */
+			err = isp_put(isp, OP_INCR(ISP_TONE, 3));
+			if (!err)
+				err = isp_put(isp, ISP_TONE_ON);
+			for (t = 0; !err && t < 4; t++) {
+				if (t)
+					err = isp_put(isp, OP_INCR(ISP_TONE_LUT + 2 * t, 2));
+				if (!err)
+					err = isp_put(isp, 0);
+				if (!err)
+					err = isp_put(isp, tab[0]);
+				if (!err)
+					err = isp_put(isp, OP_NONINCR(ISP_TONE_LUT + 2 * t + 1,
+								      ISP_TONE_ENTRIES - 1));
+				for (i = 1; !err && i < ISP_TONE_ENTRIES; i++)
+					err = isp_put(isp, tab[i]);
+			}
+		} else {
+			err = isp_put(isp, OP_INCR(ISP_TONE, 1));
+			if (!err)
+				err = isp_put(isp, ISP_TONE_OFF);
+		}
+		if (!err) {
+			isp->cur_gamma = gamma;
+			isp_lin_table(isp, gamma);
+		}
+	}
+
+	if (!err && sat != isp->cur_sat) {
+		u32 w[] = {
+			OP_INCR(ISP_CSC + ISP_CSC_COEF, 6),
+			/* Cr = 0.5 R - 0.4187 G - 0.0813 B */
+			isp_csc_coef(2048, sat) | isp_csc_coef(-1715, sat) << 16,
+			isp_csc_coef(-333, sat),
+			/* Y = 0.299 R + 0.587 G + 0.114 B */
+			isp_csc_coef(1225, 100) | isp_csc_coef(2404, 100) << 16,
+			isp_csc_coef(467, 100),
+			/* Cb = -0.1687 R - 0.3313 G + 0.5 B */
+			isp_csc_coef(-691, sat) | isp_csc_coef(-1357, sat) << 16,
+			isp_csc_coef(2048, sat),
+		};
+
+		for (i = 0; !err && i < ARRAY_SIZE(w); i++)
+			err = isp_put(isp, w[i]);
+		if (!err)
+			isp->cur_sat = sat;
+	}
+
+	if (!err && r && b && (r != isp->cur_wb_r || b != isp->cur_wb_b)) {
+		/* 0x705 .. 0x70b as recorded, green 1.0 in 0x707 (high) and 0x70a */
+		u32 w[] = {
+			OP_INCR(ISP_WB + ISP_WB_B, 7),
+			isp_wb_swap ? r : b, 0, 0x1000 << 16, 0, 0, 0x1000,
+			isp_wb_swap ? b : r,
+		};
+
+		for (i = 0; !err && i < ARRAY_SIZE(w); i++)
+			err = isp_put(isp, w[i]);
+		if (!err) {
+			isp->cur_wb_r = r;
+			isp->cur_wb_b = b;
+		}
+	}
+
+	for (i = 0; !err && i < isp->ninject; i++)
+		err = isp_put(isp, isp->inject[i]);
+	if (!err && isp->ninject) {
+		dev_info(isp->dev, "injected %u words\n", isp->ninject);
+		isp->ninject = 0;
+	}
+
+	return err;
+}
+
+/* white balance for the next frames (4.12; 0 = the recorded value) */
+void tegra124_isp_set_wb(struct tegra_isp *isp, u32 r, u32 b)
+{
+	WRITE_ONCE(isp->wb_r, r);
+	WRITE_ONCE(isp->wb_b, b);
+}
+
+/* the white balance the frame jobs carry now (4.12) */
+void tegra124_isp_get_wb(struct tegra_isp *isp, u32 *r, u32 *b)
+{
+	isp_wb_wanted(isp, r, b);
+}
+
+/* output code -> linear light (0..4096) of the frames written now */
+const u16 *tegra124_isp_lin(struct tegra_isp *isp)
+{
+	if (isp->lin_gamma != isp->cur_gamma || !isp->lin[255])
+		isp_lin_table(isp, isp->cur_gamma == ~0u ? 0 : isp->cur_gamma);
+
+	return isp->lin;
+}
+
+/* saturation of the frames written now, percent */
+unsigned int tegra124_isp_saturation(struct tegra_isp *isp)
+{
+	return isp->cur_sat == ~0u ? 100 : isp->cur_sat;
+}
+
+/* byte offset of pixel (x, y) of a plane (0 Y, 1 U, 2 V) in an output buffer */
+u32 tegra124_isp_px_offset(const struct tegra_isp_layout *lay,
+			   unsigned int plane, unsigned int x, unsigned int y)
+{
+	u32 stride = plane ? lay->stride_uv : lay->stride_y;
+	u32 base = plane == 1 ? lay->offset_u : plane == 2 ? lay->offset_v : 0;
+	u32 gx = x % 64;
+
+	if (isp_pitch)
+		return base + y * stride + x;
+
+	/* 64 x 8 byte GOBs, 16 GOBs per block, 16 x 2 byte sectors (TRM 16.6.1) */
+	return base + ((y / 128) * (stride / 64) + x / 64) * 8192 +
+	       ((y % 128) / 8) * 512 + (gx / 32) * 256 + ((y % 8) / 2) * 64 +
+	       ((gx % 32) / 16) * 32 + (y % 2) * 16 + gx % 16;
+}
+
+/*
+ * debugfs: "status" (controls in effect), "stats" (the statistics buffer
+ * of the session, raw), "regs" (write "<method> <value> [<value> ...]",
+ * hex, an INCR run sent once with the next frame job; for experiments).
+ */
+static int isp_status_show(struct seq_file *m, void *data)
+{
+	struct tegra_isp *isp = m->private;
+	u32 r, b;
+
+	mutex_lock(&isp->lock);
+	isp_wb_wanted(isp, &r, &b);
+	seq_printf(m, "open %d broken %d %ux%u frames %u\n", isp->open,
+		   isp->broken, isp->width, isp->height, isp->frames);
+	seq_printf(m, "gamma %u (in effect %d), saturation %u (%d)\n",
+		   isp_gamma, (int)isp->cur_gamma, isp_saturation,
+		   (int)isp->cur_sat);
+	seq_printf(m, "wb red 0x%04x blue 0x%04x (in effect 0x%04x 0x%04x, recorded 0x%04x 0x%04x, swap %d)\n",
+		   r, b, isp->cur_wb_r, isp->cur_wb_b, isp->wb_rec_r,
+		   isp->wb_rec_b, isp_wb_swap);
+	mutex_unlock(&isp->lock);
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(isp_status);
+
+static ssize_t isp_stats_read(struct file *file, char __user *buf,
+			      size_t count, loff_t *ppos)
+{
+	struct tegra_isp *isp = file->private_data;
+	ssize_t ret = 0;
+
+	mutex_lock(&isp->lock);
+	if (isp->stats)
+		ret = simple_read_from_buffer(buf, count, ppos, isp->stats,
+					      ISP_STATS_SIZE);
+	mutex_unlock(&isp->lock);
+
+	return ret;
+}
+
+static ssize_t isp_regs_write(struct file *file, const char __user *ubuf,
+			      size_t count, loff_t *ppos)
+{
+	struct tegra_isp *isp = file->private_data;
+	u32 vals[64];
+	unsigned int n = 0, i;
+	char *buf, *p, *tok;
+	int err = 0;
+
+	buf = memdup_user_nul(ubuf, min_t(size_t, count, 1024));
+	if (IS_ERR(buf))
+		return PTR_ERR(buf);
+
+	p = buf;
+	while ((tok = strsep(&p, " \t\n,")) && n < ARRAY_SIZE(vals)) {
+		if (!*tok)
+			continue;
+		err = kstrtou32(tok, 16, &vals[n++]);
+		if (err)
+			break;
+	}
+	kfree(buf);
+
+	if (err)
+		return err;
+	if (n < 2 || vals[0] > 0xfff)
+		return -EINVAL;
+
+	mutex_lock(&isp->lock);
+	if (isp->ninject + n + 1 > ISP_INJECT_WORDS) {
+		err = -ENOSPC;
+	} else {
+		isp->inject[isp->ninject++] = OP_INCR(vals[0], n - 1);
+		for (i = 1; i < n; i++)
+			isp->inject[isp->ninject++] = vals[i];
+	}
+	mutex_unlock(&isp->lock);
+
+	return err ?: count;
+}
+
+static const struct file_operations isp_stats_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.read = isp_stats_read,
+	.llseek = default_llseek,
+};
+
+static const struct file_operations isp_regs_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = isp_regs_write,
+	.llseek = noop_llseek,
+};
+
+static void isp_debugfs_init(struct tegra_isp *isp)
+{
+	isp->debugfs = debugfs_create_dir(dev_name(isp->dev), NULL);
+	debugfs_create_file("status", 0444, isp->debugfs, isp,
+			    &isp_status_fops);
+	debugfs_create_file("stats", 0400, isp->debugfs, isp, &isp_stats_fops);
+	debugfs_create_file("regs", 0200, isp->debugfs, isp, &isp_regs_fops);
 }
 
 static void isp_begin(struct tegra_isp *isp)
@@ -1108,6 +1549,9 @@ int tegra124_isp_open(struct tegra_isp *isp, unsigned int width,
 	isp->fhead = 0;
 	isp->frames = 0;
 	isp->quiet = false;
+	isp->wb_rec_r = isp->wb_rec_b = 0;
+	isp->cur_gamma = isp->cur_sat = ~0u;
+	isp->cur_wb_r = isp->cur_wb_b = ~0u;
 
 	isp_step(isp, "open %ux%u: firmware %s", width, height, isp_firmware);
 	err = request_firmware(&isp->fw, isp_firmware, isp->dev);
@@ -1250,19 +1694,6 @@ int tegra124_isp_open(struct tegra_isp *isp, unsigned int width,
 	}
 
 	isp_begin(isp);
-	if (isp_pitch) {
-		/*
-		 * pitch-linear output DMA layout: not in the stock trace (block-linear
-		 * only); experimental values from the SmokeR24.1 kernel by Artem
-		 * Bambalov (arttttt), unverified.
-		 */
-		u32 pl[] = { OP_SETCLASS(isp->class_id),
-			     OP_INCR(ISP_DMA_LAYOUT, 5), 0, 0x400, 0, 0x200, 1 };
-
-		for (i = 0; !err && i < ARRAY_SIZE(pl); i++)
-			err = isp_put(isp, pl[i]);
-	}
-
 	/* VI routing by method before the sensor streams (stock order) */
 	if (!err) {
 		u32 base = shot->csi_base / 4;
@@ -1356,9 +1787,22 @@ int tegra124_isp_warmup(struct tegra_isp *isp,
 			 real->height);
 	if (!err)
 		err = real ? isp_run_record(isp, real, NULL) : -EINVAL;
+	/*
+	 * The opening leaves the tone curve off (0x650 = 3) and the working
+	 * configuration carries BT.601 and its own white balance.
+	 */
+	if (!err) {
+		isp->cur_gamma = 0;
+		isp->cur_sat = 100;
+		isp->cur_wb_r = isp_wb_r ?: isp->wb_rec_r;
+		isp->cur_wb_b = isp_wb_b ?: isp->wb_rec_b;
+	}
 	for (i = 0; !err && isp_steady && i < isp->nrecs; i++)
-		if (isp->recs[i].type == ISP_REC_STEADY)
+		if (isp->recs[i].type == ISP_REC_STEADY) {
 			err = isp_run_record(isp, &isp->recs[i], NULL);
+			/* stock steady state: its own curve and white balance */
+			isp->cur_gamma = isp->cur_wb_r = isp->cur_wb_b = ~0u;
+		}
 	if (!err)
 		isp_step(isp, "warm-up: done");
 
@@ -1394,6 +1838,8 @@ static int isp_build_frame(struct tegra_isp *isp, dma_addr_t addr,
 		for (i = 0; !err && i < ARRAY_SIZE(wt); i++)
 			err = isp_put(isp, wt[i]);
 	}
+	if (!err)
+		err = isp_emit_params(isp);
 	if (!err)
 		err = isp_emit_record(isp, isp->cal);
 	if (!err) {
@@ -1693,6 +2139,7 @@ static int tegra124_isp_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, isp);
 	pm_runtime_enable(dev);
+	isp_debugfs_init(isp);
 
 	dev_info(dev, "ISP-%c, class %#x\n",
 		 isp->class_id == ISP_CLASS_A ? 'A' : 'B', isp->class_id);
@@ -1704,6 +2151,7 @@ static void tegra124_isp_remove(struct platform_device *pdev)
 {
 	struct tegra_isp *isp = platform_get_drvdata(pdev);
 
+	debugfs_remove_recursive(isp->debugfs);
 	tegra124_isp_close(isp);
 	pm_runtime_disable(&pdev->dev);
 }

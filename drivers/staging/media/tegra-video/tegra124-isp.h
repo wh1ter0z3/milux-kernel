@@ -73,6 +73,12 @@ int tegra124_isp_frame_queue(struct tegra_isp *isp, dma_addr_t addr,
 bool tegra124_isp_frame_ready(struct tegra_isp *isp);
 int tegra124_isp_frame_complete(struct tegra_isp *isp);
 void tegra124_isp_close(struct tegra_isp *isp);
+void tegra124_isp_set_wb(struct tegra_isp *isp, u32 r, u32 b);
+void tegra124_isp_get_wb(struct tegra_isp *isp, u32 *r, u32 *b);
+const u16 *tegra124_isp_lin(struct tegra_isp *isp);
+unsigned int tegra124_isp_saturation(struct tegra_isp *isp);
+u32 tegra124_isp_px_offset(const struct tegra_isp_layout *lay,
+			   unsigned int plane, unsigned int x, unsigned int y);
 #else
 #include <linux/err.h>
 static inline struct tegra_isp *tegra124_isp_get(struct device_node *np)
@@ -128,6 +134,25 @@ static inline int tegra124_isp_frame_complete(struct tegra_isp *isp)
 	return -ENODEV;
 }
 static inline void tegra124_isp_close(struct tegra_isp *isp) { }
+static inline void tegra124_isp_set_wb(struct tegra_isp *isp, u32 r, u32 b) { }
+static inline void tegra124_isp_get_wb(struct tegra_isp *isp, u32 *r, u32 *b)
+{
+	*r = *b = 0;
+}
+static inline const u16 *tegra124_isp_lin(struct tegra_isp *isp)
+{
+	return NULL;
+}
+static inline unsigned int tegra124_isp_saturation(struct tegra_isp *isp)
+{
+	return 100;
+}
+static inline u32 tegra124_isp_px_offset(const struct tegra_isp_layout *lay,
+					 unsigned int plane, unsigned int x,
+					 unsigned int y)
+{
+	return 0;
+}
 #endif
 
 #endif
