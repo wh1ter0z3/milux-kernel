@@ -5435,6 +5435,12 @@ static u32 tegra_pmc_lp0_wb_phys;
  *  bit 4: clear PMC_SCRATCH43 for the transition (it normally holds the physical address of
  *         the SE context saved by tegra124-se-lp0 with tegra_pm.lp0_se=1, the default, or the
  *         bootloader's 0x03afdfxx, which is not an address, with lp0_se=0)
+ *  bit 8: r165 PMC values instead of the stock-matching defaults below (no SEL_DPD_TIM, NO_IOPOWER,
+ *         power-detect, SCRATCH0 bit 28 or core/CPU timer changes unless bits 2/5 ask for them)
+ *  default (r166, TRM/stock table in notes/lp0.md): SEL_DPD_TIM 0x10, NO_IOPOWER |= 0x2200,
+ *         power detect override/latch off (0/0, as the stock powerdetect driver leaves them),
+ *         SCRATCH0 bit 28, vendor core timers (bit 2) and a long CPU power-good wait
+ *         (LP0_CPUPWRGOOD_G / CPUPWROFF 0xe10; bit 5 = stock 0x1770)
  *  bit 6: set PMC_SCRATCH4 bit 31 for the transition: the warm boot code then powers up and
  *         starts the LP cluster (C1NC/CELP) instead of the G cluster, as on the stock kernel,
  *         which always enters LP0 from the LP cluster (debug: mainline cannot run there)
@@ -5447,10 +5453,25 @@ static u32 tegra_pmc_lp0_wb_phys;
 #define LP0_PMC_CLEAR_SCRATCH43	BIT(4)
 #define LP0_PMC_STOCK_CPU_TIMERS	BIT(5)
 #define LP0_PMC_LP_CLUSTER_WAKE	BIT(6)
+#define LP0_PMC_R165			BIT(8)
+#define PMC_NO_IOPOWER_LP0		0x44
+#define PMC_PWR_DET_LP0			0x48
+#define PMC_PWR_DET_LATCH_LP0		0x4c
+#define PMC_PWR_DET_VAL_LP0		0xe4
+/* stock LP0 entry: NO_IOPOWER SDMMC3 (bit 13) + MIPI (bit 9), SCRATCH0 bit 28, SEL_DPD_TIM 0x10 */
+#define LP0_STOCK_NO_IOPOWER		(BIT(13) | BIT(9))
+#define LP0_STOCK_SCRATCH0		BIT(28)
+#define LP0_STOCK_SEL_DPD_TIM		0x10
+/*
+ * CPU power-good wait for the warm boot code's G-cluster start: the timer counts APB cycles (TRM
+ * 9.2.51), so stock's 0x1770 is ~60 us at the warm boot code's APB rate, too short for vdd_cpu
+ * (SMPS12) to come back from off; stock never needs it (it wakes the LP cluster). ~10 ms at 102 MHz.
+ */
+#define LP0_CPUPWRGOOD_G		0x100000
 #define PMC_SCRATCH4_LP0		0x60
 #define PMC_SCRATCH43		0x22c
 static unsigned int tegra_pm_lp0_pmc;
-static u32 tegra_pmc_lp0_saved[6];
+static u32 tegra_pmc_lp0_saved[12];
 
 static bool tegra_pm_lp0;
 static bool tegra_pmc_lp0_wb_ok;
@@ -5683,6 +5704,9 @@ void tegra_pmc_lp0_prepare(u32 resume)
 
 		if (tegra_pm_lp0_pmc & LP0_PMC_USB_NO_DPD)
 			dpd &= ~GENMASK(12, 9);
+		tegra_pmc_lp0_saved[6] = tegra_pmc_readl(pmc, SEL_DPD_TIM);
+		if (!(tegra_pm_lp0_pmc & LP0_PMC_R165))
+			tegra_pmc_writel(pmc, LP0_STOCK_SEL_DPD_TIM, SEL_DPD_TIM);
 		tegra_pmc_writel(pmc, DPD_SAMPLE_ENABLE, DPD_SAMPLE);
 	tegra_lp0_trace_step(0x09);
 		tegra_pmc_writel(pmc, dpd, PMC_IO_DPD_REQ_LP0);
@@ -5700,19 +5724,36 @@ void tegra_pmc_lp0_prepare(u32 resume)
 	tegra_pmc_lp0_saved[2] = tegra_pmc_readl(pmc, PMC_SCRATCH43);
 	tegra_pmc_lp0_saved[3] = tegra_pmc_readl(pmc, PMC_CPUPWRGOOD_TIMER);
 	tegra_pmc_lp0_saved[4] = tegra_pmc_readl(pmc, PMC_CPUPWROFF_TIMER);
-	if (tegra_pm_lp0_pmc & LP0_PMC_VENDOR_TIMERS) {
+	if ((tegra_pm_lp0_pmc & LP0_PMC_VENDOR_TIMERS) || !(tegra_pm_lp0_pmc & LP0_PMC_R165)) {
 		tegra_pmc_writel(pmc, 0x157e, PMC_COREPWRGOOD_TIMER);
 		tegra_pmc_writel(pmc, 10, PMC_COREPWROFF_TIMER);
 	}
 	if (tegra_pm_lp0_pmc & LP0_PMC_STOCK_CPU_TIMERS) {
 		tegra_pmc_writel(pmc, 0x1770, PMC_CPUPWRGOOD_TIMER);
 		tegra_pmc_writel(pmc, 0xe10, PMC_CPUPWROFF_TIMER);
+	} else if (!(tegra_pm_lp0_pmc & LP0_PMC_R165)) {
+		tegra_pmc_writel(pmc, LP0_CPUPWRGOOD_G, PMC_CPUPWRGOOD_TIMER);
+		tegra_pmc_writel(pmc, 0xe10, PMC_CPUPWROFF_TIMER);
+	}
+	tegra_pmc_lp0_saved[7] = tegra_pmc_readl(pmc, PMC_NO_IOPOWER_LP0);
+	tegra_pmc_lp0_saved[8] = tegra_pmc_readl(pmc, PMC_PWR_DET_LP0);
+	tegra_pmc_lp0_saved[9] = tegra_pmc_readl(pmc, PMC_PWR_DET_LATCH_LP0);
+	tegra_pmc_lp0_saved[10] = tegra_pmc_readl(pmc, PMC_PWR_DET_VAL_LP0);
+	tegra_pmc_lp0_saved[11] = tegra_pmc_readl(pmc, pmc->soc->regs->scratch0);
+	if (!(tegra_pm_lp0_pmc & LP0_PMC_R165)) {
+		tegra_pmc_writel(pmc, tegra_pmc_lp0_saved[7] | LP0_STOCK_NO_IOPOWER, PMC_NO_IOPOWER_LP0);
+		tegra_pmc_writel(pmc, 0, PMC_PWR_DET_LP0);
+		tegra_pmc_writel(pmc, 0, PMC_PWR_DET_LATCH_LP0);
+		tegra_pmc_readl(pmc, PMC_PWR_DET_LATCH_LP0);
 	}
 	if (tegra_pm_lp0_pmc & LP0_PMC_CLEAR_SCRATCH43)
 		tegra_pmc_32k_writel(0, PMC_SCRATCH43);
 	tegra_pmc_lp0_saved[5] = tegra_pmc_readl(pmc, PMC_SCRATCH4_LP0);
 	if (tegra_pm_lp0_pmc & LP0_PMC_LP_CLUSTER_WAKE)
 		tegra_pmc_32k_writel(tegra_pmc_lp0_saved[5] | BIT(31), PMC_SCRATCH4_LP0);
+	pr_info("LP0: lp0_pmc %#x: SEL_DPD_TIM %#x NO_IOPOWER %#x PWR_DET %#x/%#x\n", tegra_pm_lp0_pmc,
+		tegra_pmc_readl(pmc, SEL_DPD_TIM), tegra_pmc_readl(pmc, PMC_NO_IOPOWER_LP0),
+		tegra_pmc_readl(pmc, PMC_PWR_DET_LP0), tegra_pmc_readl(pmc, PMC_PWR_DET_LATCH_LP0));
 	pr_info("LP0: lp0_pmc %#x: COREPWRGOOD %#x COREPWROFF %#x CPUPWRGOOD %#x CPUPWROFF %#x SCRATCH43 %#x\n",
 		tegra_pm_lp0_pmc,
 		tegra_pmc_readl(pmc, PMC_COREPWRGOOD_TIMER), tegra_pmc_readl(pmc, PMC_COREPWROFF_TIMER),
@@ -5722,6 +5763,8 @@ void tegra_pmc_lp0_prepare(u32 resume)
 	tegra_lp0_trace_step(0x0c);
 	/* warm boot flag, warm boot code, resume address */
 	value = tegra_pmc_readl(pmc, pmc->soc->regs->scratch0);
+	if (!(tegra_pm_lp0_pmc & LP0_PMC_R165))
+		value |= LP0_STOCK_SCRATCH0;
 	tegra_pmc_32k_writel(value | PMC_SCRATCH0_WARMBOOT, pmc->soc->regs->scratch0);
 	tegra_pmc_32k_writel(tegra_pmc_lp0_wb_phys ?: pmc->lp0_vec_phys, PMC_SCRATCH1);
 	tegra_pmc_writel(pmc, resume, PMC_SCRATCH41);
@@ -5780,7 +5823,18 @@ void tegra_pmc_lp0_finish(bool entered)
 		tegra_pmc_32k_writel(tegra_pmc_lp0_saved[5], PMC_SCRATCH4_LP0);
 
 	value = tegra_pmc_readl(pmc, pmc->soc->regs->scratch0);
-	tegra_pmc_32k_writel(value & ~PMC_SCRATCH0_WARMBOOT, pmc->soc->regs->scratch0);
+	value &= ~(PMC_SCRATCH0_WARMBOOT | LP0_STOCK_SCRATCH0);
+	value |= tegra_pmc_lp0_saved[11] & LP0_STOCK_SCRATCH0;
+	tegra_pmc_32k_writel(value, pmc->soc->regs->scratch0);
+
+	/* IO power and power detect back as the bootloader left them, before the pads leave DPD */
+	if (!(tegra_pm_lp0_pmc & LP0_PMC_R165)) {
+		tegra_pmc_writel(pmc, tegra_pmc_lp0_saved[10], PMC_PWR_DET_VAL_LP0);
+		tegra_pmc_writel(pmc, tegra_pmc_lp0_saved[8], PMC_PWR_DET_LP0);
+		tegra_pmc_writel(pmc, tegra_pmc_lp0_saved[9], PMC_PWR_DET_LATCH_LP0);
+		tegra_pmc_writel(pmc, tegra_pmc_lp0_saved[7], PMC_NO_IOPOWER_LP0);
+		tegra_pmc_readl(pmc, PMC_NO_IOPOWER_LP0);
+	}
 
 	/* pads out of deep power down */
 	if (!(tegra_pm_lp0_pmc & LP0_PMC_NO_DPD)) {
@@ -5791,6 +5845,7 @@ void tegra_pmc_lp0_finish(bool entered)
 		tegra_pmc_readl(pmc, PMC_IO_DPD2_REQ_LP0);
 		udelay(700);
 		tegra_pmc_writel(pmc, DPD_SAMPLE_DISABLE, DPD_SAMPLE);
+		tegra_pmc_writel(pmc, tegra_pmc_lp0_saved[6], SEL_DPD_TIM);
 	}
 
 	tegra_pmc_writel(pmc, 0, PMC_WAKE_MASK);
