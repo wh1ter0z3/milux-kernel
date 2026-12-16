@@ -22,6 +22,8 @@
 #include "nouveau_platform.h"
 
 #include <linux/pm_runtime.h>
+#include <linux/moduleparam.h>
+#include <soc/tegra/pmc.h>
 
 #include <nvkm/subdev/clk/gk20a_devfreq.h>
 
@@ -55,17 +57,53 @@ static bool nouveau_platform_rail_gated(struct device *dev)
 	return pm_runtime_enabled(dev) && pm_runtime_status_suspended(dev);
 }
 
+/*
+ * Tegra124 LP0 (Mi Pad): the vendor kernel and NVIDIA's deep-sleep rail table have vdd_gpu off and
+ * the GPU clamped in LP0. When LP0 is armed, save the GPU state as for a runtime suspend, reset,
+ * clamp and stop it, and switch vdd_gpu off for the transition even though the DT keeps it
+ * always-on (nouveau hangs if the rail drops while it runs); resume powers it up and restores.
+ */
+static bool nouveau_tegra_lp0_railgate = true;
+module_param_named(tegra_lp0_railgate, nouveau_tegra_lp0_railgate, bool, 0644);
+MODULE_PARM_DESC(tegra_lp0_railgate, "Tegra GPU: rail-gate and clamp across LP0 (default on)");
+static bool nouveau_platform_lp0_gated;
+
 static int __maybe_unused nouveau_platform_suspend(struct device *dev)
 {
+	struct nouveau_drm *drm = dev_get_drvdata(dev);
+	int ret;
+
 	if (nouveau_platform_rail_gated(dev))
 		return 0;
-	return gk20a_devfreq_suspend(dev);
+	ret = gk20a_devfreq_suspend(dev);
+	if (ret || !drm || !nouveau_tegra_lp0_railgate || !tegra_pmc_lp0_armed())
+		return ret;
+
+	ret = nouveau_platform_runtime_suspend(drm);
+	if (ret) {
+		dev_warn(dev, "LP0: GPU rail gating failed: %d, keeping it powered\n", ret);
+		gk20a_devfreq_resume(dev);
+		return 0;
+	}
+	nvkm_device_tegra_rail_off(drm->nvkm);
+	nouveau_platform_lp0_gated = true;
+	return 0;
 }
 
 static int __maybe_unused nouveau_platform_resume(struct device *dev)
 {
-	if (nouveau_platform_rail_gated(dev))
+	struct nouveau_drm *drm = dev_get_drvdata(dev);
+
+	if (nouveau_platform_lp0_gated) {
+		int ret;
+
+		nouveau_platform_lp0_gated = false;
+		ret = nouveau_platform_runtime_resume(drm);
+		if (ret)
+			dev_err(dev, "LP0: GPU power-up failed: %d\n", ret);
+	} else if (nouveau_platform_rail_gated(dev)) {
 		return 0;
+	}
 	return gk20a_devfreq_resume(dev);
 }
 

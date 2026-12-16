@@ -230,6 +230,22 @@ nvkm_device_tegra_irq(struct nvkm_device *device)
  * nouveau, hold it in reset, clamp its outputs, stop its clocks and release vdd_gpu
  * (the rail only goes off if the regulator is not always-on); power_up undoes it.
  */
+/*
+ * After nvkm_device_tegra_railgate(gate): switch vdd_gpu off even if it is always-on (LP0 only);
+ * the next power-up enables it again.
+ */
+void
+nvkm_device_tegra_rail_off(struct nvkm_device *device)
+{
+	struct nvkm_device_tegra *tdev;
+
+	if (!device->func->tegra)
+		return;
+	tdev = device->func->tegra(device);
+	if (tdev->vdd && regulator_is_enabled(tdev->vdd) > 0)
+		regulator_force_disable(tdev->vdd);
+}
+
 int
 nvkm_device_tegra_railgate(struct nvkm_device *device, bool gate)
 {
@@ -379,6 +395,11 @@ int
 nvkm_device_tegra_railgate(struct nvkm_device *device, bool gate)
 {
 	return -ENOSYS;
+}
+
+void
+nvkm_device_tegra_rail_off(struct nvkm_device *device)
+{
 }
 
 int

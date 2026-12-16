@@ -53,6 +53,7 @@ struct nvkm_device_tegra_func {
 };
 
 int nvkm_device_tegra_railgate(struct nvkm_device *, bool gate);
+void nvkm_device_tegra_rail_off(struct nvkm_device *);
 int nvkm_device_tegra_new(const struct nvkm_device_tegra_func *,
 			  struct platform_device *,
 			  const char *cfg, const char *dbg,
