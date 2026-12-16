@@ -534,6 +534,8 @@ static void tegra_suspend_exit_lp0(int err)
 	bool emc_ok = true;
 
 	tegra_lp0_trace_step(entered ? 0x20 : 0x2f);
+	/* the arch timer counter back on the oscillator before anything uses udelay() */
+	tegra_pmc_lp0_tsc_restore();
 	memcpy_toio(IO_ADDRESS(TEGRA_IRAM_BASE), tegra_lp0_iram, TEGRA_IRAM_SIZE);
 	tegra_lp0_trace_step(0x21);
 

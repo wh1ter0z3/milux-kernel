@@ -5617,6 +5617,33 @@ void __weak tegra_lp0_trace_step(unsigned int step)
 {
 }
 
+/* wait (bounded, no udelay) until the TSC runs from the 32 kHz clock (@slow) or the oscillator */
+static void tegra_pmc_lp0_tsc_wait(bool slow)
+{
+	unsigned int i;
+
+	for (i = 0; i < 100000; i++)
+		if (!!(tegra_pmc_readl(early_pmc, PMC_TSC_MULT) & PMC_TSC_MULT_FREQ_STS) == slow)
+			break;
+}
+
+/*
+ * TSC back to the oscillator, first thing after the CPU_SUSPEND call returns: udelay() (PLL locks
+ * in the clock restore, the PMC writes below) depends on it. Vendor: DPD_ENABLE must be 0 as
+ * well, or the wake status is reset. Idempotent.
+ */
+void tegra_pmc_lp0_tsc_restore(void)
+{
+	u32 value = tegra_pmc_readl(early_pmc, PMC_DPD_ENABLE);
+
+	if (!(value & (PMC_DPD_ENABLE_TSC_MULT | PMC_DPD_ENABLE_ON)))
+		return;
+	value &= ~(PMC_DPD_ENABLE_TSC_MULT | PMC_DPD_ENABLE_ON);
+	tegra_pmc_writel(early_pmc, value, PMC_DPD_ENABLE);
+	tegra_pmc_lp0_tsc_wait(false);
+}
+EXPORT_SYMBOL_GPL(tegra_pmc_lp0_tsc_restore);
+
 /* called with interrupts off, right before the CPU_SUSPEND call to the secure monitor */
 void tegra_pmc_lp0_prepare(u32 resume)
 {
@@ -5644,10 +5671,6 @@ void tegra_pmc_lp0_prepare(u32 resume)
 	tegra_pmc_writel(pmc, upper_32_bits(TEGRA124_LP0_WAKE_MASK), PMC_WAKE2_MASK);
 	tegra_lp0_trace_step(0x07);
 
-	/* keep the TSC (arch timer counter) running through the PMC */
-	value = tegra_pmc_readl(pmc, PMC_DPD_ENABLE);
-	tegra_pmc_writel(pmc, value | PMC_DPD_ENABLE_TSC_MULT, PMC_DPD_ENABLE);
-	tegra_lp0_trace_step(0x08);
 
 	/* pads hold their state in deep power down (vendor kernel values) */
 	if (!(tegra_pm_lp0_pmc & LP0_PMC_NO_DPD)) {
@@ -5705,6 +5728,18 @@ void tegra_pmc_lp0_prepare(u32 resume)
 	value |= PMC_CNTRL_SIDE_EFFECT_LP0 | PMC_CNTRL_CPU_PWRREQ_OE | PMC_CNTRL_SYSCLK_OE;
 	tegra_pmc_32k_writel(value, PMC_CNTRL);
 	tegra_lp0_trace_step(0x0e);
+
+	/*
+	 * Last: keep the TSC (arch timer counter) running through the PMC. Once TSC_MULT is on, the
+	 * counter behind udelay() runs from the 32 kHz clock, so nothing after this may delay with
+	 * it (the vendor kernel switches it after the IO DPD and its udelay()s, then polls
+	 * FREQ_STS against the microsecond timer). An earlier switch hung the LP0 entry in the
+	 * udelay() after the IO DPD request (trace step 0x09).
+	 */
+	value = tegra_pmc_readl(pmc, PMC_DPD_ENABLE);
+	tegra_pmc_writel(pmc, value | PMC_DPD_ENABLE_TSC_MULT, PMC_DPD_ENABLE);
+	tegra_pmc_lp0_tsc_wait(true);
+	tegra_lp0_trace_step(0x08);
 }
 
 /*
@@ -5715,11 +5750,12 @@ void tegra_pmc_lp0_finish(bool entered)
 {
 	struct tegra_pmc *pmc = early_pmc;
 	u32 value, wake, wake2, rst;
-	unsigned int i;
 
 	wake = tegra_pmc_readl(pmc, PMC_WAKE_STATUS);
 	wake2 = tegra_pmc_readl(pmc, PMC_WAKE2_STATUS);
 	rst = tegra_pmc_readl(pmc, pmc->soc->regs->rst_status);
+
+	tegra_pmc_lp0_tsc_restore();
 
 	value = tegra_pmc_readl(pmc, PMC_CNTRL);
 	value &= ~PMC_CNTRL_SIDE_EFFECT_LP0;
@@ -5735,16 +5771,6 @@ void tegra_pmc_lp0_finish(bool entered)
 
 	value = tegra_pmc_readl(pmc, pmc->soc->regs->scratch0);
 	tegra_pmc_32k_writel(value & ~PMC_SCRATCH0_WARMBOOT, pmc->soc->regs->scratch0);
-
-	/* TSC back to normal (vendor: DPD_ENABLE must be 0 too, or the wake status is reset) */
-	value = tegra_pmc_readl(pmc, PMC_DPD_ENABLE);
-	value &= ~(PMC_DPD_ENABLE_TSC_MULT | PMC_DPD_ENABLE_ON);
-	tegra_pmc_writel(pmc, value, PMC_DPD_ENABLE);
-	for (i = 0; i < 32; i++) {
-		if (tegra_pmc_readl(pmc, PMC_TSC_MULT) & PMC_TSC_MULT_FREQ_STS)
-			break;
-		udelay(1);
-	}
 
 	/* pads out of deep power down */
 	if (!(tegra_pm_lp0_pmc & LP0_PMC_NO_DPD)) {
