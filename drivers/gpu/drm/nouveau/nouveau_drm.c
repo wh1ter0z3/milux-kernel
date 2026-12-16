@@ -1255,10 +1255,17 @@ nouveau_pmops_runtime_resume(struct device *dev)
 int
 nouveau_platform_runtime_suspend(struct nouveau_drm *drm)
 {
-	int ret;
-
 	if (!nouveau_platform_runpm(drm->dev->dev))
 		return -EBUSY;
+
+	return nouveau_platform_railgate_suspend(drm);
+}
+
+/* save the GPU state and rail-gate it, with or without nouveau.tegra_railgate (LP0 uses it too) */
+int
+nouveau_platform_railgate_suspend(struct nouveau_drm *drm)
+{
+	int ret;
 
 	ret = nouveau_do_suspend(drm, true);
 	if (ret)
@@ -1277,10 +1284,16 @@ nouveau_platform_runtime_suspend(struct nouveau_drm *drm)
 int
 nouveau_platform_runtime_resume(struct nouveau_drm *drm)
 {
-	int ret;
-
 	if (!nouveau_platform_runpm(drm->dev->dev))
 		return 0;
+
+	return nouveau_platform_railgate_resume(drm);
+}
+
+int
+nouveau_platform_railgate_resume(struct nouveau_drm *drm)
+{
+	int ret;
 
 	ret = nvkm_device_tegra_railgate(drm->nvkm, false);
 	if (ret) {

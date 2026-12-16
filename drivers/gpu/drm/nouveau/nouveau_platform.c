@@ -79,7 +79,7 @@ static int __maybe_unused nouveau_platform_suspend(struct device *dev)
 	if (ret || !drm || !nouveau_tegra_lp0_railgate || !tegra_pmc_lp0_armed())
 		return ret;
 
-	ret = nouveau_platform_runtime_suspend(drm);
+	ret = nouveau_platform_railgate_suspend(drm);
 	if (ret) {
 		dev_warn(dev, "LP0: GPU rail gating failed: %d, keeping it powered\n", ret);
 		gk20a_devfreq_resume(dev);
@@ -87,6 +87,7 @@ static int __maybe_unused nouveau_platform_suspend(struct device *dev)
 	}
 	nvkm_device_tegra_rail_off(drm->nvkm);
 	nouveau_platform_lp0_gated = true;
+	dev_info(dev, "LP0: GPU rail-gated and clamped\n");
 	return 0;
 }
 
@@ -98,7 +99,7 @@ static int __maybe_unused nouveau_platform_resume(struct device *dev)
 		int ret;
 
 		nouveau_platform_lp0_gated = false;
-		ret = nouveau_platform_runtime_resume(drm);
+		ret = nouveau_platform_railgate_resume(drm);
 		if (ret)
 			dev_err(dev, "LP0: GPU power-up failed: %d\n", ret);
 	} else if (nouveau_platform_rail_gated(dev)) {

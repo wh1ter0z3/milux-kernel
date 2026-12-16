@@ -337,6 +337,8 @@ bool nouveau_pmops_runtime(void);
 
 int nouveau_platform_runtime_suspend(struct nouveau_drm *);
 int nouveau_platform_runtime_resume(struct nouveau_drm *);
+int nouveau_platform_railgate_suspend(struct nouveau_drm *);
+int nouveau_platform_railgate_resume(struct nouveau_drm *);
 struct drm_device *
 nouveau_platform_device_create(const struct nvkm_device_tegra_func *,
 			       struct platform_device *, struct nvkm_device **);
