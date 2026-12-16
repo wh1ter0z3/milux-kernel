@@ -21,9 +21,13 @@
 #include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/kthread.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/slab.h>
+
+#include <media/videobuf2-v4l2.h>
 
 #include "host1x-compat.h"
 #include "csi.h"
@@ -717,6 +721,319 @@ static void tegra124_isp_unpace_source(struct tegra_vi_channel *chan)
 	chan->isp_vblank = -1;
 }
 
+/*
+ * Auto exposure and auto white balance on the ISP path.
+ *
+ * The statistics are taken from the ISP's own output: a 64 x 48 grid of
+ * pixels of every second frame (Y, Cb, Cr read from the written buffer,
+ * block-linear or pitch layout as the ISP writes it). The layout of the
+ * ISP's statistics buffer is not known yet (debugfs "stats" dumps it).
+ *
+ * AE: the centre-weighted mean luma, taken back to linear light through the
+ * tone curve in effect, is driven to isp_ae_target, in this order: sensor
+ * exposure time (up to the frame length; the frame grows down to
+ * isp_ae_min_fps), then analogue gain (up to isp_ae_max_again), the rest
+ * with the sensor's digital gain. Exposure changes show two frames later:
+ * the loop waits for them.
+ *
+ * AWB: grey world over the near-grey pixels (linear R, G, B within 30 % of
+ * each other under the current gains; all pixels when there are too few),
+ * green fixed at 1.0; the ISP's red and blue gains move by the square root
+ * of the remaining error (full steps for the first three updates).
+ */
+static bool isp_ae = true;
+module_param(isp_ae, bool, 0644);
+MODULE_PARM_DESC(isp_ae, "Tegra124 ISP: auto exposure (default on)");
+
+static bool isp_awb = true;
+module_param(isp_awb, bool, 0644);
+MODULE_PARM_DESC(isp_awb, "Tegra124 ISP: auto white balance (default on)");
+
+static uint isp_ae_target = 110;
+module_param(isp_ae_target, uint, 0644);
+MODULE_PARM_DESC(isp_ae_target, "Tegra124 ISP: AE target, mean output luma 0-255 (default 110)");
+
+static uint isp_ae_min_fps = 15;
+module_param(isp_ae_min_fps, uint, 0644);
+MODULE_PARM_DESC(isp_ae_min_fps,
+		 "Tegra124 ISP: AE may lengthen the frame down to this rate (default 15, 0 = keep the frame length)");
+
+static uint isp_ae_max_again = 8;
+module_param(isp_ae_max_again, uint, 0644);
+MODULE_PARM_DESC(isp_ae_max_again,
+		 "Tegra124 ISP: AE analogue gain limit, in the sensor control's units (default 8)");
+
+static bool isp_3a_log;
+module_param(isp_3a_log, bool, 0644);
+MODULE_PARM_DESC(isp_3a_log, "Tegra124 ISP: log every AE/AWB update");
+
+#define T124_3A_NX	64
+#define T124_3A_NY	48
+
+struct tegra124_3a {
+	unsigned int frames;
+	unsigned int ae_wait;
+	unsigned int ae_updates;
+	unsigned int awb_updates;
+	s32 vblank_floor;
+};
+
+static void tegra124_3a_start(struct tegra_vi_channel *chan)
+{
+	struct tegra124_3a *a;
+
+	kfree(chan->isp_3a);
+	a = kzalloc(sizeof(*a), GFP_KERNEL);
+	if (a)
+		a->vblank_floor = -1;
+	chan->isp_3a = a;
+}
+
+static void tegra124_3a_stop(struct tegra_vi_channel *chan)
+{
+	kfree(chan->isp_3a);
+	chan->isp_3a = NULL;
+}
+
+static s32 tegra124_3a_get(struct v4l2_ctrl *c, s32 def)
+{
+	return c ? v4l2_ctrl_g_ctrl(c) : def;
+}
+
+/* new exposure = old x ratio (Q10); returns true if anything was changed */
+static bool tegra124_3a_expose(struct tegra_vi_channel *chan,
+			       struct tegra124_3a *a, u32 ratio)
+{
+	struct v4l2_subdev *src = tegra_channel_get_remote_source_subdev(chan);
+	struct v4l2_ctrl *c_exp, *c_ag, *c_dg, *c_vb, *c_hb, *c_pr;
+	s32 exp, ag, dg, vb, ag_unit, dg_unit, ag_max, dg_max, height, margin;
+	s32 new_exp, new_ag, new_dg, new_vb, vb_max;
+	u64 e, need;
+
+	if (!src || !src->ctrl_handler)
+		return false;
+
+	c_exp = v4l2_ctrl_find(src->ctrl_handler, V4L2_CID_EXPOSURE);
+	c_ag = v4l2_ctrl_find(src->ctrl_handler, V4L2_CID_ANALOGUE_GAIN);
+	c_dg = v4l2_ctrl_find(src->ctrl_handler, V4L2_CID_DIGITAL_GAIN);
+	c_vb = v4l2_ctrl_find(src->ctrl_handler, V4L2_CID_VBLANK);
+	c_hb = v4l2_ctrl_find(src->ctrl_handler, V4L2_CID_HBLANK);
+	c_pr = v4l2_ctrl_find(src->ctrl_handler, V4L2_CID_PIXEL_RATE);
+	if (!c_exp)
+		return false;
+
+	exp = v4l2_ctrl_g_ctrl(c_exp);
+	vb = tegra124_3a_get(c_vb, 0);
+	if (a->vblank_floor < 0)
+		a->vblank_floor = vb;
+
+	/* gain units: the analogue minimum and the digital default are 1x */
+	ag_unit = c_ag ? max_t(s32, c_ag->minimum, 1) : 1;
+	ag = tegra124_3a_get(c_ag, ag_unit);
+	ag_max = c_ag ? clamp_t(s32, isp_ae_max_again, ag_unit, c_ag->maximum) : 1;
+	dg_unit = c_dg ? max_t(s32, c_dg->default_value, 1) : 1;
+	dg = tegra124_3a_get(c_dg, dg_unit);
+	dg_max = c_dg ? min_t(s32, c_dg->maximum, 4 * dg_unit) : dg_unit;
+
+	/* exposure maximum = height + VBLANK - margin (sensor driver) */
+	height = chan->format.height;
+	margin = height + vb - c_exp->maximum;
+
+	/* the longest frame allowed */
+	vb_max = vb;
+	if (c_vb && c_hb && c_pr && isp_ae_min_fps) {
+		u64 hts = chan->format.width + v4l2_ctrl_g_ctrl(c_hb);
+		u64 lines = div64_u64(v4l2_ctrl_g_ctrl_int64(c_pr),
+				      hts * isp_ae_min_fps);
+
+		vb_max = clamp_t(s64, (s64)lines - height, a->vblank_floor,
+				 c_vb->maximum);
+	}
+
+	/* total exposure in lines x 1x gains, Q10 */
+	e = div_u64((u64)exp * ag * dg * 1024, (u32)(ag_unit * dg_unit));
+	e = div_u64(e * ratio, 1024);
+	need = max_t(u64, div_u64(e, 1024), 1);
+
+	/* the frame only grows when the exposure needs it, and shrinks back */
+	new_vb = clamp_t(s64, (s64)need + margin - height, a->vblank_floor,
+			 vb_max);
+	new_exp = clamp_t(s64, need, c_exp->minimum, height + new_vb - margin);
+
+	/* the rest by gain: analogue in whole steps, digital for the remainder */
+	new_ag = clamp_t(s64, div64_u64(e * ag_unit, (u64)new_exp * 1024),
+			 ag_unit, ag_max);
+	new_dg = clamp_t(s64, div64_u64(e * ag_unit * dg_unit,
+					(u64)new_exp * new_ag * 1024),
+			 dg_unit / 2, dg_max);
+	if (!c_dg)
+		new_dg = dg;
+
+	if (new_exp == exp && new_ag == ag && new_dg == dg && new_vb == vb)
+		return false;
+
+	if (new_vb > vb && c_vb)
+		v4l2_ctrl_s_ctrl(c_vb, new_vb);
+	v4l2_ctrl_s_ctrl(c_exp, new_exp);
+	if (c_ag && new_ag != ag)
+		v4l2_ctrl_s_ctrl(c_ag, new_ag);
+	if (c_dg && new_dg != dg)
+		v4l2_ctrl_s_ctrl(c_dg, new_dg);
+	if (new_vb < vb && c_vb)
+		v4l2_ctrl_s_ctrl(c_vb, new_vb);
+
+	if (isp_3a_log)
+		dev_info(&chan->video.dev,
+			 "AE x%u/1024: exposure %d -> %d, again %d -> %d, dgain %d -> %d, vblank %d -> %d\n",
+			 ratio, exp, new_exp, ag, new_ag, dg, new_dg, vb, new_vb);
+
+	return true;
+}
+
+static void tegra124_3a_frame(struct tegra_vi_channel *chan,
+			      struct tegra_channel_buffer *buf)
+{
+	unsigned int w = chan->format.width, h = chan->format.height;
+	struct tegra_isp *isp = chan->vi->isp;
+	struct tegra124_3a *a = chan->isp_3a;
+	u64 ysum = 0, wsum = 0, ra = 0, ga = 0, ba = 0, rg = 0, gg = 0, bg = 0;
+	unsigned int i, j, n = 0, nsat = 0, nall = 0, ngrey = 0, sat;
+	struct tegra_isp_layout lay;
+	const u16 *lin;
+	const u8 *p;
+
+	if (!a || (!isp_ae && !isp_awb))
+		return;
+
+	if (a->frames++ & 1)
+		return;
+
+	p = vb2_plane_vaddr(&buf->buf.vb2_buf, 0);
+	lin = tegra124_isp_lin(isp);
+	if (!p || !lin)
+		return;
+
+	tegra124_isp_layout(w, h, &lay);
+	sat = tegra124_isp_saturation(isp) ?: 100;
+
+	for (j = 0; j < T124_3A_NY; j++) {
+		unsigned int y = ((2 * j + 1) * h / (2 * T124_3A_NY)) & ~1u;
+		bool cy = j >= T124_3A_NY / 4 && j < T124_3A_NY * 3 / 4;
+
+		for (i = 0; i < T124_3A_NX; i++) {
+			unsigned int x = ((2 * i + 1) * w / (2 * T124_3A_NX)) & ~1u;
+			bool cx = i >= T124_3A_NX / 4 && i < T124_3A_NX * 3 / 4;
+			int yy, u, v, r, g, b;
+			u32 rl, gl, bl;
+
+			yy = p[tegra124_isp_px_offset(&lay, 0, x, y)];
+			u = (int)p[tegra124_isp_px_offset(&lay, 1, x / 2, y / 2)] - 128;
+			v = (int)p[tegra124_isp_px_offset(&lay, 2, x / 2, y / 2)] - 128;
+
+			/* centre-weighted luma */
+			ysum += yy * ((cx && cy) ? 2 : 1);
+			wsum += (cx && cy) ? 2 : 1;
+			n++;
+			if (yy >= 250)
+				nsat++;
+
+			/* back to R'G'B' (BT.601, full range), then linear */
+			u = u * 100 / (int)sat;
+			v = v * 100 / (int)sat;
+			r = yy + 1436 * v / 1024;
+			g = yy - (352 * u + 731 * v) / 1024;
+			b = yy + 1815 * u / 1024;
+			if (yy < 16 || max3(r, g, b) >= 248 || min3(r, g, b) <= 2)
+				continue;
+
+			rl = lin[r];
+			gl = lin[g];
+			bl = lin[b];
+			ra += rl;
+			ga += gl;
+			ba += bl;
+			nall++;
+			if (abs((int)rl - (int)gl) * 10 < gl * 3 &&
+			    abs((int)bl - (int)gl) * 10 < gl * 3) {
+				rg += rl;
+				gg += gl;
+				bg += bl;
+				ngrey++;
+			}
+		}
+	}
+
+	if (isp_awb) {
+		if (ngrey < n / 16) {
+			rg = ra;
+			gg = ga;
+			bg = ba;
+		}
+
+		if (rg && gg && bg && nall >= n / 32) {
+			u64 kr = div64_u64(gg << 16, rg), kb = div64_u64(gg << 16, bg);
+			u32 r, b;
+
+			if (a->awb_updates >= 3) {
+				kr = int_sqrt64(kr << 16);
+				kb = int_sqrt64(kb << 16);
+			}
+
+			tegra124_isp_get_wb(isp, &r, &b);
+			if (r && b && (abs((s64)kr - 65536) > 655 ||
+				       abs((s64)kb - 65536) > 655)) {
+				u32 nr = clamp_t(u64, (r * kr) >> 16, 0x800, 0x4000);
+				u32 nb = clamp_t(u64, (b * kb) >> 16, 0x800, 0x4000);
+
+				tegra124_isp_set_wb(isp, nr, nb);
+				a->awb_updates++;
+				if (isp_3a_log)
+					dev_info(&chan->video.dev,
+						 "AWB: %s %u/%u px, R:G:B %llu:%llu:%llu, red 0x%04x -> 0x%04x, blue 0x%04x -> 0x%04x\n",
+						 ngrey >= n / 16 ? "grey" : "all",
+						 ngrey >= n / 16 ? ngrey : nall, n,
+						 div64_u64(rg * 1000, gg), 1000ull,
+						 div64_u64(bg * 1000, gg), r, nr, b, nb);
+			}
+		}
+	}
+
+	if (isp_ae && wsum) {
+		u32 ymean = div64_u64(ysum, wsum);
+		u32 l = max_t(u32, lin[min(ymean, 255u)], 4);
+		u32 t = lin[min(isp_ae_target, 250u)];
+		u32 ratio;
+
+		if (a->ae_wait) {
+			a->ae_wait--;
+			return;
+		}
+
+		/* more than 5 % clipped: aim lower */
+		if (nsat * 20 > n)
+			t = t * 3 / 4;
+
+		ratio = clamp_t(u32, t * 1024 / l, 256, 4096);
+		if (abs((int)ratio - 1024) <= 61)
+			return;
+
+		/* full steps at first, then three quarters of the way */
+		if (a->ae_updates >= 3)
+			ratio = 1024 + ((int)ratio - 1024) * 3 / 4;
+
+		if (isp_3a_log)
+			dev_info(&chan->video.dev,
+				 "AE: luma %u (linear %u, target %u), %u/%u clipped\n",
+				 ymean, l, t, nsat, n);
+
+		if (tegra124_3a_expose(chan, a, ratio)) {
+			a->ae_updates++;
+			/* the change shows two frames later: skip one sample */
+			a->ae_wait = 1;
+		}
+	}
+}
+
 /* the oldest frame in flight through the ISP is written (or failed) */
 static int tegra124_isp_complete_prev(struct tegra_vi_channel *chan)
 {
@@ -731,6 +1048,8 @@ static int tegra124_isp_complete_prev(struct tegra_vi_channel *chan)
 	if (err)
 		dev_err_ratelimited(&chan->video.dev, "ISP frame failed: %d\n",
 				    err);
+	else
+		tegra124_3a_frame(chan, prev);
 	release_buffer(chan, prev, err ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE);
 
 	return err;
@@ -768,6 +1087,8 @@ static int tegra124_channel_capture_frame_isp(struct tegra_vi_channel *chan,
 	if (err)
 		dev_err_ratelimited(&chan->video.dev, "ISP frame failed: %d\n",
 				    err);
+	else
+		tegra124_3a_frame(chan, buf);
 
 	release_buffer(chan, buf, err ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE);
 
@@ -1133,8 +1454,10 @@ static int tegra124_vi_start_streaming(struct vb2_queue *vq, u32 count)
 	chan->isp_hblank = -1;
 	chan->isp_vblank = -1;
 	chan->isp_prev = NULL;
-	if (chan->vi->isp)
+	if (chan->vi->isp) {
 		chan->isp_hblank = tegra124_isp_pace_source(chan);
+		tegra124_3a_start(chan);
+	}
 
 	vi_step(chan, "sensor on");
 	ret = tegra_channel_set_stream(chan, true);
@@ -1194,6 +1517,7 @@ error_isp:
 		tegra124_vi_isp_clock(chan, false);
 		tegra124_isp_close(chan->vi->isp);
 		tegra124_isp_unpace_source(chan);
+		tegra124_3a_stop(chan);
 	}
 error_set_stream:
 	video_device_pipeline_stop(&chan->video);
@@ -1223,6 +1547,7 @@ static void tegra124_vi_stop_streaming(struct vb2_queue *vq)
 		tegra124_vi_isp_clock(chan, false);
 		tegra124_isp_close(chan->vi->isp);
 		tegra124_isp_unpace_source(chan);
+		tegra124_3a_stop(chan);
 	}
 
 	/*

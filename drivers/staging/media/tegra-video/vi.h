@@ -194,6 +194,8 @@ struct tegra_vi_channel {
 	s64 isp_hblank;
 	s64 isp_vblank;
 	struct tegra_channel_buffer *isp_prev;
+	/* Tegra124 ISP path: auto exposure / white balance state */
+	void *isp_3a;
 	struct host1x_syncpt *frame_start_sp[GANG_PORTS_MAX];
 	struct host1x_syncpt *mw_ack_sp[GANG_PORTS_MAX];
 	/* protects the cpu syncpoint increment */
