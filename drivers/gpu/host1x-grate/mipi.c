@@ -20,6 +20,7 @@
  * OF THIS SOFTWARE.
  */
 
+#include <linux/bitmap.h>
 #include <linux/clk.h>
 #include <linux/host1x-grate.h>
 #include <linux/io.h>
@@ -59,6 +60,17 @@
 #define MIPI_CAL_CONFIG_DSID_CLK	0x1d
 #define MIPI_CAL_CONFIG_CSIE_CLK	0x1d
 
+/*
+ * Tegra124 TRM 27.1.7/27.1.8/27.1.17/27.1.18: the CIL-C and CIL-D pads
+ * (0x1c/0x20, clock lanes at 0x6c/0x70) form the "DSIB/CSICD" pad brick,
+ * so the second DSI link is calibrated through them.
+ */
+#define MIPI_CAL_CONFIG_CILC_CLK	0x1b
+#define MIPI_CAL_CONFIG_CILD_CLK	0x1c
+
+/* highest calibration configuration register index used by a pad table */
+#define MIPI_CAL_CONFIG_LAST		0x1d
+
 /* for data and clock lanes */
 #define MIPI_CAL_CONFIG_SELECT		(1 << 21)
 
@@ -87,6 +99,8 @@
 struct tegra_mipi_pad {
 	unsigned long data;
 	unsigned long clk;
+	/* pad of a DSI link (bias: see tegra_mipi_soc.dsi_drive_up_ref) */
+	bool dsi;
 };
 
 struct tegra_mipi_soc {
@@ -108,6 +122,11 @@ struct tegra_mipi_soc {
 	/* bias pad configuration settings */
 	u8 pad_drive_down_ref;
 	u8 pad_drive_up_ref;
+	/*
+	 * Non-zero: when DSI pads are calibrated, only the pull-up reference
+	 * is set, to this value, and the other bias fields are kept.
+	 */
+	u8 dsi_drive_up_ref;
 
 	u8 pad_vclamp_level;
 	u8 pad_vauxp_level;
@@ -324,7 +343,10 @@ EXPORT_SYMBOL(tegra_mipi_finish_calibration);
 int tegra_mipi_start_calibration(struct tegra_mipi_device *device)
 {
 	const struct tegra_mipi_soc *soc = device->mipi->soc;
+	DECLARE_BITMAP(used, MIPI_CAL_CONFIG_LAST + 1);
+	u32 cfg[MIPI_CAL_CONFIG_LAST + 1];
 	unsigned int i;
+	bool dsi = false;
 	u32 value;
 	int err;
 
@@ -334,8 +356,18 @@ int tegra_mipi_start_calibration(struct tegra_mipi_device *device)
 
 	mutex_lock(&device->mipi->lock);
 
-	value = MIPI_CAL_BIAS_PAD_DRV_DN_REF(soc->pad_drive_down_ref) |
-		MIPI_CAL_BIAS_PAD_DRV_UP_REF(soc->pad_drive_up_ref);
+	for (i = 0; i < soc->num_pads; i++)
+		if ((device->pads & BIT(i)) && soc->pads[i].dsi)
+			dsi = true;
+
+	if (dsi && soc->dsi_drive_up_ref) {
+		value = tegra_mipi_readl(device->mipi, MIPI_CAL_BIAS_PAD_CFG1);
+		value &= ~MIPI_CAL_BIAS_PAD_DRV_UP_REF(0x7);
+		value |= MIPI_CAL_BIAS_PAD_DRV_UP_REF(soc->dsi_drive_up_ref);
+	} else {
+		value = MIPI_CAL_BIAS_PAD_DRV_DN_REF(soc->pad_drive_down_ref) |
+			MIPI_CAL_BIAS_PAD_DRV_UP_REF(soc->pad_drive_up_ref);
+	}
 	tegra_mipi_writel(device->mipi, value, MIPI_CAL_BIAS_PAD_CFG1);
 
 	value = tegra_mipi_readl(device->mipi, MIPI_CAL_BIAS_PAD_CFG2);
@@ -345,24 +377,38 @@ int tegra_mipi_start_calibration(struct tegra_mipi_device *device)
 	value |= MIPI_CAL_BIAS_PAD_VAUXP(soc->pad_vauxp_level);
 	tegra_mipi_writel(device->mipi, value, MIPI_CAL_BIAS_PAD_CFG2);
 
+	/*
+	 * Several pads can name the same register (the CSI and DSI views of a
+	 * shared pad brick, the CSI pairs' common clock lane). Build the value
+	 * of every register first: 0 (deselected) unless some selected pad
+	 * uses it, then write each register once.
+	 */
+	memset(cfg, 0, sizeof(cfg));
+	bitmap_zero(used, MIPI_CAL_CONFIG_LAST + 1);
+
 	for (i = 0; i < soc->num_pads; i++) {
-		u32 clk = 0, data = 0;
+		const struct tegra_mipi_pad *pad = &soc->pads[i];
+		bool sel = device->pads & BIT(i);
 
-		if (device->pads & BIT(i)) {
-			data = MIPI_CAL_CONFIG_SELECT |
-			       MIPI_CAL_CONFIG_HSPDOS(soc->hspdos) |
-			       MIPI_CAL_CONFIG_HSPUOS(soc->hspuos) |
-			       MIPI_CAL_CONFIG_TERMOS(soc->termos);
-			clk = MIPI_CAL_CONFIG_SELECT |
-			      MIPI_CAL_CONFIG_HSCLKPDOSD(soc->hsclkpdos) |
-			      MIPI_CAL_CONFIG_HSCLKPUOSD(soc->hsclkpuos);
-		}
+		__set_bit(pad->data, used);
+		if (sel)
+			cfg[pad->data] = MIPI_CAL_CONFIG_SELECT |
+					 MIPI_CAL_CONFIG_HSPDOS(soc->hspdos) |
+					 MIPI_CAL_CONFIG_HSPUOS(soc->hspuos) |
+					 MIPI_CAL_CONFIG_TERMOS(soc->termos);
 
-		tegra_mipi_writel(device->mipi, data, soc->pads[i].data);
+		if (!soc->has_clk_lane || !pad->clk)
+			continue;
 
-		if (soc->has_clk_lane && soc->pads[i].clk != 0)
-			tegra_mipi_writel(device->mipi, clk, soc->pads[i].clk);
+		__set_bit(pad->clk, used);
+		if (sel)
+			cfg[pad->clk] = MIPI_CAL_CONFIG_SELECT |
+					MIPI_CAL_CONFIG_HSCLKPDOSD(soc->hsclkpdos) |
+					MIPI_CAL_CONFIG_HSCLKPUOSD(soc->hsclkpuos);
 	}
+
+	for_each_set_bit(i, used, MIPI_CAL_CONFIG_LAST + 1)
+		tegra_mipi_writel(device->mipi, cfg[i], i);
 
 	value = tegra_mipi_readl(device->mipi, MIPI_CAL_CTRL);
 	value &= ~MIPI_CAL_CTRL_NOISE_FILTER(0xf);
@@ -431,8 +477,12 @@ static const struct tegra_mipi_pad tegra124_mipi_pads[] = {
 	{ .data = MIPI_CAL_CONFIG_CSIC, .clk = MIPI_CAL_CONFIG_CSICD_CLK },
 	{ .data = MIPI_CAL_CONFIG_CSID, .clk = MIPI_CAL_CONFIG_CSICD_CLK },
 	{ .data = MIPI_CAL_CONFIG_CSIE, .clk = MIPI_CAL_CONFIG_CSIE_CLK  },
-	{ .data = MIPI_CAL_CONFIG_DSIA, .clk = MIPI_CAL_CONFIG_DSIA_CLK  },
-	{ .data = MIPI_CAL_CONFIG_DSIB, .clk = MIPI_CAL_CONFIG_DSIB_CLK  },
+	/* first DSI link: the DSIA pad brick, channels A and B */
+	{ .data = MIPI_CAL_CONFIG_DSIA, .clk = MIPI_CAL_CONFIG_DSIA_CLK, .dsi = true },
+	{ .data = MIPI_CAL_CONFIG_DSIB, .clk = MIPI_CAL_CONFIG_DSIB_CLK, .dsi = true },
+	/* second DSI link: the DSIB/CSICD pad brick (CIL-C and CIL-D) */
+	{ .data = MIPI_CAL_CONFIG_CSIC, .clk = MIPI_CAL_CONFIG_CILC_CLK, .dsi = true },
+	{ .data = MIPI_CAL_CONFIG_CSID, .clk = MIPI_CAL_CONFIG_CILD_CLK, .dsi = true },
 };
 
 static const struct tegra_mipi_soc tegra124_mipi_soc = {
@@ -443,6 +493,8 @@ static const struct tegra_mipi_soc tegra124_mipi_soc = {
 	.needs_vclamp_ref = true,
 	.pad_drive_down_ref = 0x2,
 	.pad_drive_up_ref = 0x0,
+	/* NVIDIA L4T dsi.c, tegra_dsi_mipi_calibration_12x() */
+	.dsi_drive_up_ref = 0x3,
 	.pad_vclamp_level = 0x0,
 	.pad_vauxp_level = 0x0,
 	.hspdos = 0x0,
