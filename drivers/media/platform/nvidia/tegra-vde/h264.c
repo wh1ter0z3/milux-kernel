@@ -65,6 +65,7 @@ int tegra_vde_wait_mbe(struct tegra_vde *vde)
 }
 
 static int tegra_vde_setup_mbe_frame_idx(struct tegra_vde *vde,
+					 struct tegra_video_frame *frames,
 					 unsigned int refs_nb,
 					 bool setup_refs)
 {
@@ -73,8 +74,10 @@ static int tegra_vde_setup_mbe_frame_idx(struct tegra_vde *vde,
 	unsigned int idx;
 	int err;
 
-	tegra_vde_writel(vde, 0xD0000000 | (0 << 23), vde->mbe, 0x80);
-	tegra_vde_writel(vde, 0xD0200000 | (0 << 23), vde->mbe, 0x80);
+	tegra_vde_writel(vde, 0xD0000000 | (frames[0].hw_id << 23),
+			 vde->mbe, 0x80);
+	tegra_vde_writel(vde, 0xD0200000 | (frames[0].hw_id << 23),
+			 vde->mbe, 0x80);
 
 	err = tegra_vde_wait_mbe(vde);
 	if (err)
@@ -83,7 +86,9 @@ static int tegra_vde_setup_mbe_frame_idx(struct tegra_vde *vde,
 	if (!setup_refs)
 		return 0;
 
-	for (idx = 0, frame_idx = 1; idx < refs_nb; idx++, frame_idx++) {
+	for (idx = 0; idx < refs_nb; idx++) {
+		frame_idx = frames[idx + 1].hw_id;
+
 		tegra_vde_writel(vde, 0xD0000000 | (frame_idx << 23),
 				 vde->mbe, 0x80);
 		tegra_vde_writel(vde, 0xD0200000 | (frame_idx << 23),
@@ -128,7 +133,7 @@ static int tegra124_vde_setup_mbe_pocs(struct tegra_vde *vde,
 	int err;
 
 	for (i = 0; i < frames_nb; i++) {
-		value = 0xD0000000 | i << 23 | BIT(18) | BIT(16);
+		value = 0xD0000000 | frames[i].hw_id << 23 | BIT(18) | BIT(16);
 		if (i)
 			value |= 1 << 21 | 1 << 19;
 
@@ -222,13 +227,17 @@ static void tegra_setup_frameidx(struct tegra_vde *vde,
 				 u32 mbs_width, u32 mbs_height)
 {
 	unsigned int idx;
+	u32 used = 0;
 
-	for (idx = 0; idx < frames_nb; idx++)
-		tegra_vde_setup_frameid(vde, &frames[idx], idx,
+	for (idx = 0; idx < frames_nb; idx++) {
+		tegra_vde_setup_frameid(vde, &frames[idx], frames[idx].hw_id,
 					mbs_width, mbs_height);
+		used |= BIT(frames[idx].hw_id);
+	}
 
-	for (; idx < 17; idx++)
-		tegra_vde_setup_frameid(vde, NULL, idx, 0, 0);
+	for (idx = 0; idx < TEGRA_VDE_H264_SLOTS; idx++)
+		if (!(used & BIT(idx)))
+			tegra_vde_setup_frameid(vde, NULL, idx, 0, 0);
 }
 
 static void tegra_vde_setup_iram_entry(struct tegra_vde *vde,
@@ -276,7 +285,7 @@ static void tegra_vde_setup_iram_tables(struct tegra_vde *vde,
 
 			aux_addr = frame->aux_addr;
 
-			value  = (i + 1) << 26;
+			value  = frame->hw_id << 26;
 			value |= tegra_vde_ref_flag(vde, frame) << 25;
 			value |= 1 << 24;
 			value |= frame->frame_num;
@@ -306,7 +315,7 @@ static void tegra_vde_setup_iram_tables(struct tegra_vde *vde,
 
 		aux_addr = frame->aux_addr;
 
-		value  = (k + 1) << 26;
+		value  = frame->hw_id << 26;
 		value |= tegra_vde_ref_flag(vde, frame) << 25;
 		value |= 1 << 24;
 		value |= frame->frame_num;
@@ -319,7 +328,7 @@ static void tegra_vde_setup_iram_tables(struct tegra_vde *vde,
 
 		aux_addr = frame->aux_addr;
 
-		value  = (k + 1) << 26;
+		value  = frame->hw_id << 26;
 		value |= tegra_vde_ref_flag(vde, frame) << 25;
 		value |= 1 << 24;
 		value |= frame->frame_num;
@@ -638,26 +647,30 @@ static int tegra_vde_setup_hw_context(struct tegra_vde *vde,
 	value |= !ctx->baseline_profile << 1;
 	value |= !!ctx->direct_8x8_inference_flag;
 
+	/* Tegra124: the frame id of the current picture, as the firmware */
 	if (vde->soc->supports_high_profile) {
 		value |= !!ctx->weighted_pred_flag << 15;
 		value |= ctx->weighted_bipred_idc << 13;
+		value |= (dpb_frames[0].hw_id & 0x1f) << 8;
 	}
 
 	tegra_vde_writel(vde, value, vde->mbe, 0x80);
 
 	tegra_vde_writel(vde, 0xF4000001, vde->mbe, 0x80);
-	tegra_vde_writel(vde, 0x20000000, vde->mbe, 0x80);
+	tegra_vde_writel(vde, 0x20000000 | dpb_frames[0].hw_id, vde->mbe, 0x80);
 	tegra_vde_writel(vde, 0xF4000101, vde->mbe, 0x80);
 
 	value = 0x20000000;
 	value |= ctx->chroma_qp_index_offset << 8;
 
-	if (vde->soc->supports_high_profile)
+	if (vde->soc->supports_high_profile) {
 		value |= ctx->second_chroma_qp_index_offset << 22;
+		value |= dpb_frames[0].hw_id << 16 | dpb_frames[0].hw_id;
+	}
 
 	tegra_vde_writel(vde, value, vde->mbe, 0x80);
 
-	err = tegra_vde_setup_mbe_frame_idx(vde,
+	err = tegra_vde_setup_mbe_frame_idx(vde, dpb_frames,
 					    ctx->dpb_frames_nb - 1,
 					    ctx->pic_order_cnt_type == 0);
 	if (!err && vde->soc->supports_high_profile)
@@ -990,8 +1003,11 @@ static int tegra_vde_h264_setup_frame(struct tegra_ctx *ctx,
 		return -EINVAL;
 	}
 
+	vde->frames[id].hw_id = id;
+
 	if (id == 0) {
 		frame_num = h->decode_params->frame_num;
+		vde->frames[id].ts = vb->timestamp;
 		vde->frames[id].top_poc = h->decode_params->top_field_order_cnt;
 		vde->frames[id].bottom_poc = h->decode_params->bottom_field_order_cnt;
 
@@ -999,6 +1015,7 @@ static int tegra_vde_h264_setup_frame(struct tegra_ctx *ctx,
 			flags |= FLAG_REFERENCE;
 	} else {
 		frame_num = b->refs[ref_id].frame_num;
+		vde->frames[id].ts = h->decode_params->dpb[ref_id].reference_ts;
 		vde->frames[id].top_poc = b->refs[ref_id].top_field_order_cnt;
 		vde->frames[id].bottom_poc = b->refs[ref_id].bottom_field_order_cnt;
 	}
@@ -1022,6 +1039,66 @@ static int tegra_vde_h264_setup_frame(struct tegra_ctx *ctx,
 		vde->frames[id].frame_num = frame_num & 0x7fffff;
 	vde->frames[id].luma_atoms_pitch = lstride / VDE_ATOM;
 	vde->frames[id].chroma_atoms_pitch = cstride / VDE_ATOM;
+
+	return 0;
+}
+
+/*
+ * Tegra124: give every picture a frame id that stays the same for as long
+ * as the picture is in the DPB, as NVIDIA's firmware does with its DPB slot
+ * numbers. The hardware records the references of a picture by frame id in
+ * the picture's colocated (aux) data; temporal direct prediction from that
+ * picture maps them to the current reference list by frame id again, so
+ * renumbering the frames for every picture makes it predict from the wrong
+ * reference whenever the order of the lists changes (B-pyramid with several
+ * references).
+ */
+static int tegra_vde_h264_assign_slots(struct tegra_ctx *ctx,
+				       struct tegra_vde_h264_decoder_ctx *h264)
+{
+	const struct v4l2_h264_dpb_entry *dpb = ctx->h264.decode_params->dpb;
+	struct tegra_ctx_h264 *h = &ctx->h264;
+	struct tegra_vde *vde = ctx->vde;
+	struct tegra_video_frame *frame;
+	unsigned int i, s;
+	u32 keep = 0;
+
+	/* keep the ids of the pictures still in the DPB */
+	for (s = 0; s < TEGRA_VDE_H264_SLOTS; s++) {
+		if (!(h->slot_used & BIT(s)) || h->slot_ts[s] == vde->frames[0].ts)
+			continue;
+
+		for (i = 0; i < ARRAY_SIZE(h->decode_params->dpb); i++) {
+			if ((dpb[i].flags & V4L2_H264_DPB_ENTRY_FLAG_ACTIVE) &&
+			    dpb[i].reference_ts == h->slot_ts[s]) {
+				keep |= BIT(s);
+				break;
+			}
+		}
+	}
+
+	h->slot_used = keep;
+
+	for (i = 0; i < h264->dpb_frames_nb; i++) {
+		frame = &vde->frames[i];
+
+		/* the same picture twice in the list (missing reference) */
+		for (s = 0; s < TEGRA_VDE_H264_SLOTS; s++)
+			if (i && (h->slot_used & BIT(s)) &&
+			    h->slot_ts[s] == frame->ts)
+				break;
+
+		if (s == TEGRA_VDE_H264_SLOTS) {
+			s = ffz(h->slot_used);
+			if (s >= TEGRA_VDE_H264_SLOTS)
+				return -EINVAL;
+
+			h->slot_used |= BIT(s);
+			h->slot_ts[s] = frame->ts;
+		}
+
+		frame->hw_id = s;
+	}
 
 	return 0;
 }
@@ -1068,7 +1145,7 @@ static int tegra_vde_h264_setup_frames(struct tegra_ctx *ctx,
 
 	if (!(h->decode_params->flags & (V4L2_H264_DECODE_PARAM_FLAG_PFRAME |
 					 V4L2_H264_DECODE_PARAM_FLAG_BFRAME)))
-		return 0;
+		goto assign_ids;
 
 	v4l2_h264_init_reflist_builder(&b, h->decode_params, h->sps, dpb);
 
@@ -1093,6 +1170,10 @@ static int tegra_vde_h264_setup_frames(struct tegra_ctx *ctx,
 		if (b.refs[dpb_idx].top_field_order_cnt < b.cur_pic_order_count)
 			h264->dpb_ref_frames_with_earlier_poc_nb++;
 	}
+
+assign_ids:
+	if (ctx->vde->soc->supports_high_profile)
+		return tegra_vde_h264_assign_slots(ctx, h264);
 
 	return 0;
 }

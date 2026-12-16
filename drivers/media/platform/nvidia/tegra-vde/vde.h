@@ -69,10 +69,12 @@ struct tegra_video_frame {
 	dma_addr_t cb_addr;
 	dma_addr_t cr_addr;
 	dma_addr_t aux_addr;
+	u64 ts;			/* V4L2 timestamp identifying the picture */
 	u32 frame_num;
 	s32 top_poc;
 	s32 bottom_poc;
 	u32 flags;
+	u8 hw_id;		/* frame id: FRAMEID slot, list entry, MBE */
 	u32 luma_atoms_pitch;
 	u32 chroma_atoms_pitch;
 };
@@ -172,10 +174,16 @@ int tegra_vde_alloc_bo(struct tegra_vde *vde,
 		       size_t size);
 void tegra_vde_free_bo(struct tegra_vde_bo *bo);
 
+/* hardware frame ids: up to 16 references and the current picture */
+#define TEGRA_VDE_H264_SLOTS	17
+
 struct tegra_ctx_h264 {
 	const struct v4l2_ctrl_h264_decode_params *decode_params;
 	const struct v4l2_ctrl_h264_sps *sps;
 	const struct v4l2_ctrl_h264_pps *pps;
+	/* Tegra124: picture (timestamp) held by each frame id */
+	u64 slot_ts[TEGRA_VDE_H264_SLOTS];
+	u32 slot_used;
 };
 
 struct tegra_ctx_mpeg2 {
