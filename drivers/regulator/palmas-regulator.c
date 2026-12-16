@@ -10,6 +10,9 @@
 
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/moduleparam.h>
+#include <linux/mutex.h>
+#include <linux/sysfs.h>
 #include <linux/init.h>
 #include <linux/err.h>
 #include <linux/platform_device.h>
@@ -843,6 +846,136 @@ static int palmas_extreg_init(struct palmas *palmas, int id,
 	return 0;
 }
 
+/*
+ * LDO8 tracking switch (palmas_regulator.ldo8_tracking, runtime, 0644).
+ *
+ * With ti,enable-ldo8-tracking, LDO8 follows SMPS45 while SMPS45 is on and gives
+ * LDO8_VOLTAGE.VSEL / 2 only while SMPS45 is off. That suits boards where SMPS45
+ * is vdd_core (Tegra114 Dalmore). On the Xiaomi Mi Pad 1, LDO8 is vdd_rtc and
+ * SMPS45 is vdd_gpu, so vdd_rtc runs at the GPU voltage (about 0.7 V at idle),
+ * while the stock kernel keeps vdd_rtc fixed at 0.95 V (LDO8_CTRL 0x11,
+ * LDO8_VOLTAGE 0x02) and NVIDIA's Tegra K1 designs use about 1.0 V.
+ *
+ * Writing 0 switches LDO8 to fixed mode at the voltage it would give with SMPS45
+ * off; writing 1 restores tracking. Either way the VSEL write happens while
+ * tracking is on and SMPS45 is on (LDO8 follows SMPS45 then), so the output only
+ * moves between the vdd_gpu voltage and the fixed value: a tracking-mode VSEL is
+ * never applied in fixed mode (0x15 would be 1.9 V fixed). Refused unless SMPS45
+ * is on and the result is within 0.9-1.1 V. The regulator framework still
+ * describes LDO8 in tracking units; vdd_rtc is fixed and always-on, so nothing
+ * else programs it. A reboot restores tracking (probe).
+ */
+static struct palmas *palmas_ldo8_palmas;
+static unsigned int palmas_ldo8_track_vsel;
+static DEFINE_MUTEX(palmas_ldo8_lock);
+
+static int palmas_ldo8_tracking_set(const char *arg, const struct kernel_param *kp)
+{
+	struct palmas *palmas = palmas_ldo8_palmas;
+	struct palmas_regs_info *rinfo;
+	unsigned int ctrl, vsel, smps45, fixed, uv;
+	bool track;
+	int ret;
+
+	ret = kstrtobool(arg, &track);
+	if (ret)
+		return ret;
+	if (!palmas)
+		return -ENODEV;
+
+	rinfo = &palmas->pmic_ddata->palmas_regs_info[PALMAS_REG_LDO8];
+
+	mutex_lock(&palmas_ldo8_lock);
+	ret = palmas_ldo_read(palmas, rinfo->ctrl_addr, &ctrl);
+	if (!ret)
+		ret = palmas_ldo_read(palmas, rinfo->vsel_addr, &vsel);
+	if (!ret)
+		ret = palmas_smps_read(palmas, PALMAS_SMPS45_CTRL, &smps45);
+	if (ret)
+		goto out;
+
+	if (!!(ctrl & PALMAS_LDO8_CTRL_LDO_TRACKING_EN) == track)
+		goto out;	/* already there */
+
+	if (!(smps45 & PALMAS_SMPS45_CTRL_MODE_ACTIVE_MASK)) {
+		dev_warn(palmas->dev, "LDO8: SMPS45 off (ctrl %#x), not switching tracking\n",
+			 smps45);
+		ret = -EBUSY;
+		goto out;
+	}
+
+	vsel &= PALMAS_LDO8_VOLTAGE_VSEL_MASK;
+	if (!track) {
+		/* tracking VSEL: 0.45 V + 25 mV steps; fixed: 0.9 V + 50 mV steps */
+		uv = vsel ? 450000 + (vsel - 1) * 25000 : 0;
+		if (uv < 900000 || uv > 1100000) {
+			dev_warn(palmas->dev, "LDO8: tracking VSEL %#x = %u uV out of range\n",
+				 vsel, uv);
+			ret = -ERANGE;
+			goto out;
+		}
+		fixed = (uv - 900000) / 50000 + 1;
+		palmas_ldo8_track_vsel = vsel;
+		ret = palmas_ldo_write(palmas, rinfo->vsel_addr, fixed);
+		if (!ret)
+			ret = palmas_ldo_write(palmas, rinfo->ctrl_addr,
+					       ctrl & ~PALMAS_LDO8_CTRL_LDO_TRACKING_EN);
+		dev_info(palmas->dev,
+			 "LDO8: fixed %u uV (VSEL %#x, was tracking SMPS45 with VSEL %#x): %d\n",
+			 900000 + (fixed - 1) * 50000, fixed, vsel, ret);
+	} else {
+		fixed = vsel;
+		vsel = palmas_ldo8_track_vsel;
+		if (!vsel) {
+			/* tracking value for the current fixed voltage */
+			uv = fixed ? 900000 + (fixed - 1) * 50000 : 0;
+			vsel = uv >= 900000 ? (uv - 450000) / 25000 + 1 : 0;
+		}
+		if (!vsel || vsel > PALMAS_LDO8_VOLTAGE_VSEL_MASK) {
+			ret = -ERANGE;
+			goto out;
+		}
+		ret = palmas_ldo_write(palmas, rinfo->ctrl_addr,
+				       ctrl | PALMAS_LDO8_CTRL_LDO_TRACKING_EN);
+		if (!ret)
+			ret = palmas_ldo_write(palmas, rinfo->vsel_addr, vsel);
+		dev_info(palmas->dev, "LDO8: tracking SMPS45 again (VSEL %#x, was fixed %#x): %d\n",
+			 vsel, fixed, ret);
+	}
+out:
+	mutex_unlock(&palmas_ldo8_lock);
+	return ret;
+}
+
+static int palmas_ldo8_tracking_get(char *buf, const struct kernel_param *kp)
+{
+	struct palmas *palmas = palmas_ldo8_palmas;
+	struct palmas_regs_info *rinfo;
+	unsigned int ctrl, vsel;
+	int ret;
+
+	if (!palmas)
+		return sysfs_emit(buf, "-1\n");
+
+	rinfo = &palmas->pmic_ddata->palmas_regs_info[PALMAS_REG_LDO8];
+	ret = palmas_ldo_read(palmas, rinfo->ctrl_addr, &ctrl);
+	if (!ret)
+		ret = palmas_ldo_read(palmas, rinfo->vsel_addr, &vsel);
+	if (ret)
+		return ret;
+
+	return sysfs_emit(buf, "%d (LDO8_CTRL %#x VSEL %#x)\n",
+			  !!(ctrl & PALMAS_LDO8_CTRL_LDO_TRACKING_EN), ctrl, vsel);
+}
+
+static const struct kernel_param_ops palmas_ldo8_tracking_ops = {
+	.set = palmas_ldo8_tracking_set,
+	.get = palmas_ldo8_tracking_get,
+};
+module_param_cb(ldo8_tracking, &palmas_ldo8_tracking_ops, NULL, 0644);
+MODULE_PARM_DESC(ldo8_tracking,
+		 "LDO8 tracking of SMPS45 (with ti,enable-ldo8-tracking): 0 = fixed at the SMPS45-off voltage, 1 = track");
+
 static void palmas_enable_ldo8_track(struct palmas *palmas)
 {
 	unsigned int reg;
@@ -882,6 +1015,9 @@ static void palmas_enable_ldo8_track(struct palmas *palmas)
 	ret = palmas_ldo_write(palmas, addr, reg);
 	if (ret < 0)
 		dev_err(palmas->dev, "Error in setting ldo8 voltage reg\n");
+
+	palmas_ldo8_palmas = palmas;
+	palmas_ldo8_track_vsel = 0;
 
 	return;
 }
