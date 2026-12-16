@@ -481,6 +481,70 @@ static const struct palmas_driver_data tps65917_data = {
 	.irq_chip = &tps65917_irq_chip,
 };
 
+/*
+ * Palmas watchdog across system suspend (palmas.suspend_wdt, runtime, 0644; 0 = off).
+ *
+ * The value is written to WATCHDOG at suspend and the previous value is put back
+ * at resume. The stock warm boot code of the Xiaomi Mi Pad 1 writes 0x16
+ * (ENABLE, MODE 0, TIMER 6) on every LP0 exit. As the TPS659038 data sheet
+ * describes it, in interrupt mode any interrupt starts the watchdog count, and
+ * the PMIC shuts down if the interrupt line has not been released before the
+ * period ends (with SWOFF_HWRST.WTD set, it then cold-restarts). So with a wake
+ * interrupt (RTC alarm, power key) pending and a SoC that never resumes to
+ * service it, the PMIC power-cycles the board by itself, and the next boot
+ * logs SWOFF_STATUS bit 5 (WTD). The LOCK bit is refused, so the register stays
+ * writable and is restored at resume.
+ */
+static unsigned int palmas_suspend_wdt;
+module_param_named(suspend_wdt, palmas_suspend_wdt, uint, 0644);
+MODULE_PARM_DESC(suspend_wdt,
+		 "WATCHDOG value during system suspend, restored at resume (0 = untouched; e.g. 0x16 as the stock warm boot code)");
+
+static int palmas_suspend(struct device *dev)
+{
+	struct palmas *palmas = dev_get_drvdata(dev);
+	unsigned int val = palmas_suspend_wdt;
+	int ret;
+
+	palmas->wdt_saved = -1;
+	if (!val)
+		return 0;
+
+	if (val > 0xff || (val & PALMAS_WATCHDOG_LOCK) || !(val & PALMAS_WATCHDOG_ENABLE)) {
+		dev_warn(dev, "suspend_wdt %#x: needs ENABLE and no LOCK, ignored\n", val);
+		return 0;
+	}
+
+	ret = palmas_read(palmas, PALMAS_PMU_CONTROL_BASE, PALMAS_WATCHDOG,
+			  &palmas->wdt_saved_val);
+	if (ret)
+		return 0;	/* never block suspend for a debug aid */
+
+	ret = palmas_write(palmas, PALMAS_PMU_CONTROL_BASE, PALMAS_WATCHDOG, val);
+	if (!ret)
+		palmas->wdt_saved = 1;
+	dev_info(dev, "watchdog %#x for suspend (was %#x): %d\n", val,
+		 palmas->wdt_saved_val, ret);
+	return 0;
+}
+
+static int palmas_resume(struct device *dev)
+{
+	struct palmas *palmas = dev_get_drvdata(dev);
+	int ret;
+
+	if (palmas->wdt_saved != 1)
+		return 0;
+
+	palmas->wdt_saved = -1;
+	ret = palmas_write(palmas, PALMAS_PMU_CONTROL_BASE, PALMAS_WATCHDOG,
+			   palmas->wdt_saved_val);
+	dev_info(dev, "watchdog back to %#x: %d\n", palmas->wdt_saved_val, ret);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(palmas_pm_ops, palmas_suspend, palmas_resume);
+
 static int palmas_i2c_probe(struct i2c_client *i2c)
 {
 	struct palmas *palmas;
@@ -643,6 +707,20 @@ no_irq:
 			palmas->gpio_muxed, palmas->pwm_muxed,
 			palmas->led_muxed);
 
+	/*
+	 * Read-only: how the PMIC was last switched off (SWOFF_STATUS: 0x80 long
+	 * power key press, 0x20 watchdog, ...) and whether something before the
+	 * kernel (e.g. the warm boot code) left the watchdog enabled.
+	 */
+	{
+		unsigned int swoff = 0, wdt = 0;
+
+		if (!palmas_read(palmas, PALMAS_PMU_CONTROL_BASE, PALMAS_SWOFF_STATUS, &swoff) &&
+		    !palmas_read(palmas, PALMAS_PMU_CONTROL_BASE, PALMAS_WATCHDOG, &wdt))
+			dev_info(palmas->dev, "SWOFF_STATUS %#04x, WATCHDOG %#04x at probe\n",
+				 swoff, wdt);
+	}
+
 	reg = pdata->power_ctrl;
 
 	slave = PALMAS_BASE_TO_SLAVE(PALMAS_PMU_CONTROL_BASE);
@@ -717,6 +795,7 @@ static struct i2c_driver palmas_i2c_driver = {
 	.driver = {
 		   .name = "palmas",
 		   .of_match_table = of_palmas_match_tbl,
+		   .pm = pm_sleep_ptr(&palmas_pm_ops),
 	},
 	.probe = palmas_i2c_probe,
 	.remove = palmas_i2c_remove,

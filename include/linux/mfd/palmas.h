@@ -85,6 +85,10 @@ struct palmas {
 	u8 gpio_muxed;
 	u8 led_muxed;
 	u8 pwm_muxed;
+
+	/* palmas.suspend_wdt: WATCHDOG value before suspend */
+	int wdt_saved;
+	unsigned int wdt_saved_val;
 };
 
 #define PALMAS_EXT_REQ (PALMAS_EXT_CONTROL_ENABLE1 |	\
