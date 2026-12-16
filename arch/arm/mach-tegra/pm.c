@@ -445,7 +445,7 @@ static void tegra_lp0_trace_report(void)
 	if (readl(tegra_lp0_trace) != TEGRA_LP0_TRACE_MAGIC)
 		return;
 
-	pr_warn("LP0: previous boot stopped in LP0 at step %#x (0x01 armed, 0x02 secure monitor call, 0x10 tegra_resume, 0x20 back in the kernel, 0x21 IRAM, 0x22 clocks, 0x23 PMC, 0x24 CPU complex, 0x40 all resumed)\n",
+	pr_warn("LP0: previous boot stopped in LP0 at step %#x (0x01 armed, 0x02 secure monitor call, 0x10 tegra_resume, 0x20 back in the kernel, 0x21 IRAM, 0x22 clocks, 0x23 PMC, 0x24 CPU complex, 0x25 GIC/CPU PM, 0x40 all resumed)\n",
 		readl(tegra_lp0_trace + 1));
 	pr_warn("LP0:   detail word %#x (IRAM offset reached while saving)\n", readl(tegra_lp0_trace + 3));
 	pr_warn("LP0:   lp0_debug %#x, warm boot code markers %#x (entry) %#x (end, watchdog armed)\n", readl(tegra_lp0_trace + 2),
@@ -580,6 +580,25 @@ static int tegra_suspend_enter(suspend_state_t state)
 		sleep_func = tegra_sleep_core_lp0;
 	}
 
+	/*
+	 * LP0 powers off the core domain, which on Tegra124 includes the GIC (0x50041000, outside the CPU
+	 * complex): save and restore it (and the other CPU PM users: arch timer, VFP) as the LP2 idle
+	 * path does, or no interrupt is delivered after the warm boot. LP1 keeps it powered.
+	 */
+	if (mode == TEGRA_SUSPEND_LP0) {
+		err = cpu_pm_enter();
+		if (!err) {
+			err = cpu_cluster_pm_enter();
+			if (err)
+				cpu_pm_exit();
+		}
+		if (err) {
+			pr_warn("LP0: CPU PM notifier refused (%d), suspending in LP1\n", err);
+			mode = TEGRA_SUSPEND_LP1;
+			sleep_func = tegra_sleep_func;
+		}
+	}
+
 	pr_info("Entering suspend state %s\n", lp_state[mode]);
 
 	tegra_pm_set(mode);
@@ -627,8 +646,12 @@ static int tegra_suspend_enter(suspend_state_t state)
 	}
 	restore_cpu_complex();
 
-	if (mode == TEGRA_SUSPEND_LP0)
+	if (mode == TEGRA_SUSPEND_LP0) {
 		tegra_lp0_trace_step(0x24);
+		cpu_cluster_pm_exit();
+		cpu_pm_exit();
+		tegra_lp0_trace_step(0x25);
+	}
 
 	local_fiq_enable();
 
