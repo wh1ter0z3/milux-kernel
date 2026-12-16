@@ -37,6 +37,7 @@
  * resets the SoC (PMC reset status: watchdog) without losing DRAM.
  */
 #define TEGRA_LP0_TRACE_PHYS	0xfd6ff000
+#define TEGRA_LP0_TRACE_DEV	0x400	/* device PM trace area in the LP0 trace page */
 #define TEGRA_LP0_TRACE_MAGIC	0x4c503054
 #define TEGRA_LP0_WDT_SECONDS	20
 #define TEGRA_LP0_WDT_ENTRY_SECONDS	60

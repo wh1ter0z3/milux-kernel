@@ -8,6 +8,7 @@
 #include <linux/clk/tegra.h>
 #include <linux/cpumask.h>
 #include <linux/cpu_pm.h>
+#include <trace/events/power.h>
 #include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/io.h>
@@ -399,13 +400,22 @@ static void tegra_lp0_trace_arm(void)
 
 	for (i = 1; i < 16 + 0x48; i++)
 		writel(0, tegra_lp0_trace + i);
+	for (i = TEGRA_LP0_TRACE_DEV / 4; i < (TEGRA_LP0_TRACE_DEV + 0x88) / 4; i++)
+		writel(0, tegra_lp0_trace + i);
 	writel(TEGRA_LP0_TRACE_MAGIC, tegra_lp0_trace);
 	wmb();
 }
 
 /* after the whole system resumed: stop the resume watchdog unless tegra_wdt took it over */
+static void tegra_lp0_dpm_probe(void *data, struct device *dev, const char *pm_ops, int event);
+
 static int tegra_lp0_pm_notify(struct notifier_block *nb, unsigned long event, void *data)
 {
+	static bool dpm_probe_registered;
+
+	if (event == PM_SUSPEND_PREPARE && !dpm_probe_registered)
+		dpm_probe_registered = !register_trace_device_pm_callback_start(tegra_lp0_dpm_probe,
+										   NULL);
 	void __iomem *tmr = IO_ADDRESS(TEGRA_TMR1_BASE);
 	u32 cfg;
 
@@ -436,6 +446,28 @@ static struct notifier_block tegra_lp0_pm_nb = {
 	.notifier_call = tegra_lp0_pm_notify,
 };
 
+/*
+ * Device PM callbacks during an LP0 transition: the last device, its PM op and the PM event go to the
+ * trace page (0x400 name, 0x440 op, 0x480 event, 0x484 count), so a hang in device resume names the
+ * device on the next boot.
+ */
+static void tegra_lp0_dpm_probe(void *data, struct device *dev, const char *pm_ops, int event)
+{
+	void __iomem *t = (void __iomem *)tegra_lp0_trace;
+	char buf[64] = { };
+
+	if (!t || readl(t) != TEGRA_LP0_TRACE_MAGIC)
+		return;
+	strscpy(buf, dev_name(dev), sizeof(buf));
+	memcpy_toio(t + TEGRA_LP0_TRACE_DEV, buf, sizeof(buf));
+	memset(buf, 0, sizeof(buf));
+	strscpy(buf, pm_ops ?: "none", sizeof(buf));
+	memcpy_toio(t + TEGRA_LP0_TRACE_DEV + 0x40, buf, sizeof(buf));
+	writel(event, t + TEGRA_LP0_TRACE_DEV + 0x80);
+	writel(readl(t + TEGRA_LP0_TRACE_DEV + 0x84) + 1, t + TEGRA_LP0_TRACE_DEV + 0x84);
+	wmb();
+}
+
 /* an LP0 transition of the previous boot that never completed */
 static void tegra_lp0_trace_report(void)
 {
@@ -458,6 +490,16 @@ static void tegra_lp0_trace_report(void)
 		v = readl(tegra_lp0_trace + 16 + i);
 		if (v)
 			pr_warn("LP0:   step %#04x at %u us\n", i, v);
+	}
+	{
+		char name[64], ops[64];
+
+		memcpy_fromio(name, (void __iomem *)tegra_lp0_trace + TEGRA_LP0_TRACE_DEV, sizeof(name));
+		memcpy_fromio(ops, (void __iomem *)tegra_lp0_trace + TEGRA_LP0_TRACE_DEV + 0x40, sizeof(ops));
+		name[63] = ops[63] = 0;
+		pr_warn("LP0:   last device PM callback: %s %s event %#x (callback #%u)\n", name, ops,
+			readl(tegra_lp0_trace + (TEGRA_LP0_TRACE_DEV + 0x80) / 4),
+			readl(tegra_lp0_trace + (TEGRA_LP0_TRACE_DEV + 0x84) / 4));
 	}
 	writel(0, tegra_lp0_trace);
 }
