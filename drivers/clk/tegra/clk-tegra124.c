@@ -1301,16 +1301,38 @@ static void tegra124_clk_lp0_suspend(void)
 	tegra124_lp0_pllm_base = readl_relaxed(clk_base + PLLM_BASE);
 }
 
+#define PMC_PLLP_WB0_OVERRIDE_LP0	0xf8
+#define  PMC_PLLM_OVERRIDE_ENABLE	BIT(11)
+#define PLLM_BASE_DIVNM_MASK		0xffff
+
 static bool tegra124_clk_lp0_resume(void)
 {
 	u32 emc_src = readl_relaxed(clk_base + CLK_SOURCE_EMC);
 	u32 pllm_base = readl_relaxed(clk_base + PLLM_BASE);
-	bool emc_ok = emc_src == tegra124_lp0_emc_src &&
-		      (pllm_base & ~BIT(31)) == (tegra124_lp0_pllm_base & ~BIT(31));
+	u32 override = readl_relaxed(pmc_base + PMC_PLLP_WB0_OVERRIDE_LP0);
+	u32 pmc_divnm = readl_relaxed(pmc_base + PMC_PLLM_WB0_OVERRIDE) & PLLM_BASE_DIVNM_MASK;
+	bool pllm_ok;
+	bool emc_ok;
 
-	pr_info("LP0: EMC source %#x -> %#x, PLLM %#x -> %#x%s\n",
-		tegra124_lp0_emc_src, emc_src, tegra124_lp0_pllm_base, pllm_base,
-		emc_ok ? "" : " (changed)");
+	/*
+	 * With the PMC override on (PLLP_WB0_OVERRIDE bit 11, as the bootloader and 0111 leave it), the
+	 * boot ROM brings PLLM back through PMC_PLLM_WB0_OVERRIDE and the CAR PLLM_BASE keeps its reset
+	 * value (read as 0x0c000801 after LP0): PLLM runs at the override's DIVN/DIVM, which the clock
+	 * framework also reads for pll_m in that mode. Compare that, and put the saved CAR value back
+	 * so PLLM_BASE and the override agree again.
+	 */
+	if (override & PMC_PLLM_OVERRIDE_ENABLE) {
+		pllm_ok = pmc_divnm == (tegra124_lp0_pllm_base & PLLM_BASE_DIVNM_MASK);
+		if (pllm_ok && pllm_base != tegra124_lp0_pllm_base)
+			writel_relaxed(tegra124_lp0_pllm_base & ~BIT(27), clk_base + PLLM_BASE);
+	} else {
+		pllm_ok = (pllm_base & ~BIT(31)) == (tegra124_lp0_pllm_base & ~BIT(31));
+	}
+	emc_ok = emc_src == tegra124_lp0_emc_src && pllm_ok;
+
+	pr_info("LP0: EMC source %#x -> %#x, PLLM %#x -> %#x, PMC override %#x divnm %#x%s\n",
+		tegra124_lp0_emc_src, emc_src, tegra124_lp0_pllm_base, pllm_base, override,
+		pmc_divnm, emc_ok ? "" : " (changed)");
 
 	writel_relaxed(tegra124_lp0_spare_reg, clk_base + TEGRA124_SPARE_REG0);
 	writel_relaxed(tegra124_lp0_misc_clk_enb, clk_base + TEGRA124_MISC_CLK_ENB);
