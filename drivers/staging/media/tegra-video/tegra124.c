@@ -761,7 +761,7 @@ MODULE_PARM_DESC(isp_ae_min_fps,
 static uint isp_ae_max_again = 8;
 module_param(isp_ae_max_again, uint, 0644);
 MODULE_PARM_DESC(isp_ae_max_again,
-		 "Tegra124 ISP: AE analogue gain limit, in the sensor control's units (default 8)");
+		 "Tegra124 ISP: AE analogue gain limit, x (default 8)");
 
 static bool isp_3a_log;
 module_param(isp_3a_log, bool, 0644);
@@ -800,14 +800,43 @@ static s32 tegra124_3a_get(struct v4l2_ctrl *c, s32 def)
 	return c ? v4l2_ctrl_g_ctrl(c) : def;
 }
 
+/*
+ * Analogue gain of a sensor control value, Q8 (256 = 1x). OV5693: whole
+ * steps (the driver writes the value as the integer part of 0x350a/b).
+ * IMX179 (SMIA/CCS model, analogue_gain_m0 = 0, c0 = 256, m1 = -1,
+ * c1 = 256 as in NVIDIA's GPL imx179.c): gain = 256 / (256 - code).
+ */
+static bool tegra124_3a_smia(struct v4l2_subdev *src)
+{
+	return strstr(src->name, "imx179");
+}
+
+static u32 tegra124_3a_again_q8(struct v4l2_subdev *src, s32 code, s32 unit)
+{
+	if (tegra124_3a_smia(src))
+		return 65536 / (256 - clamp(code, 0, 255));
+
+	return (u32)max(code, 1) * 256 / max(unit, 1);
+}
+
+/* the largest control value whose gain is at most g (Q8) */
+static s32 tegra124_3a_again_code(struct v4l2_subdev *src, u32 g, s32 unit)
+{
+	if (tegra124_3a_smia(src))
+		return 256 - DIV_ROUND_UP(65536, max_t(u32, g, 256));
+
+	return max_t(s32, g * unit / 256, unit);
+}
+
 /* new exposure = old x ratio (Q10); returns true if anything was changed */
 static bool tegra124_3a_expose(struct tegra_vi_channel *chan,
 			       struct tegra124_3a *a, u32 ratio)
 {
 	struct v4l2_subdev *src = tegra_channel_get_remote_source_subdev(chan);
 	struct v4l2_ctrl *c_exp, *c_ag, *c_dg, *c_vb, *c_hb, *c_pr;
-	s32 exp, ag, dg, vb, ag_unit, dg_unit, ag_max, dg_max, height, margin;
+	s32 exp, ag, dg, vb, ag_unit, dg_unit, ag_min, ag_hi, dg_max, height, margin;
 	s32 new_exp, new_ag, new_dg, new_vb, vb_max;
+	u32 ga, gmax;
 	u64 e, need;
 
 	if (!src || !src->ctrl_handler)
@@ -827,13 +856,18 @@ static bool tegra124_3a_expose(struct tegra_vi_channel *chan,
 	if (a->vblank_floor < 0)
 		a->vblank_floor = vb;
 
-	/* gain units: the analogue minimum and the digital default are 1x */
+	/* analogue: the control minimum is 1x; digital: the default is 1x */
 	ag_unit = c_ag ? max_t(s32, c_ag->minimum, 1) : 1;
-	ag = tegra124_3a_get(c_ag, ag_unit);
-	ag_max = c_ag ? clamp_t(s32, isp_ae_max_again, ag_unit, c_ag->maximum) : 1;
+	ag_min = c_ag ? c_ag->minimum : 0;
+	ag = tegra124_3a_get(c_ag, ag_min);
 	dg_unit = c_dg ? max_t(s32, c_dg->default_value, 1) : 1;
 	dg = tegra124_3a_get(c_dg, dg_unit);
 	dg_max = c_dg ? min_t(s32, c_dg->maximum, 4 * dg_unit) : dg_unit;
+	/* isp_ae_max_again is a gain (x), the same for every sensor */
+	gmax = max_t(u32, isp_ae_max_again, 1) * 256;
+	ag_hi = c_ag ? clamp_t(s32, tegra124_3a_again_code(src, gmax, ag_unit),
+			       ag_min, c_ag->maximum) : ag_min;
+	ga = c_ag ? tegra124_3a_again_q8(src, ag, ag_unit) : 256;
 
 	/* exposure maximum = height + VBLANK - margin (sensor driver) */
 	height = chan->format.height;
@@ -850,8 +884,8 @@ static bool tegra124_3a_expose(struct tegra_vi_channel *chan,
 				 c_vb->maximum);
 	}
 
-	/* total exposure in lines x 1x gains, Q10 */
-	e = div_u64((u64)exp * ag * dg * 1024, (u32)(ag_unit * dg_unit));
+	/* total exposure in lines at 1x gains, Q10 */
+	e = div64_u64((u64)exp * ga * dg * 4, (u64)dg_unit);
 	e = div_u64(e * ratio, 1024);
 	need = max_t(u64, div_u64(e, 1024), 1);
 
@@ -860,14 +894,22 @@ static bool tegra124_3a_expose(struct tegra_vi_channel *chan,
 			 vb_max);
 	new_exp = clamp_t(s64, need, c_exp->minimum, height + new_vb - margin);
 
-	/* the rest by gain: analogue in whole steps, digital for the remainder */
-	new_ag = clamp_t(s64, div64_u64(e * ag_unit, (u64)new_exp * 1024),
-			 ag_unit, ag_max);
-	new_dg = clamp_t(s64, div64_u64(e * ag_unit * dg_unit,
-					(u64)new_exp * new_ag * 1024),
-			 dg_unit / 2, dg_max);
-	if (!c_dg)
-		new_dg = dg;
+	/* the rest by gain: analogue as far as it goes, digital for the remainder */
+	new_ag = ag_min;
+	ga = 256;
+	if (c_ag) {
+		u32 g = clamp_t(u64, div64_u64(e * 256, (u64)new_exp * 1024),
+				256, gmax);
+
+		new_ag = clamp_t(s32, tegra124_3a_again_code(src, g, ag_unit),
+				 ag_min, ag_hi);
+		ga = tegra124_3a_again_q8(src, new_ag, ag_unit);
+	}
+	new_dg = dg;
+	if (c_dg)
+		new_dg = clamp_t(s64, div64_u64(e * 256 * dg_unit,
+						(u64)new_exp * ga * 1024),
+				 dg_unit / 2, dg_max);
 
 	if (new_exp == exp && new_ag == ag && new_dg == dg && new_vb == vb)
 		return false;
@@ -884,8 +926,8 @@ static bool tegra124_3a_expose(struct tegra_vi_channel *chan,
 
 	if (isp_3a_log)
 		dev_info(&chan->video.dev,
-			 "AE x%u/1024: exposure %d -> %d, again %d -> %d, dgain %d -> %d, vblank %d -> %d\n",
-			 ratio, exp, new_exp, ag, new_ag, dg, new_dg, vb, new_vb);
+			 "AE x%u/1024: exposure %d -> %d, again %d -> %d (%u/256), dgain %d -> %d, vblank %d -> %d\n",
+			 ratio, exp, new_exp, ag, new_ag, ga, dg, new_dg, vb, new_vb);
 
 	return true;
 }
@@ -1604,6 +1646,9 @@ static const struct tegra_video_format tegra124_video_formats[] = {
 /* through the ISP: Bayer RAW10 on the wire, YUV 4:2:0 in memory */
 static const struct tegra_video_format tegra124_isp_video_formats[] = {
 	TEGRA124_VIDEO_FMT(RAW10, 10, SBGGR10_1X10, 1, T_R16_I, YUV420),
+	TEGRA124_VIDEO_FMT(RAW10, 10, SRGGB10_1X10, 1, T_R16_I, YUV420),
+	TEGRA124_VIDEO_FMT(RAW10, 10, SGRBG10_1X10, 1, T_R16_I, YUV420),
+	TEGRA124_VIDEO_FMT(RAW10, 10, SGBRG10_1X10, 1, T_R16_I, YUV420),
 };
 
 static const struct tegra_vi_soc tegra124_vi_isp_soc;
