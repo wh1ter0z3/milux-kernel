@@ -3687,7 +3687,22 @@ static int tegra_pmc_resume(struct device *dev)
 	return 0;
 }
 
-static SIMPLE_DEV_PM_OPS(tegra_pmc_pm_ops, tegra_pmc_suspend, tegra_pmc_resume);
+static bool tegra_pmc_lp0_dpd_pending;
+static void tegra_pmc_lp0_release_dpd(void);
+
+static int tegra_pmc_resume_early(struct device *dev)
+{
+	if (tegra_pmc_lp0_dpd_pending) {
+		tegra_pmc_lp0_dpd_pending = false;
+		tegra_pmc_lp0_release_dpd();
+	}
+	return 0;
+}
+
+static const struct dev_pm_ops tegra_pmc_pm_ops = {
+	SET_SYSTEM_SLEEP_PM_OPS(tegra_pmc_suspend, tegra_pmc_resume)
+	SET_LATE_SYSTEM_SLEEP_PM_OPS(NULL, tegra_pmc_resume_early)
+};
 
 #endif
 
@@ -5797,6 +5812,38 @@ void tegra_pmc_lp0_prepare(u32 resume)
  * After the CPU_SUSPEND call came back, either from LP0 (@entered) or because the secure monitor
  * refused it. Undoes tegra_pmc_lp0_prepare().
  */
+/*
+ * After all noirq resume callbacks (pinctrl's tegra_pinctrl_lp0_resume() and the GPIO driver's noirq
+ * resume have put the pinmux, pad control and GPIO registers back): IO power and power detect back as
+ * the bootloader left them, then the pads out of deep power down, then the DPD sample cleared and
+ * SEL_DPD_TIM restored (TRM 8.8.2 steps 6-9, 8.10.2, 9.2.9 DPD_SAMPLE, 9.2.111 IO_DPD_REQ).
+ */
+static void tegra_pmc_lp0_release_dpd(void)
+{
+	struct tegra_pmc *pmc = early_pmc;
+
+	/* IO power and power detect back as the bootloader left them, before the pads leave DPD */
+	if (!(tegra_pm_lp0_pmc & LP0_PMC_R165)) {
+		tegra_pmc_writel(pmc, tegra_pmc_lp0_saved[10], PMC_PWR_DET_VAL_LP0);
+		tegra_pmc_writel(pmc, tegra_pmc_lp0_saved[8], PMC_PWR_DET_LP0);
+		tegra_pmc_writel(pmc, tegra_pmc_lp0_saved[9], PMC_PWR_DET_LATCH_LP0);
+		tegra_pmc_writel(pmc, tegra_pmc_lp0_saved[7], PMC_NO_IOPOWER_LP0);
+		tegra_pmc_readl(pmc, PMC_NO_IOPOWER_LP0);
+	}
+
+	/* pads out of deep power down */
+	if (!(tegra_pm_lp0_pmc & LP0_PMC_NO_DPD)) {
+		tegra_pmc_writel(pmc, 0x400fdfff, PMC_IO_DPD_REQ_LP0);
+		tegra_pmc_readl(pmc, PMC_IO_DPD_REQ_LP0);
+		udelay(700);
+		tegra_pmc_writel(pmc, 0x40001fff, PMC_IO_DPD2_REQ_LP0);
+		tegra_pmc_readl(pmc, PMC_IO_DPD2_REQ_LP0);
+		udelay(700);
+		tegra_pmc_writel(pmc, DPD_SAMPLE_DISABLE, DPD_SAMPLE);
+		tegra_pmc_writel(pmc, tegra_pmc_lp0_saved[6], SEL_DPD_TIM);
+	}
+}
+
 void tegra_pmc_lp0_finish(bool entered)
 {
 	struct tegra_pmc *pmc = early_pmc;
@@ -5827,26 +5874,12 @@ void tegra_pmc_lp0_finish(bool entered)
 	value |= tegra_pmc_lp0_saved[11] & LP0_STOCK_SCRATCH0;
 	tegra_pmc_32k_writel(value, pmc->soc->regs->scratch0);
 
-	/* IO power and power detect back as the bootloader left them, before the pads leave DPD */
-	if (!(tegra_pm_lp0_pmc & LP0_PMC_R165)) {
-		tegra_pmc_writel(pmc, tegra_pmc_lp0_saved[10], PMC_PWR_DET_VAL_LP0);
-		tegra_pmc_writel(pmc, tegra_pmc_lp0_saved[8], PMC_PWR_DET_LP0);
-		tegra_pmc_writel(pmc, tegra_pmc_lp0_saved[9], PMC_PWR_DET_LATCH_LP0);
-		tegra_pmc_writel(pmc, tegra_pmc_lp0_saved[7], PMC_NO_IOPOWER_LP0);
-		tegra_pmc_readl(pmc, PMC_NO_IOPOWER_LP0);
-	}
-
-	/* pads out of deep power down */
-	if (!(tegra_pm_lp0_pmc & LP0_PMC_NO_DPD)) {
-		tegra_pmc_writel(pmc, 0x400fdfff, PMC_IO_DPD_REQ_LP0);
-		tegra_pmc_readl(pmc, PMC_IO_DPD_REQ_LP0);
-		udelay(700);
-		tegra_pmc_writel(pmc, 0x40001fff, PMC_IO_DPD2_REQ_LP0);
-		tegra_pmc_readl(pmc, PMC_IO_DPD2_REQ_LP0);
-		udelay(700);
-		tegra_pmc_writel(pmc, DPD_SAMPLE_DISABLE, DPD_SAMPLE);
-		tegra_pmc_writel(pmc, tegra_pmc_lp0_saved[6], SEL_DPD_TIM);
-	}
+	/*
+	 * The pads stay in deep power down until tegra_pmc_resume_early(): TRM 8.8.2 (Deep Sleep Exit,
+	 * steps 6-9) and 8.10.2 want the pinmux (and GPIO) registers restored before IO_DPD_REQ is
+	 * deasserted, so the pads keep driving their sampled LP0 state until then.
+	 */
+	tegra_pmc_lp0_dpd_pending = true;
 
 	tegra_pmc_writel(pmc, 0, PMC_WAKE_MASK);
 	tegra_pmc_writel(pmc, 0, PMC_WAKE2_MASK);
