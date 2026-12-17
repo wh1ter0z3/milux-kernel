@@ -30,6 +30,7 @@
 #include <linux/platform_device.h>
 #include <linux/reset.h>
 #include <linux/thermal.h>
+#include <soc/tegra/pmc.h>
 
 #include <dt-bindings/thermal/tegra114-soctherm.h>
 #include <dt-bindings/thermal/tegra124-soctherm.h>
@@ -2233,9 +2234,24 @@ static void tegra_soctherm_remove(struct platform_device *pdev)
 	debugfs_remove_recursive(tegra->debugfs_dir);
 }
 
+/*
+ * soctherm.lp0_throttle_off (runtime, default on): TRM 37.3.3 asks for the HW throttling to be off
+ * before LP0 entry (the block loses power); soctherm_resume() -> soctherm_init() re-programs the
+ * sensors, the thermtrip/throttrip thresholds and the throttle configuration (THROT_GLOBAL_CFG) on
+ * exit, and the boot ROM sets THERMTRIP_CTL.
+ */
+static bool lp0_throttle_off = true;
+module_param(lp0_throttle_off, bool, 0644);
+MODULE_PARM_DESC(lp0_throttle_off, "Disable SOC_THERM HW throttling before Tegra124 LP0 (TRM 37.3.3)");
+
 static int __maybe_unused soctherm_suspend(struct device *dev)
 {
 	struct platform_device *pdev = to_platform_device(dev);
+	struct tegra_soctherm *ts = platform_get_drvdata(pdev);
+
+	if (lp0_throttle_off && tegra_pmc_lp0_armed())
+		writel(readl(ts->regs + THROT_GLOBAL_CFG) & ~THROT_GLOBAL_ENB_MASK,
+		       ts->regs + THROT_GLOBAL_CFG);
 
 	soctherm_clk_enable(pdev, false);
 
