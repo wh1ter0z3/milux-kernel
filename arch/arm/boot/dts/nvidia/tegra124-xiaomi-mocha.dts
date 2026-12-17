@@ -31,6 +31,13 @@
 
 		serial0 = &uartd; /* Console */
 		serial1 = &uartc; /* Bluetooth */
+
+		/* Keep the bus numbers userspace uses (i2c-1 charger, i2c-3 PMIC) */
+		i2c0 = &gen1_i2c;
+		i2c1 = &gen2_i2c;
+		i2c2 = "/i2c@7000c700";
+		i2c3 = "/i2c@7000d000";
+		i2c4 = &cam_i2c;
 	};
 
 	chosen {
@@ -138,6 +145,146 @@
 				 <&mc TEGRA124_MC_RESET_MSENC>;
 			reset-names = "mpe", "mc";
 			status = "okay";
+		};
+
+		/*
+		 * ISP test DT: ISP-B, the ISP the stock kernel uses for the front camera (VI channel 1).
+		 * In the VENC partition with the VI; its source clock "isp" is set up on the vi node.
+		 */
+		ispb: isp@54680000 {
+			power-domains = <&pd_venc>;
+			interconnects = <&mc TEGRA124_MC_ISPWAB &emc>;
+			interconnect-names = "write";
+			status = "okay";
+		};
+
+		/*
+		 * Camera capture (test DT only): VI2 with the CSI block at VI + 0x838. The front OV5693 is
+		 * one lane on CSI-E, which feeds pixel parser B and VI channel 1. VI and CSI sit in the
+		 * VENC power partition. Clocks and the CSI-E MIPI pad calibration as the vendor kernel
+		 * (and Pisces-Moze's bring-up) use them: VI 204 MHz (driver), CIL A/B, C/D, E at 102 MHz
+		 * from PLL_P.
+		 */
+		vi@54080000 {
+			reg = <0x0 0x54080000 0x0 0x800>;
+			power-domains = <&pd_venc>;
+			/*
+			 * The VI and ISP clocks default to PLL_M, which follows (and stops with) the
+			 * EMC. The ISP source is set here too: the VENC power domain enables it.
+			 */
+			assigned-clocks = <&tegra_car TEGRA124_CLK_VI>, <&tegra_car TEGRA124_CLK_ISP>;
+			assigned-clock-parents = <&tegra_car TEGRA124_CLK_PLL_P>,
+						 <&tegra_car TEGRA124_CLK_PLL_P>;
+			assigned-clock-rates = <204000000>, <204000000>;
+			/* ISP test: capture through ISP-B (tegra_video.isp=1) */
+			nvidia,isp = <&ispb>;
+			status = "okay";
+
+			#address-cells = <1>;
+			#size-cells = <1>;
+			ranges = <0x0 0x0 0x54080000 0x2000>;
+
+			csi@838 {
+				compatible = "nvidia,tegra124-csi";
+				reg = <0x838 0x400>;
+				clocks = <&tegra_car TEGRA124_CLK_CSI>,
+					 <&tegra_car TEGRA124_CLK_CILAB>,
+					 <&tegra_car TEGRA124_CLK_CILE>,
+					 <&tegra_car TEGRA124_CLK_CILCD>;
+				clock-names = "csi", "cilab", "cile", "cilcd";
+				assigned-clocks = <&tegra_car TEGRA124_CLK_CILAB>,
+						  <&tegra_car TEGRA124_CLK_CILCD>,
+						  <&tegra_car TEGRA124_CLK_CILE>;
+				assigned-clock-parents = <&tegra_car TEGRA124_CLK_PLL_P>,
+							 <&tegra_car TEGRA124_CLK_PLL_P>,
+							 <&tegra_car TEGRA124_CLK_PLL_P>;
+				assigned-clock-rates = <102000000>, <102000000>, <102000000>;
+				power-domains = <&pd_venc>;
+				/* shared with DSI: the CSI only takes a reference */
+				avdd-dsi-csi-supply = <&avdd_dsi_csi>;
+
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				/* CSI-A, four lanes (CIL A + B): rear IMX179 */
+				channel@0 {
+					reg = <0>;
+					nvidia,mipi-calibrate = <&mipi 0x03>; /* CSIA + CSIB pads */
+
+					ports {
+						#address-cells = <1>;
+						#size-cells = <0>;
+
+						port@0 {
+							reg = <0>;
+
+							csi_a_in: endpoint {
+								data-lanes = <1 2 3 4>;
+								remote-endpoint = <&rear_camera_out>;
+							};
+						};
+
+						port@1 {
+							reg = <1>;
+
+							csi_a_out: endpoint {
+								remote-endpoint = <&vi_in0>;
+							};
+						};
+					};
+				};
+
+				/* CSI-E */
+				channel@2 {
+					reg = <2>;
+					nvidia,mipi-calibrate = <&mipi 0x10>; /* CSIE pad */
+
+					ports {
+						#address-cells = <1>;
+						#size-cells = <0>;
+
+						port@0 {
+							reg = <0>;
+
+							csi_e_in: endpoint {
+								data-lanes = <1>;
+								remote-endpoint = <&front_camera_out>;
+							};
+						};
+
+						port@1 {
+							reg = <1>;
+
+							csi_e_out: endpoint {
+								remote-endpoint = <&vi_in1>;
+							};
+						};
+					};
+				};
+			};
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				/* VI channel 0 = pixel parser A */
+				port@0 {
+					reg = <0>;
+
+					vi_in0: endpoint {
+						remote-endpoint = <&csi_a_out>;
+					};
+				};
+
+				/* VI channel 1 = pixel parser B */
+				port@1 {
+					reg = <1>;
+
+					vi_in1: endpoint {
+						remote-endpoint = <&csi_e_out>;
+					};
+				};
+			};
 		};
 	};
 
@@ -1331,6 +1478,84 @@
 		};
 	};
 
+	/* Camera bus: only the two sensors and the rear lens actuator */
+	cam_i2c: i2c@7000c500 {
+		status = "okay";
+		clock-frequency = <400000>;
+
+		/* Front camera, one lane on CSI-E (wiring from Pisces-Moze and Artem Bambalov) */
+		front_camera: camera@36 {
+			compatible = "ovti,ov5693";
+			reg = <0x36>;
+
+			clocks = <&tegra_car TEGRA124_CLK_VIM2_CLK>;
+			clock-names = "xvclk";
+			assigned-clocks = <&tegra_car TEGRA124_CLK_VI_SENSOR2>;
+			assigned-clock-parents = <&tegra_car TEGRA124_CLK_PLL_P>;
+			assigned-clock-rates = <24000000>;
+
+			avdd-supply = <&avdd_2v7_cam>;
+			dovdd-supply = <&iovdd_1v8_cam>;
+			dvdd-supply = <&dvdd_1v2_cam>;
+
+			reset-gpios = <&gpio TEGRA_GPIO(CC, 1) GPIO_ACTIVE_LOW>;
+			powerdown-gpios = <&gpio TEGRA_GPIO(BB, 6) GPIO_ACTIVE_LOW>;
+
+			orientation = <0>;	/* front */
+
+			port {
+				front_camera_out: endpoint {
+					data-lanes = <1>;
+					link-frequencies = /bits/ 64 <416000000>;
+					remote-endpoint = <&csi_e_in>;
+				};
+			};
+		};
+
+		/*
+		 * Rear camera: IMX179, four lanes on CSI-A, MCLK on cam_mclk (vi_sensor gated by
+		 * csus). vi_sensor defaults to PLL_M, which stops with the EMC: run it from PLL_P.
+		 * No powerdown line: PBB5 (CAM1_PWDN in the vendor tables) is the sensor hub rail.
+		 */
+		rear_camera: camera@10 {
+			compatible = "sony,imx179";
+			reg = <0x10>;
+
+			clocks = <&tegra_car TEGRA124_CLK_CSUS>;
+			assigned-clocks = <&tegra_car TEGRA124_CLK_VI_SENSOR>;
+			assigned-clock-parents = <&tegra_car TEGRA124_CLK_PLL_P>;
+			assigned-clock-rates = <24000000>;
+
+			avdd-supply = <&avdd_2v7_cam>;
+			iovdd-supply = <&iovdd_1v8_cam>;
+			dvdd-supply = <&dvdd_1v2_cam>;
+
+			reset-gpios = <&gpio TEGRA_GPIO(BB, 3) GPIO_ACTIVE_LOW>;
+
+			orientation = <1>;	/* rear */
+			lens-focus = <&rear_lens>;
+
+			port {
+				rear_camera_out: endpoint {
+					data-lanes = <1 2 3 4>;
+					link-frequencies = /bits/ 64 <324000000>;
+					remote-endpoint = <&csi_a_in>;
+				};
+			};
+		};
+
+		/* Rear focus motor: AD5823 on LDO7, enable (XSHUTDOWN) = CAM_AF_PWDN (PBB7) */
+		rear_lens: lens@c {
+			compatible = "adi,ad5823";
+			reg = <0x0c>;
+
+			VANA-supply = <&avdd_2v7_vcm>;
+			/* the camera bus pull-ups are on the camera I/O rail */
+			vio-supply = <&iovdd_1v8_cam>;
+			enable-gpios = <&gpio TEGRA_GPIO(BB, 7) GPIO_ACTIVE_HIGH>;
+		};
+	};
+
 	i2c@7000c700 {
 		status = "okay";
 		clock-frequency = <400000>;
@@ -1660,6 +1885,18 @@
 		 */
 		nvidia,invert-interrupt;
 		core-supply = <&vdd_core>;
+
+		/* camera test DT: only VENC (VI + CSI) is handed to genpd */
+		powergates {
+			/* VENC: VI, ISP-A, ISP-B, as the vendor partition table lists them */
+			pd_venc: venc {
+				clocks = <&tegra_car TEGRA124_CLK_VI>, <&tegra_car TEGRA124_CLK_ISP>,
+					 <&tegra_car TEGRA124_CLK_ISPB>;
+				resets = <&tegra_car 20>, <&tegra_car TEGRA124_CLK_ISP>,
+					 <&tegra_car TEGRA124_CLK_ISPB>;
+				#power-domain-cells = <0>;
+			};
+		};
 
 		/* Clear DEV_ON bit in DEV_CTRL register of TPS65913 PMIC */
 		i2c-thermtrip {
