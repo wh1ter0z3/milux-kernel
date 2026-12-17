@@ -194,16 +194,15 @@ MODULE_PARM_DESC(isp_shot_full,
 /*
  * Method 0x054 (next to the 0x053 enable): the stock opening and warm-up
  * streams carry 0 there; its working and steady-state configurations carry
- * 0 or a per-mode constant, not an address. The default 1 (a work buffer in
- * the working configuration) is what our first ISP captures ran with; it is
- * not confirmed by the stock trace. 0 = keep the recorded value
- * everywhere, 1 = buffer in the working configuration only, 2 = everywhere.
+ * 0 or a per-mode constant, not an address. Default 0 = keep the recorded
+ * value (what the stock sends up to its first working frame); 1 = a work
+ * buffer in the working configuration (our first captures), 2 = everywhere.
  */
-static uint isp_work = 1;
+static uint isp_work;
 #define ISP_WORK_STOCK		0x02016b4c	/* 0x054 in the stock steady-state stream */
 module_param(isp_work, uint, 0644);
 MODULE_PARM_DESC(isp_work,
-		 "Tegra124 ISP: method 0x054: 0 as recorded, 1 work buffer in the working configuration (default), 2 work buffer always, 3 stock value 0x02016b4c in working configuration and cal round");
+		 "Tegra124 ISP: method 0x054: 0 as recorded (default; MIUI trace: 0 from the opening through the first working configuration), 1 work buffer in the working configuration, 2 work buffer always, 3 steady-state value 0x02016b4c");
 
 static bool isp_cg = true;
 module_param(isp_cg, bool, 0644);
@@ -292,9 +291,9 @@ static uint isp_ispintf = 3;
 module_param(isp_ispintf, uint, 0644);
 MODULE_PARM_DESC(isp_ispintf, "Tegra124 ISP: VI_CSI_n ISPINTF_CONFIG value written by method (stock 3)");
 
-static int isp_pio_fc = 0x20;
+static int isp_pio_fc = -1;
 module_param(isp_pio_fc, int, 0644);
-MODULE_PARM_DESC(isp_pio_fc, "Tegra124 ISP: value of the direct write to 0x0fc at session start (stock 0x20, <0 = none)");
+MODULE_PARM_DESC(isp_pio_fc, "Tegra124 ISP: direct write to 0x0fc at session start (default <0 = none; the MIUI trace shows one direct write at open whose offset/value it does not record)");
 
 static uint isp_wb_r, isp_wb_b;
 module_param(isp_wb_r, uint, 0644);
