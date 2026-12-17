@@ -43,6 +43,12 @@ static void nouveau_platform_remove(struct platform_device *pdev)
 {
 	struct nouveau_drm *drm = platform_get_drvdata(pdev);
 
+	/*
+	 * The gk20a devfreq device is devm-managed on this platform device and outlives the nvkm
+	 * teardown below: stop its monitor first, or its next poll reads a freed GPU (panic on
+	 * "modprobe -r nouveau" in devfreq_simple_ondemand_func -> gk20a_devfreq_get_dev_status).
+	 */
+	gk20a_devfreq_suspend(&pdev->dev);
 	nouveau_drm_device_remove(drm);
 }
 
@@ -63,10 +69,17 @@ static bool nouveau_platform_rail_gated(struct device *dev)
  * clamp and stop it, and switch vdd_gpu off for the transition even though the DT keeps it
  * always-on (nouveau hangs if the rail drops while it runs); resume powers it up and restores.
  */
-static bool nouveau_tegra_lp0_railgate = true;
+static bool nouveau_tegra_lp0_railgate;
 module_param_named(tegra_lp0_railgate, nouveau_tegra_lp0_railgate, bool, 0644);
-MODULE_PARM_DESC(tegra_lp0_railgate, "Tegra GPU: rail-gate and clamp across LP0 (default on)");
+MODULE_PARM_DESC(tegra_lp0_railgate, "Tegra GPU: rail-gate and clamp across LP0 (default off; hangs LP1 on the Mi Pad)");
 static bool nouveau_platform_lp0_gated;
+/*
+ * Without rail gating the GPU stays powered through LP0, but its clock and reset in the core-domain
+ * CAR are lost and come back reset: the GPU loses its state (GPCPLL included), and nouveau's next
+ * pstate change times out sliding a GPCPLL it believes is running, then hangs the bus. Save the GPU
+ * state as for a system suspend and re-initialise it on resume, as on a PCI GPU after D3cold.
+ */
+static bool nouveau_platform_lp0_saved;
 
 static int __maybe_unused nouveau_platform_suspend(struct device *dev)
 {
@@ -76,8 +89,20 @@ static int __maybe_unused nouveau_platform_suspend(struct device *dev)
 	if (nouveau_platform_rail_gated(dev))
 		return 0;
 	ret = gk20a_devfreq_suspend(dev);
-	if (ret || !drm || !nouveau_tegra_lp0_railgate || !tegra_pmc_lp0_armed())
+	if (ret || !drm || !tegra_pmc_lp0_armed())
 		return ret;
+
+	if (!nouveau_tegra_lp0_railgate) {
+		ret = nouveau_platform_lp0_suspend(drm);
+		if (ret) {
+			dev_warn(dev, "LP0: GPU state save failed: %d\n", ret);
+			gk20a_devfreq_resume(dev);
+			return ret;
+		}
+		nouveau_platform_lp0_saved = true;
+		dev_info(dev, "LP0: GPU state saved\n");
+		return 0;
+	}
 
 	ret = nouveau_platform_railgate_suspend(drm);
 	if (ret) {
@@ -95,7 +120,14 @@ static int __maybe_unused nouveau_platform_resume(struct device *dev)
 {
 	struct nouveau_drm *drm = dev_get_drvdata(dev);
 
-	if (nouveau_platform_lp0_gated) {
+	if (nouveau_platform_lp0_saved) {
+		int ret;
+
+		nouveau_platform_lp0_saved = false;
+		ret = nouveau_platform_lp0_resume(drm);
+		if (ret)
+			dev_err(dev, "LP0: GPU re-init failed: %d\n", ret);
+	} else if (nouveau_platform_lp0_gated) {
 		int ret;
 
 		nouveau_platform_lp0_gated = false;

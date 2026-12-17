@@ -1251,6 +1251,19 @@ nouveau_pmops_runtime_resume(struct device *dev)
 	return ret;
 }
 
+/* Tegra LP0 without rail gating: full save and re-init (system suspend semantics) */
+int
+nouveau_platform_lp0_suspend(struct nouveau_drm *drm)
+{
+	return nouveau_do_suspend(drm, false);
+}
+
+int
+nouveau_platform_lp0_resume(struct nouveau_drm *drm)
+{
+	return nouveau_do_resume(drm, false);
+}
+
 /* Tegra rail gating (nouveau_platform.c runtime PM ops) */
 int
 nouveau_platform_runtime_suspend(struct nouveau_drm *drm)
