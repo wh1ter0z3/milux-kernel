@@ -4,6 +4,7 @@
  */
 
 #include <linux/slab.h>
+#include <linux/moduleparam.h>
 #include <linux/io.h>
 #include <linux/delay.h>
 #include <linux/err.h>
@@ -2055,8 +2056,23 @@ static void clk_pllre_restore_context(struct clk_hw *hw)
 	clk_pll_restore_context_ops(hw, clk_pllre_set_rate, clk_pll_enable, clk_pll_disable);
 }
 
+/*
+ * clk_pll.pllu_lp0_reprogram (runtime, default on): after a Tegra124 LP0 the boot ROM has PLLU
+ * running under its SW override (TRM 19.7.6.2, USB LP0 exit) and the UTMIP PLL configuration
+ * (UTMIP_PLL_CFG1/2) is back at its reset values. The generic restore skips a PLL that reads enabled,
+ * which left both that way and the USB PHY on a misconfigured PLL. clk_pllu_tegra114_enable() copes
+ * with an already-running PLLU: it re-programs UTMIP_PLL_CFG1/2 and clears PLLU_BASE_OVERRIDE.
+ */
+static bool pllu_lp0_reprogram = true;
+module_param(pllu_lp0_reprogram, bool, 0644);
+MODULE_PARM_DESC(pllu_lp0_reprogram, "Re-program PLLU/UTMIP PLL in restore_context even if PLLU runs (LP0)");
+
 static void clk_pllu_tegra114_restore_context(struct clk_hw *hw)
 {
+	if (pllu_lp0_reprogram && clk_pll_is_enabled(hw) && __clk_get_enable_count(hw->clk)) {
+		clk_pllu_tegra114_enable(hw);
+		return;
+	}
 	clk_pll_restore_context_ops(hw, NULL, clk_pllu_tegra114_enable, clk_pll_disable);
 }
 
