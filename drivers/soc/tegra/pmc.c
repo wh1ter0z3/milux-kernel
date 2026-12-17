@@ -3689,6 +3689,12 @@ static int tegra_pmc_resume(struct device *dev)
 
 static bool tegra_pmc_lp0_dpd_pending;
 static void tegra_pmc_lp0_release_dpd(void);
+/*
+ * tegra_pm.lp0_dpd_late (runtime, default on): release the LP0 pad DPD in resume_early, after the
+ * pinmux/GPIO restore (TRM 8.8.2/8.10.2; the stock kernel's pads are still in DPD at the return of
+ * tegra_suspend_dram); off = right after the CPU returns, as before r175.
+ */
+static bool tegra_pm_lp0_dpd_late = true;
 
 static int tegra_pmc_resume_early(struct device *dev)
 {
@@ -5879,7 +5885,10 @@ void tegra_pmc_lp0_finish(bool entered)
 	 * steps 6-9) and 8.10.2 want the pinmux (and GPIO) registers restored before IO_DPD_REQ is
 	 * deasserted, so the pads keep driving their sampled LP0 state until then.
 	 */
-	tegra_pmc_lp0_dpd_pending = true;
+	if (tegra_pm_lp0_dpd_late)
+		tegra_pmc_lp0_dpd_pending = true;
+	else
+		tegra_pmc_lp0_release_dpd();
 
 	tegra_pmc_writel(pmc, 0, PMC_WAKE_MASK);
 	tegra_pmc_writel(pmc, 0, PMC_WAKE2_MASK);
@@ -5975,6 +5984,7 @@ early_initcall(tegra_pmc_early_init);
 module_param_named(lp0, tegra_pm_lp0, bool, 0644);
 module_param_named(lp0_wb, tegra_pm_lp0_wb, int, 0644);
 module_param_named(lp0_pmc, tegra_pm_lp0_pmc, uint, 0644);
+module_param_named(lp0_dpd_late, tegra_pm_lp0_dpd_late, bool, 0644);
 MODULE_PARM_DESC(lp0_pmc, "Mi Pad LP0 debug (PMC): bit0 no IO DPD, bit1 USB pads out of DPD, bit2 vendor core timers, bit3 ignored (was: no SYSCLK_OE), bit4 clear SCRATCH43, bit5 stock CPU timers");
 MODULE_PARM_DESC(lp0_wb, "LP0 warm boot code: 0 bootloader copy, 1 kernel copy, 2 mocha-wb0-debug.bin");
 MODULE_PARM_DESC(lp0, "Mi Pad: system suspend in LP0 (SoC off) instead of LP1 (experimental)");
