@@ -1252,15 +1252,40 @@ nouveau_pmops_runtime_resume(struct device *dev)
 }
 
 /* Tegra LP0 without rail gating: full save and re-init (system suspend semantics) */
+/*
+ * LP0 resets the GPU behind nouveau's back (its CAR clock and reset are in the core domain, which LP0
+ * powers off). Save the state, then put the GPU into a defined off state before LP0: held in reset,
+ * outputs clamped (PMC GPU_RG_CNTRL), clocks stopped; vdd_gpu stays up (always-on). On resume power
+ * it up in the order of nvkm_device_tegra_power_up() (rail, gpu/ref/pwr clocks, reset asserted,
+ * clamps removed, reset released) and re-initialise it.
+ */
 int
 nouveau_platform_lp0_suspend(struct nouveau_drm *drm)
 {
-	return nouveau_do_suspend(drm, false);
+	int ret;
+
+	ret = nouveau_do_suspend(drm, false);
+	if (ret)
+		return ret;
+
+	ret = nvkm_device_tegra_railgate(drm->nvkm, true);
+	if (ret) {
+		NV_ERROR(drm, "LP0: GPU power-down: %d\n", ret);
+		nouveau_do_resume(drm, false);
+	}
+	return ret;
 }
 
 int
 nouveau_platform_lp0_resume(struct nouveau_drm *drm)
 {
+	int ret;
+
+	ret = nvkm_device_tegra_railgate(drm->nvkm, false);
+	if (ret) {
+		NV_ERROR(drm, "LP0: GPU power-up: %d\n", ret);
+		return ret;
+	}
 	return nouveau_do_resume(drm, false);
 }
 

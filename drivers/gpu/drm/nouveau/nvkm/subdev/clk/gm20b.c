@@ -870,9 +870,12 @@ gm20b_clk_init(struct nvkm_clk *base)
 		return ret;
 	}
 
-	ret = gk20a_devfreq_init(base, &clk->devfreq);
-	if (ret)
-		return ret;
+	/* devfreq and its OPP table are registered once; an init after resume only redoes the HW */
+	if (!clk->devfreq) {
+		ret = gk20a_devfreq_init(base, &clk->devfreq);
+		if (ret)
+			return ret;
+	}
 
 	return 0;
 }

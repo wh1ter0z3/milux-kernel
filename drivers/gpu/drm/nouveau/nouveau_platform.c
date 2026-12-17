@@ -125,8 +125,11 @@ static int __maybe_unused nouveau_platform_resume(struct device *dev)
 
 		nouveau_platform_lp0_saved = false;
 		ret = nouveau_platform_lp0_resume(drm);
-		if (ret)
-			dev_err(dev, "LP0: GPU re-init failed: %d\n", ret);
+		if (ret) {
+			/* keep a GPU that did not come back idle: no devfreq polling, no pstate work */
+			dev_err(dev, "LP0: GPU re-init failed: %d, GPU left idle\n", ret);
+			return 0;
+		}
 	} else if (nouveau_platform_lp0_gated) {
 		int ret;
 
