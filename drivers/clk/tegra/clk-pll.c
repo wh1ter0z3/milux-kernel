@@ -1047,15 +1047,21 @@ static void tegra_clk_pll_restore_context(struct clk_hw *hw)
 	if (clk_pll_is_enabled(hw))
 		return;
 
+	/*
+	 * A PLL nobody uses is left off: its cached rate may not be programmable (pll_d2, pll_dp and
+	 * pll_c4 report 18.75 MHz after a Tegra124 LP0 on the Mi Pad, which clk_pll_set_rate() rejects
+	 * with a WARN); its users set it up when they enable it.
+	 */
+	if (!__clk_get_enable_count(hw->clk)) {
+		clk_pll_disable(hw);
+		return;
+	}
+
 	if (pll->params->set_defaults)
 		pll->params->set_defaults(pll);
 
 	clk_pll_set_rate(hw, rate, parent_rate);
-
-	if (!__clk_get_enable_count(hw->clk))
-		clk_pll_disable(hw);
-	else
-		clk_pll_enable(hw);
+	clk_pll_enable(hw);
 }
 
 const struct clk_ops tegra_clk_pll_ops = {
