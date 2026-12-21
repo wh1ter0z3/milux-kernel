@@ -2249,9 +2249,22 @@ static int __maybe_unused soctherm_suspend(struct device *dev)
 	struct platform_device *pdev = to_platform_device(dev);
 	struct tegra_soctherm *ts = platform_get_drvdata(pdev);
 
-	if (lp0_throttle_off && tegra_pmc_lp0_armed())
-		writel(readl(ts->regs + THROT_GLOBAL_CFG) & ~THROT_GLOBAL_ENB_MASK,
-		       ts->regs + THROT_GLOBAL_CFG);
+	if (lp0_throttle_off && tegra_pmc_lp0_armed()) {
+		if (ts->soc->use_ccroc) {
+			ccroc_writel(ts, ccroc_readl(ts, CCROC_GLOBAL_CFG) &
+				     ~THROT_GLOBAL_ENB_MASK, CCROC_GLOBAL_CFG);
+			ccroc_writel(ts, ccroc_readl(ts, CCROC_SUPER_CCLKG_DIVIDER) &
+				     ~CDIVG_USE_THERM_CONTROLS_MASK,
+				     CCROC_SUPER_CCLKG_DIVIDER);
+		} else {
+			writel(readl(ts->regs + THROT_GLOBAL_CFG) &
+			       ~THROT_GLOBAL_ENB_MASK,
+			       ts->regs + THROT_GLOBAL_CFG);
+			writel(readl(ts->clk_regs + CAR_SUPER_CCLKG_DIVIDER) &
+			       ~CDIVG_USE_THERM_CONTROLS_MASK,
+			       ts->clk_regs + CAR_SUPER_CCLKG_DIVIDER);
+		}
+	}
 
 	soctherm_clk_enable(pdev, false);
 
