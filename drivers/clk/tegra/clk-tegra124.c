@@ -1284,10 +1284,23 @@ static void tegra124_cpu_clock_resume(void)
  */
 static u32 tegra124_lp0_emc_src, tegra124_lp0_pllm_base;
 static u32 tegra124_lp0_spare_reg, tegra124_lp0_misc_clk_enb, tegra124_lp0_clk_mask_arm;
+static u32 tegra124_lp0_pllc_base, tegra124_lp0_pllc_misc, tegra124_lp0_pllc_misc2;
+static u32 tegra124_lp0_pllp_outa, tegra124_lp0_pllp_outb, tegra124_lp0_pllp_outc;
+static u32 tegra124_lp0_sclk_pol, tegra124_lp0_sys_rate, tegra124_lp0_disp1, tegra124_lp0_disp2;
 
 #define TEGRA124_SPARE_REG0	0x55c
 #define TEGRA124_MISC_CLK_ENB	0x48
 #define TEGRA124_CLK_MASK_ARM	0x44
+#define TEGRA124_PLLP_OUTA	0x0a4
+#define TEGRA124_PLLP_OUTB	0x0a8
+#define TEGRA124_PLLP_OUTC	0x67c
+#define TEGRA124_SCLK_POLICY	0x028
+#define TEGRA124_SYS_RATE	0x030
+#define TEGRA124_SRC_DISP1	0x138
+#define TEGRA124_SRC_DISP2	0x13c
+#define TEGRA124_PLLC_DIV_MASK	(GENMASK(23, 20) | GENMASK(15, 0))
+#define TEGRA124_PLLC_MISC_MASK	(BIT(26) | BIT(24))
+#define TEGRA124_PLLC_MISC2_MASK GENMASK(24, 9)
 
 static void tegra124_clk_lp0_suspend(void)
 {
@@ -1299,6 +1312,16 @@ static void tegra124_clk_lp0_suspend(void)
 	tegra124_lp0_clk_mask_arm = readl_relaxed(clk_base + TEGRA124_CLK_MASK_ARM);
 	tegra124_lp0_emc_src = readl_relaxed(clk_base + CLK_SOURCE_EMC);
 	tegra124_lp0_pllm_base = readl_relaxed(clk_base + PLLM_BASE);
+	tegra124_lp0_pllc_base = readl_relaxed(clk_base + PLLC_BASE);
+	tegra124_lp0_pllc_misc = readl_relaxed(clk_base + PLLC_MISC);
+	tegra124_lp0_pllc_misc2 = readl_relaxed(clk_base + PLLC_MISC2);
+	tegra124_lp0_pllp_outa = readl_relaxed(clk_base + TEGRA124_PLLP_OUTA);
+	tegra124_lp0_pllp_outb = readl_relaxed(clk_base + TEGRA124_PLLP_OUTB);
+	tegra124_lp0_pllp_outc = readl_relaxed(clk_base + TEGRA124_PLLP_OUTC);
+	tegra124_lp0_sclk_pol = readl_relaxed(clk_base + TEGRA124_SCLK_POLICY);
+	tegra124_lp0_sys_rate = readl_relaxed(clk_base + TEGRA124_SYS_RATE);
+	tegra124_lp0_disp1 = readl_relaxed(clk_base + TEGRA124_SRC_DISP1);
+	tegra124_lp0_disp2 = readl_relaxed(clk_base + TEGRA124_SRC_DISP2);
 }
 
 #define PMC_PLLP_WB0_OVERRIDE_LP0	0xf8
@@ -1338,10 +1361,34 @@ static bool tegra124_clk_lp0_resume(void)
 	writel_relaxed(tegra124_lp0_misc_clk_enb, clk_base + TEGRA124_MISC_CLK_ENB);
 	writel_relaxed(tegra124_lp0_clk_mask_arm, clk_base + TEGRA124_CLK_MASK_ARM);
 
+	/* Restore idle PLLC divider/ramp/IDDQ/lock settings before clk_restore_context() */
+	if (!((tegra124_lp0_pllc_base | readl_relaxed(clk_base + PLLC_BASE)) & BIT(30))) {
+		u32 v;
+
+		v = (readl_relaxed(clk_base + PLLC_MISC) & ~TEGRA124_PLLC_MISC_MASK) |
+		    (tegra124_lp0_pllc_misc & TEGRA124_PLLC_MISC_MASK);
+		writel_relaxed(v, clk_base + PLLC_MISC);
+		v = (readl_relaxed(clk_base + PLLC_MISC2) & ~TEGRA124_PLLC_MISC2_MASK) |
+		    (tegra124_lp0_pllc_misc2 & TEGRA124_PLLC_MISC2_MASK);
+		writel_relaxed(v, clk_base + PLLC_MISC2);
+		v = (readl_relaxed(clk_base + PLLC_BASE) & ~TEGRA124_PLLC_DIV_MASK) |
+		    (tegra124_lp0_pllc_base & TEGRA124_PLLC_DIV_MASK);
+		writel_relaxed(v, clk_base + PLLC_BASE);
+	}
+
 	/* clocks on before their sources and dividers change, then PLLs and rates, then resets */
 	tegra_clk_periph_resume_enables();
 	clk_restore_context();
 	tegra_clk_periph_resume();
+
+	pr_info("LP0: CAR check OUTA %#x->%#x OUTB %#x->%#x OUTC %#x->%#x SCLK %#x->%#x SYSR %#x->%#x DISP %#x->%#x/%#x->%#x\n",
+		tegra124_lp0_pllp_outa, readl_relaxed(clk_base + TEGRA124_PLLP_OUTA),
+		tegra124_lp0_pllp_outb, readl_relaxed(clk_base + TEGRA124_PLLP_OUTB),
+		tegra124_lp0_pllp_outc, readl_relaxed(clk_base + TEGRA124_PLLP_OUTC),
+		tegra124_lp0_sclk_pol, readl_relaxed(clk_base + TEGRA124_SCLK_POLICY),
+		tegra124_lp0_sys_rate, readl_relaxed(clk_base + TEGRA124_SYS_RATE),
+		tegra124_lp0_disp1, readl_relaxed(clk_base + TEGRA124_SRC_DISP1),
+		tegra124_lp0_disp2, readl_relaxed(clk_base + TEGRA124_SRC_DISP2));
 
 	return emc_ok;
 }
