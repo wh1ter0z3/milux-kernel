@@ -1470,6 +1470,25 @@ static int tegra124_emc_resume(struct device *dev)
 		return 0;
 
 	if (tegra_pmc_lp0_entered()) {
+		u32 cfg = readl(emc->regs + EMC_CFG);
+		u32 st = readl(emc->regs + EMC_STATUS);
+
+		if (cfg & EMC_CFG_DYN_SREF) {
+			unsigned int i;
+
+			writel(cfg & ~EMC_CFG_DYN_SREF, emc->regs + EMC_CFG);
+			writel(1, emc->regs + EMC_TIMING_CONTROL);
+			readl(emc->regs + EMC_STATUS);
+			udelay(5);
+			for (i = 0; i < EMC_STATUS_UPDATE_TIMEOUT; i++) {
+				if (!(readl(emc->regs + EMC_STATUS) & EMC_STATUS_TIMING_UPDATE_STALLED))
+					break;
+				udelay(1);
+			}
+		}
+		dev_info(dev, "LP0: EMC_CFG %#x -> %#x, EMC_STATUS %#x -> %#x\n",
+			 cfg, readl(emc->regs + EMC_CFG), st, readl(emc->regs + EMC_STATUS));
+
 		if (!tegra_pmc_lp0_emc_ok()) {
 			dev_warn(dev, "LP0: EMC clock changed, keeping it at %lu Hz\n", emc->lp0_rate);
 			return 0;

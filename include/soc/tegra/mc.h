@@ -268,6 +268,8 @@ struct tegra_mc {
 	struct tegra_bpmp *bpmp;
 	struct device *dev;
 	struct tegra_smmu *smmu;
+	u32 *lp0_arb_ctx;
+	u32 *lp0_la_ctx;
 	struct gart_device *gart;
 	void __iomem *regs;
 	void __iomem *bcast_ch_regs;

@@ -1001,6 +1001,12 @@ static void tegra_mc_setup_intmask(struct tegra_mc *mc)
 	}
 }
 
+static const u16 tegra_mc_lp0_arb_regs[] = {
+	0x90, 0x94, 0x98, 0x9c, 0xa0, 0xa4, 0xa8, 0xac,
+	0xb0, 0xb4, 0xb8, 0xbc, 0xc0, 0xc4, 0xc8, 0xd0,
+	0xd4, 0xd8, 0xdc, 0xe0, 0xe4, 0xe8,
+};
+
 static int tegra_mc_probe(struct platform_device *pdev)
 {
 	struct tegra_mc *mc;
@@ -1084,6 +1090,13 @@ static int tegra_mc_probe(struct platform_device *pdev)
 		dev_err(&pdev->dev, "failed to initialize interconnect: %d\n",
 			err);
 
+	if (IS_ENABLED(CONFIG_ARCH_TEGRA_124_SOC) && IS_ENABLED(CONFIG_PM_SLEEP) && mc->soc->num_clients) {
+		mc->lp0_arb_ctx = devm_kcalloc(&pdev->dev, ARRAY_SIZE(tegra_mc_lp0_arb_regs),
+					       sizeof(u32), GFP_KERNEL);
+		mc->lp0_la_ctx = devm_kcalloc(&pdev->dev, mc->soc->num_clients,
+					      sizeof(u32), GFP_KERNEL);
+	}
+
 	if (IS_ENABLED(CONFIG_TEGRA_IOMMU_SMMU) && mc->soc->smmu) {
 		mc->smmu = tegra_smmu_probe(&pdev->dev, mc->soc->smmu, mc);
 		if (IS_ERR(mc->smmu)) {
@@ -1113,13 +1126,67 @@ static void tegra_mc_sync_state(struct device *dev)
 		icc_sync_state(dev);
 }
 
+static void tegra_mc_lp0_save(struct tegra_mc *mc)
+{
+	unsigned int i;
+
+	if (!mc->lp0_arb_ctx && mc->soc->clients)
+		mc->lp0_arb_ctx = devm_kcalloc(mc->dev, ARRAY_SIZE(tegra_mc_lp0_arb_regs),
+					       sizeof(u32), GFP_ATOMIC);
+	if (!mc->lp0_la_ctx && mc->soc->num_clients)
+		mc->lp0_la_ctx = devm_kcalloc(mc->dev, mc->soc->num_clients,
+					      sizeof(u32), GFP_ATOMIC);
+	if (!mc->lp0_arb_ctx || !mc->lp0_la_ctx)
+		return;
+
+	for (i = 0; i < ARRAY_SIZE(tegra_mc_lp0_arb_regs); i++)
+		mc->lp0_arb_ctx[i] = mc_readl(mc, tegra_mc_lp0_arb_regs[i]);
+	for (i = 0; i < mc->soc->num_clients; i++) {
+		u16 reg = mc->soc->clients[i].regs.la.reg;
+
+		mc->lp0_la_ctx[i] = reg ? mc_readl(mc, reg) : 0;
+	}
+}
+
+static void tegra_mc_lp0_restore(struct tegra_mc *mc)
+{
+	unsigned int i, arb_chg = 0, la_chg = 0;
+
+	if (!mc->lp0_arb_ctx || !mc->lp0_la_ctx)
+		return;
+
+	for (i = 0; i < ARRAY_SIZE(tegra_mc_lp0_arb_regs); i++) {
+		u32 cur = mc_readl(mc, tegra_mc_lp0_arb_regs[i]);
+
+		if (cur != mc->lp0_arb_ctx[i]) {
+			mc_writel(mc, mc->lp0_arb_ctx[i], tegra_mc_lp0_arb_regs[i]);
+			arb_chg++;
+		}
+	}
+	for (i = 0; i < mc->soc->num_clients; i++) {
+		u16 reg = mc->soc->clients[i].regs.la.reg;
+
+		if (!reg)
+			continue;
+		if (mc_readl(mc, reg) != mc->lp0_la_ctx[i]) {
+			mc_writel(mc, mc->lp0_la_ctx[i], reg);
+			la_chg++;
+		}
+	}
+	mc_writel(mc, MC_TIMING_UPDATE, MC_TIMING_CONTROL);
+	mc_readl(mc, MC_INTSTATUS);
+	dev_info(mc->dev, "LP0: MC restored (%u arb, %u LA changed)\n", arb_chg, la_chg);
+}
+
 static int tegra_mc_suspend(struct device *dev)
 {
 	struct tegra_mc *mc = dev_get_drvdata(dev);
 
-	/* Tegra124 LP0 (tegra_pm.lp0): the SMMU loses its state */
-	if (mc->smmu && tegra_pmc_lp0_armed())
+	/* Tegra124 LP0 (tegra_pm.lp0): the MC and SMMU lose their state */
+	if (mc->smmu && tegra_pmc_lp0_armed()) {
+		tegra_mc_lp0_save(mc);
 		tegra_smmu_lp0_suspend(mc->smmu);
+	}
 
 	if (mc->soc->ops && mc->soc->ops->suspend)
 		return mc->soc->ops->suspend(mc);
@@ -1135,6 +1202,7 @@ static int tegra_mc_resume(struct device *dev)
 		mc->soc->ops->resume(mc);
 
 	if (mc->smmu && tegra_pmc_lp0_entered()) {
+		tegra_mc_lp0_restore(mc);
 		tegra_smmu_lp0_resume(mc->smmu);
 		dev_info(dev, "LP0: SMMU restored\n");
 	}
