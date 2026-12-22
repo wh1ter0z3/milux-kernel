@@ -14,7 +14,7 @@ of the MiLux distribution. **Work in progress**, tested daily on real hardware; 
 
 ## Status
 
-Works = tested on the developer's tablet (Atmel touchscreen variant), kernel r176.
+Works = tested on the developer's tablet (Atmel touchscreen variant), kernel r191.
 
 | Area | Status | Notes |
 |---|---|---|
@@ -25,7 +25,7 @@ Works = tested on the developer's tablet (Atmel touchscreen variant), kernel r17
 | eMMC, microSD | Works | |
 | Reboot, power-off | Works | also reboot to the stock bootloader's fastboot |
 | Suspend (LP1) | Works | suspend to RAM through the TLK, wakes on power key and RTC, no spurious wake-ups (1 h test); the CPU rail is switched off in sleep, drain ~54 mA (about 2 days of standby) |
-| Deep sleep (LP0) | WIP | opt-in (`tegra_pm.lp0=1`, off by default): enters LP0, wakes, warm-boots and resumes all devices following the TRM deep-sleep sequence; the system still freezes ~2 s after resume (under investigation) |
+| Deep sleep (LP0) | Works | opt-in (`tegra_pm.lp0=1`): enters LP0, wakes, warm-boots and resumes all devices (GPU, cameras, USB, Wi-Fi) following the TRM deep-sleep sequence |
 | Core voltage scaling (core DVFS) | Works | vdd_core follows the memory, eMMC/SD and video-decoder votes, 0.95 V idle up to 1.15 V under load (NVIDIA L4T voltage tables); display and host1x are covered by the 0.90 V floor |
 | **Display and input** | | |
 | Display | Works | dual-DSI panel, backlight, power off/on (DPMS); MIPI pad calibration for both DSI links |
@@ -38,8 +38,8 @@ Works = tested on the developer's tablet (Atmel touchscreen variant), kernel r17
 | Headphones, microphones | Works | Realtek RT5671 (rt5670 driver, extended), MAX97220, headset jack detection, internal and headset mics |
 | FM radio | Works | BCM4354 FM over HCI (userspace tool); audio routed through the codec |
 | **Hardware video decode** | Works | Tegra VDE, V4L2 stateless H.264 (see below) |
-| Hardware video encode | WIP | MSENC: firmware boot and debug job path |
-| Cameras | WIP | Tegra124 VI/CSI/ISP driver: front OV5693 at 5 MP with ISP tone curve and AE/AWB (experimental); rear IMX179 not yet |
+| Hardware video encode | Works | MSENC H.264 (I and P frames, motion search, reference pictures) through `/dev/tegra-msenc`; 720p ~110 fps, 1080p ~55 fps at 300 MHz; rate control in userspace (`milux-venc`). Not a V4L2 encoder yet |
+| Cameras | Works | Tegra124 VI/CSI/ISP driver: rear Sony IMX179 (8 MP, AD5823 autofocus) and front OV5693 (5 MP), preview at 30 fps, per-sensor colour matrix, lens shading, tone curve, AE/AWB; one camera at a time (ISP-B). Image quality still being tuned |
 | **Connectivity** | | |
 | Wi-Fi | Works | BCM4354 SDIO |
 | Bluetooth | Works | BCM4354 UART at 3 Mbaud, LPO clock and address from the BKB partition; Bluetooth audio (A2DP) works |
