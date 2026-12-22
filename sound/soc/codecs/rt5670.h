@@ -2005,6 +2005,7 @@ struct rt5670_priv {
 
 	int jd_mode;
 	bool rt5671;
+	bool fm_on;		/* RT5671 "FM Switch": AIF4 (FM I2S) into DAC1 */
 	bool in2_diff;
 	bool in3_diff;
 	bool in4_diff;

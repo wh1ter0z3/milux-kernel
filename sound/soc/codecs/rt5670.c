@@ -822,8 +822,58 @@ static const struct snd_kcontrol_new rt5670_in2_snd_controls[] = {
 		       RT5670_BST_SFT1, 8, 0, bst_tlv),
 };
 
+/*
+ * FM input (RT5671 on the Mi Pad 1: the BCM4354 FM I2S on AIF4). The driver has no AIF4 widgets, so the
+ * path is set as the stock kernel's "FM Switch" does: I2S4 power (PWR_DIG1 bit 10), DAC1 L/R from IF4, no
+ * ASRC on the IF4 side and the FM pin setup in GPIO_CTRL2/3. Going through the regmap keeps these bits in the
+ * register cache, so DAPM updates of the same registers (a capture stream starting or stopping, mixer
+ * changes) and regcache_sync() after suspend keep them; raw I2C writes from userspace were undone by both.
+ * The DAC1 path itself is kept powered by a playback stream on AIF1 (userspace).
+ */
+#define RT5671_PWR_I2S4		BIT(10)
+#define RT5671_DAC1_IF4		(RT5670_DAC1_L_SEL_IF4 | RT5670_DAC1_R_SEL_IF4)
+#define RT5671_ASRC_IF4		(BIT(14) | BIT(10))
+
+static int rt5671_fm_get(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct rt5670_priv *rt5670 = snd_soc_component_get_drvdata(component);
+
+	ucontrol->value.integer.value[0] = rt5670->fm_on;
+	return 0;
+}
+
+static int rt5671_fm_put(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct rt5670_priv *rt5670 = snd_soc_component_get_drvdata(component);
+	bool on = ucontrol->value.integer.value[0];
+
+	if (on == rt5670->fm_on)
+		return 0;
+
+	if (on) {
+		snd_soc_component_update_bits(component, RT5670_PWR_DIG1, RT5671_PWR_I2S4, RT5671_PWR_I2S4);
+		snd_soc_component_update_bits(component, RT5670_AD_DA_MIXER,
+					      RT5670_DAC1_L_SEL_MASK | RT5670_DAC1_R_SEL_MASK, RT5671_DAC1_IF4);
+		snd_soc_component_update_bits(component, RT5670_ASRC_1, RT5671_ASRC_IF4, 0);
+		if (snd_soc_component_read(component, RT5670_GPIO_CTRL3) != 0x0d00) {
+			snd_soc_component_write(component, RT5670_GPIO_CTRL2, 0x8000);
+			snd_soc_component_write(component, RT5670_GPIO_CTRL3, 0x0d00);
+		}
+	} else {
+		snd_soc_component_update_bits(component, RT5670_AD_DA_MIXER,
+					      RT5670_DAC1_L_SEL_MASK | RT5670_DAC1_R_SEL_MASK, 0);
+		snd_soc_component_update_bits(component, RT5670_PWR_DIG1, RT5671_PWR_I2S4, 0);
+	}
+
+	rt5670->fm_on = on;
+	return 1;
+}
+
 /* The RT5671 has IN2 at 0x0d and IN3/IN4 where the RT5670 has its IN2 */
 static const struct snd_kcontrol_new rt5671_in_snd_controls[] = {
+	SOC_SINGLE_BOOL_EXT("FM Switch", 0, rt5671_fm_get, rt5671_fm_put),
 	SOC_SINGLE_TLV("IN2 Boost Volume", RT5671_IN2,
 		       RT5670_BST_SFT2, 8, 0, bst_tlv),
 	SOC_SINGLE_TLV("IN3 Boost Volume", RT5671_IN3_IN4,
