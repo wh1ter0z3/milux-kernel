@@ -774,6 +774,11 @@ module_param(isp_ae_max_again, uint, 0644);
 MODULE_PARM_DESC(isp_ae_max_again,
 		 "Tegra124 ISP: AE analogue gain limit, x (default 8)");
 
+static uint isp_ae_max_exp_us;
+module_param(isp_ae_max_exp_us, uint, 0644);
+MODULE_PARM_DESC(isp_ae_max_exp_us,
+		 "Tegra124 ISP: AE exposure time limit in us, the rest by gain (default 0 = up to the frame length)");
+
 static bool isp_3a_log;
 module_param(isp_3a_log, bool, 0644);
 MODULE_PARM_DESC(isp_3a_log, "Tegra124 ISP: log every AE/AWB update");
@@ -900,6 +905,15 @@ static bool tegra124_3a_expose(struct tegra_vi_channel *chan,
 	e = div64_u64((u64)exp * ga * dg * 4, (u64)dg_unit);
 	e = div_u64(e * ratio, 1024);
 	need = max_t(u64, div_u64(e, 1024), 1);
+
+	/* shorter shutter (sharper motion): cap the exposure, gain makes up */
+	if (isp_ae_max_exp_us && c_hb && c_pr) {
+		u64 hts = chan->format.width + v4l2_ctrl_g_ctrl(c_hb);
+		u64 cap = div64_u64((u64)v4l2_ctrl_g_ctrl_int64(c_pr) * isp_ae_max_exp_us,
+				    hts * 1000000ULL);
+
+		need = min_t(u64, need, max_t(u64, cap, c_exp->minimum));
+	}
 
 	/* the frame only grows when the exposure needs it, and shrinks back */
 	new_vb = clamp_t(s64, (s64)need + margin - height, a->vblank_floor,
