@@ -190,7 +190,7 @@ MODULE_PARM_DESC(pp_stock,
  * about 33 of its clocks per pixel of a line. Before streaming through the
  * ISP, stretch the sensor's line (HBLANK) to fit.
  */
-static uint isp_clk_per_px = 33;
+static uint isp_clk_per_px = 40;
 /*
  * The VI/ISP need some lines between frames: at 1280 wide 4 failed and 16
  * works, at 2592 16 failed and 40 works. 0 = max(16, width / 64).
@@ -205,7 +205,7 @@ static uint isp_clk_per_px = 33;
  * pixel (N > 0, at least the sensor's minimum line; N = isp_clk_per_px keeps
  * the warm-up pacing).
  */
-static uint isp_frame_clk_per_px;
+static uint isp_frame_clk_per_px = 40;
 module_param(isp_frame_clk_per_px, uint, 0644);
 MODULE_PARM_DESC(isp_frame_clk_per_px,
 		 "Tegra124 ISP: line budget after the warm-ups, ISP clocks per pixel (0 = the sensor's own line, default)");

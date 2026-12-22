@@ -72,6 +72,7 @@
 #define IMX179_FRAME_LENGTH_MAX		0xffff
 #define IMX179_REG_LINE_LENGTH		CCI_REG16(0x0342)
 #define IMX179_LINE_LENGTH		3440
+#define IMX179_LINE_LENGTH_MAX		0xffff
 
 #define IMX179_REG_X_ADDR_START		CCI_REG16(0x0344)
 #define IMX179_REG_Y_ADDR_START		CCI_REG16(0x0346)
@@ -292,7 +293,10 @@ static void imx179_update_blank_ranges(struct imx179 *imx179)
 	u32 hblank = IMX179_LINE_LENGTH - mode->width;
 	u32 vblank_min = mode->frame_length - mode->height;
 
-	__v4l2_ctrl_modify_range(imx179->hblank, hblank, hblank, 1, hblank);
+	__v4l2_ctrl_modify_range(imx179->hblank, hblank,
+				 IMX179_LINE_LENGTH_MAX - mode->width, 1,
+				 hblank);
+	__v4l2_ctrl_s_ctrl(imx179->hblank, hblank);
 	__v4l2_ctrl_modify_range(imx179->vblank, vblank_min,
 				 IMX179_FRAME_LENGTH_MAX - mode->height, 1,
 				 vblank_min);
@@ -339,7 +343,8 @@ static int imx179_set_ctrl(struct v4l2_ctrl *ctrl)
 			  mode->height + ctrl->val, &ret);
 		break;
 	case V4L2_CID_HBLANK:
-		/* read-only: fixed line length */
+		cci_write(imx179->regmap, IMX179_REG_LINE_LENGTH,
+			  mode->width + ctrl->val, &ret);
 		break;
 	case V4L2_CID_HFLIP:
 	case V4L2_CID_VFLIP:
@@ -392,9 +397,9 @@ static int imx179_init_controls(struct imx179 *imx179)
 		imx179->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 
 	imx179->hblank = v4l2_ctrl_new_std(hdl, ops, V4L2_CID_HBLANK,
-					   hblank, hblank, 1, hblank);
-	if (imx179->hblank)
-		imx179->hblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+					   hblank,
+					   IMX179_LINE_LENGTH_MAX - mode->width,
+					   1, hblank);
 
 	imx179->vblank = v4l2_ctrl_new_std(hdl, ops, V4L2_CID_VBLANK, vblank,
 					   IMX179_FRAME_LENGTH_MAX - mode->height,
