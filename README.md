@@ -14,7 +14,7 @@ of the MiLux distribution. **Work in progress**, tested daily on real hardware; 
 
 ## Status
 
-Works = tested on the developer's tablet (Atmel touchscreen variant), kernel r193.
+Works = tested on the developer's tablet (Atmel touchscreen variant), kernel r194.
 
 | Area | Status | Notes |
 |---|---|---|
@@ -37,7 +37,7 @@ Works = tested on the developer's tablet (Atmel touchscreen variant), kernel r19
 | **Multimedia** | | |
 | Speakers | Works | 2× NXP TFA9890 with their CoolFlux DSP: the stock tuning and factory calibration are loaded from the device (`tfa9890-dsp`); DSP bypass fallback without the files |
 | Headphones, microphones | Works | Realtek RT5671 (rt5670 driver, extended), MAX97220, headset jack detection, internal and headset mics |
-| FM radio | Works | BCM4354 FM over HCI (userspace tool); audio routed through the codec |
+| FM radio | Works | BCM4354 FM over HCI (userspace tool); audio into the codec's AIF4 through the RT5671 "FM Switch"; recording while playing |
 | **Hardware video decode** | Works | Tegra VDE, V4L2 stateless H.264 (see below) |
 | Hardware video encode | Works | MSENC H.264 (I and P frames, motion search, reference pictures) through `/dev/tegra-msenc`; 720p ~110 fps, 1080p ~55 fps at 300 MHz; rate control in userspace (`milux-venc`). Not a V4L2 encoder yet |
 | Cameras | Works | Tegra124 VI/CSI/ISP driver: rear Sony IMX179 (8 MP, AD5823 autofocus) and front OV5693 (5 MP), preview at 30 fps, per-sensor colour matrix, lens shading, tone curve, AE/AWB; one camera at a time (ISP-B). Image quality still being tuned |
@@ -52,7 +52,8 @@ Works = tested on the developer's tablet (Atmel touchscreen variant), kernel r19
 | **Power** | | |
 | Battery gauge | Works | bq27520 |
 | Charging | Works | bq24192, 4.352 V charge voltage, input limit kept across charger restarts; brownout-safe power budget in userspace |
-| Off-mode charging, Quick Charge 9 V | Not done | parked |
+| Off-mode charging | Works | plugging in the charger with the tablet off boots into a charger mode (userspace, `mocha-charger`); text console only, no charging screen yet |
+| Quick Charge 9 V | Not done | parked |
 
 ## Hardware video decoding (Tegra VDE)
 
