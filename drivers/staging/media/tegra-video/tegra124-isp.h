@@ -77,6 +77,7 @@ void tegra124_isp_set_wb(struct tegra_isp *isp, u32 r, u32 b);
 void tegra124_isp_set_sensor(struct tegra_isp *isp, const char *name);
 void tegra124_isp_get_wb(struct tegra_isp *isp, u32 *r, u32 *b);
 const u16 *tegra124_isp_lin(struct tegra_isp *isp);
+void tegra124_isp_ccm_inv(struct tegra_isp *isp, s32 inv[9]);
 unsigned int tegra124_isp_saturation(struct tegra_isp *isp);
 u32 tegra124_isp_px_offset(const struct tegra_isp_layout *lay,
 			   unsigned int plane, unsigned int x, unsigned int y);
@@ -144,6 +145,11 @@ static inline void tegra124_isp_get_wb(struct tegra_isp *isp, u32 *r, u32 *b)
 static inline const u16 *tegra124_isp_lin(struct tegra_isp *isp)
 {
 	return NULL;
+}
+static inline void tegra124_isp_ccm_inv(struct tegra_isp *isp, s32 inv[9])
+{
+	memset(inv, 0, 9 * sizeof(*inv));
+	inv[0] = inv[4] = inv[8] = 4096;
 }
 static inline unsigned int tegra124_isp_saturation(struct tegra_isp *isp)
 {

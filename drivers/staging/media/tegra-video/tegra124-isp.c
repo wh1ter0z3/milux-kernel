@@ -347,6 +347,11 @@ module_param(isp_wb_swap, bool, 0644);
 MODULE_PARM_DESC(isp_wb_swap,
 		 "Tegra124 ISP: the red gain is 0x705 and the blue gain 0x70b (default: blue 0x705, red 0x70b)");
 
+static uint isp_ccm_hyst_k = 300;
+module_param(isp_ccm_hyst_k, uint, 0644);
+MODULE_PARM_DESC(isp_ccm_hyst_k,
+		 "Tegra124 ISP: change the CCM only when the AWB colour temperature moves this far, K (default 300)");
+
 static bool isp_ccm = true;
 module_param(isp_ccm, bool, 0644);
 MODULE_PARM_DESC(isp_ccm,
@@ -465,6 +470,10 @@ struct tegra_isp {
 	int cur_tone_cal, cur_bl_cal, cur_ccm_on;
 	bool cur_lsc_done;
 	u32 cur_ccm_cct;
+	/* inverse of the CCM in effect (s4.12), for the 3A statistics */
+	s32 ccm_inv[9];
+	/* CCM left in the hardware by the last session: 1 matrix, 0 identity */
+	int hw_ccm_on;
 	/* output code -> linear light (0..4096) under cur_gamma */
 	u16 lin[256];
 	u32 lin_gamma;
@@ -1028,6 +1037,31 @@ static void isp_ccm_interp(const struct tegra_isp *isp, u32 cct, s32 out[9])
 	memcpy(out, isp->cal_ccms[isp->cal_nccms - 1].m, sizeof(s32) * 9);
 }
 
+static void isp_ccm_invert(const s32 m[9], s32 inv[9])
+{
+	s64 c[9], det;
+	unsigned int i;
+
+	c[0] = (s64)m[4] * m[8] - (s64)m[5] * m[7];
+	c[1] = (s64)m[2] * m[7] - (s64)m[1] * m[8];
+	c[2] = (s64)m[1] * m[5] - (s64)m[2] * m[4];
+	c[3] = (s64)m[5] * m[6] - (s64)m[3] * m[8];
+	c[4] = (s64)m[0] * m[8] - (s64)m[2] * m[6];
+	c[5] = (s64)m[2] * m[3] - (s64)m[0] * m[5];
+	c[6] = (s64)m[3] * m[7] - (s64)m[4] * m[6];
+	c[7] = (s64)m[1] * m[6] - (s64)m[0] * m[7];
+	c[8] = (s64)m[0] * m[4] - (s64)m[1] * m[3];
+	/* det in s.36, cofactors in s.24: inv = c * 2^24 / det is s.12 */
+	det = (s64)m[0] * c[0] + (s64)m[1] * c[3] + (s64)m[2] * c[6];
+	if (abs(det >> 24) < 64) {	/* |det| < 1/64: treat as singular */
+		for (i = 0; i < 9; i++)
+			inv[i] = (i % 4) ? 0 : 4096;
+		return;
+	}
+	for (i = 0; i < 9; i++)
+		inv[i] = clamp_t(s64, div64_s64(c[i] << 24, det), -65536, 65535);
+}
+
 static u32 isp_s16(s32 v)
 {
 	return (u32)v & 0xffff;
@@ -1054,6 +1088,10 @@ static int isp_emit_params(struct tegra_isp *isp)
 	want_tone_cal = gamma && isp_tone_cal && isp->cal_has_tone;
 	want_ccm = isp_ccm && isp->cal_nccms > 0;
 	cct = want_ccm ? isp_ccm_cct(isp, r, b) : 0;
+	/* only follow a real change of light; small AWB steps keep the matrix */
+	if (want_ccm && isp->cur_ccm_on == 1 &&
+	    abs((int)cct - (int)isp->cur_ccm_cct) < isp_ccm_hyst_k)
+		cct = isp->cur_ccm_cct;
 
 	if (!err && isp_lsc_cal && isp->cal_has_lsc && !isp->cur_lsc_done) {
 		err = isp_put(isp, OP_INCR(ISP_LS_BANK, 2));
@@ -1159,7 +1197,8 @@ static int isp_emit_params(struct tegra_isp *isp)
 
 	if (!err && ((int)want_ccm != isp->cur_ccm_on ||
 		     (want_ccm && cct != isp->cur_ccm_cct)) &&
-	    (want_ccm || isp->cur_ccm_on == 1)) {
+	    (want_ccm || isp->cur_ccm_on == 1 ||
+	     (isp->cur_ccm_on == -1 && isp->hw_ccm_on != 0))) {
 		s32 m[9] = { 4096, 0, 0, 0, 4096, 0, 0, 0, 4096 };
 		u32 w[9];
 
@@ -1179,6 +1218,8 @@ static int isp_emit_params(struct tegra_isp *isp)
 		if (!err) {
 			isp->cur_ccm_on = want_ccm;
 			isp->cur_ccm_cct = cct;
+			isp->hw_ccm_on = want_ccm;
+			isp_ccm_invert(m, isp->ccm_inv);
 		}
 	}
 
@@ -1211,6 +1252,12 @@ void tegra124_isp_set_sensor(struct tegra_isp *isp, const char *name)
 void tegra124_isp_get_wb(struct tegra_isp *isp, u32 *r, u32 *b)
 {
 	isp_wb_wanted(isp, r, b);
+}
+
+/* inverse of the colour matrix in effect (s4.12, identity when off) */
+void tegra124_isp_ccm_inv(struct tegra_isp *isp, s32 inv[9])
+{
+	memcpy(inv, isp->ccm_inv, sizeof(isp->ccm_inv));
 }
 
 /* output code -> linear light (0..4096) of the frames written now */
@@ -1804,6 +1851,8 @@ int tegra124_isp_open(struct tegra_isp *isp, unsigned int width,
 	isp->frames = 0;
 	isp->quiet = false;
 	isp->wb_rec_r = isp->wb_rec_b = 0;
+	WRITE_ONCE(isp->wb_r, 0);
+	WRITE_ONCE(isp->wb_b, 0);
 	isp->cur_gamma = isp->cur_sat = ~0u;
 	isp->cur_wb_r = isp->cur_wb_b = ~0u;
 	isp->cur_tone_cal = isp->cur_bl_cal = isp->cur_ccm_on = -1;
@@ -2384,6 +2433,8 @@ static int tegra124_isp_probe(struct platform_device *pdev)
 	isp = devm_kzalloc(dev, sizeof(*isp), GFP_KERNEL);
 	if (!isp)
 		return -ENOMEM;
+	isp->hw_ccm_on = -1;	/* unknown until the first session programs it */
+	isp->ccm_inv[0] = isp->ccm_inv[4] = isp->ccm_inv[8] = 4096;
 
 	isp->dev = dev;
 	mutex_init(&isp->lock);
