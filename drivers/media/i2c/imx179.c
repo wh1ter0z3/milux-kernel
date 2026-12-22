@@ -173,8 +173,7 @@ struct imx179_mode {
 
 /*
  * 3280x2464 full array (NVIDIA imx179.c), 1920x1080 scaled by 16/27 from a
- * 3240x1824 window and 1280x720 2x2 binned from 2560x1440 (Xiaomi's Mi Pad 1
- * tables).
+ * 3240x1824 window and 1280x720 scaled by 16/41 from the full array width.
  * 1640x1232 is the binned table with the full array window.
  */
 static const struct imx179_mode imx179_modes[] = {
@@ -194,9 +193,14 @@ static const struct imx179_mode imx179_modes[] = {
 		.binning = 1, .scaling_mode = 0, .scale_m = 16,
 		.frame_length = 2510,
 	}, {
+		/*
+		 * The full array width scaled by 16/41 (3280 -> 1280), like the
+		 * 1080p mode: the binned 2560x1440 centre window cut ~22% of
+		 * the field of view off and looked zoomed in.
+		 */
 		.width = 1280, .height = 720,
-		.crop = { .left = 360, .top = 512, .width = 2560, .height = 1440 },
-		.binning = 1, .scaling_mode = 0, .scale_m = 16,
+		.crop = { .left = 0, .top = 308, .width = 3280, .height = 1846 },
+		.binning = 0, .scaling_mode = 2, .scale_m = 41,
 		.frame_length = 2510,
 	},
 };
