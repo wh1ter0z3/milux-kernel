@@ -14,7 +14,7 @@ of the MiLux distribution. **Work in progress**, tested daily on real hardware; 
 
 ## Status
 
-Works = tested on the developer's tablet (Atmel touchscreen variant), kernel r191.
+Works = tested on the developer's tablet (Atmel touchscreen variant), kernel r193.
 
 | Area | Status | Notes |
 |---|---|---|
@@ -29,6 +29,7 @@ Works = tested on the developer's tablet (Atmel touchscreen variant), kernel r19
 | Core voltage scaling (core DVFS) | Works | vdd_core follows the memory, eMMC/SD and video-decoder votes, 0.95 V idle up to 1.15 V under load (NVIDIA L4T voltage tables); display and host1x are covered by the 0.90 V floor |
 | **Display and input** | | |
 | Display | Works | dual-DSI panel, backlight, power off/on (DPMS); MIPI pad calibration for both DSI links |
+| Night light / colour (gamma LUT, CTM) | Works | display colour-management unit exposed as DRM GAMMA_LUT and CTM: wlsunset/gammastep work under sway |
 | GPU (GK20A) | Works | nouveau + Mesa (GLES 3.x); Mesa fixes kept separately |
 | Touchscreen | Works | Atmel maXTouch incl. the capacitive Back/Home/Menu keys; Synaptics units untested |
 | Haptics | Works | TI DRV2604 (force feedback) |
