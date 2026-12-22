@@ -145,7 +145,7 @@ static char *isp_firmware = "nvidia/tegra124/isp-ov5693.bin";
 module_param_named(isp_firmware, isp_firmware, charp, 0644);
 MODULE_PARM_DESC(isp_firmware, "Tegra124 ISP: configuration container");
 
-static bool isp_pitch;
+static bool isp_pitch = true;
 module_param(isp_pitch, bool, 0644);
 MODULE_PARM_DESC(isp_pitch,
 		 "Tegra124 ISP: pitch-linear YU12 output, readable by any application (experimental; default block-linear as stock)");
@@ -238,7 +238,7 @@ static uint isp_clk_src = 1;
 module_param(isp_clk_src, uint, 0644);
 MODULE_PARM_DESC(isp_clk_src, "Tegra124 ISP: clock source, 0 PLL_P (isp_clk_hz), 1 PLL_C4 at isp_pllc4_hz (default; falls back to 0)");
 
-static uint isp_pllc4_hz = 420000000;
+static uint isp_pllc4_hz = 600000000;
 module_param(isp_pllc4_hz, uint, 0644);
 MODULE_PARM_DESC(isp_pllc4_hz, "Tegra124 ISP: PLL_C4 rate with isp_clk_src=1 (Hz, default 420 MHz as stock; 600000000 = the r156 rate)");
 

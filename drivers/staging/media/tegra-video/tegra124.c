@@ -205,7 +205,7 @@ static uint isp_clk_per_px = 40;
  * pixel (N > 0, at least the sensor's minimum line; N = isp_clk_per_px keeps
  * the warm-up pacing).
  */
-static uint isp_frame_clk_per_px = 40;
+static uint isp_frame_clk_per_px = 0;
 module_param(isp_frame_clk_per_px, uint, 0644);
 MODULE_PARM_DESC(isp_frame_clk_per_px,
 		 "Tegra124 ISP: line budget after the warm-ups, ISP clocks per pixel (0 = the sensor's own line, default)");
