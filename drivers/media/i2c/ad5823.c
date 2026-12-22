@@ -56,12 +56,23 @@ static inline struct ad5823 *to_ad5823(struct v4l2_subdev *sd)
 
 static int ad5823_set_position(struct ad5823 *ad5823, u32 pos)
 {
-	int ret = 0;
+	int i, ret = 0;
 
-	/* two single-byte writes, MSB first, as the vendor driver */
-	cci_write(ad5823->regmap, AD5823_REG_VCM_CODE_MSB,
-		  AD5823_RING_CTRL | (pos >> 8), &ret);
-	cci_write(ad5823->regmap, AD5823_REG_VCM_CODE_LSB, pos & 0xff, &ret);
+	/*
+	 * Two single-byte writes, MSB first, as the vendor driver. Retry once
+	 * on -EREMOTEIO because the first write right after power-on can be
+	 * NACKed before the internal VCM logic settles.
+	 */
+	for (i = 0; i < 2; i++) {
+		ret = 0;
+		cci_write(ad5823->regmap, AD5823_REG_VCM_CODE_MSB,
+			  AD5823_RING_CTRL | (pos >> 8), &ret);
+		cci_write(ad5823->regmap, AD5823_REG_VCM_CODE_LSB, pos & 0xff,
+			  &ret);
+		if (ret != -EREMOTEIO)
+			break;
+		usleep_range(2000, 3000);
+	}
 
 	return ret;
 }
