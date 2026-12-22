@@ -1482,8 +1482,12 @@ static int tegra124_vi_start_streaming(struct vb2_queue *vq, u32 count)
 	vi_step(chan, "VI channel set up");
 
 	if (chan->vi->isp) {
+		struct v4l2_subdev *src = tegra_channel_get_remote_source_subdev(chan);
 		struct tegra_isp_vi_shot shot;
 
+		tegra124_isp_set_sensor(chan->vi->isp,
+					src && strstr(src->name, "imx179") ?
+					"imx179" : "ov5693");
 		tegra124_isp_shot(chan, &shot);
 		ret = tegra124_isp_open(chan->vi->isp, chan->format.width,
 					chan->format.height,

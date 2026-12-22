@@ -85,9 +85,22 @@ enum {
 #define  ISP_TONE_ENTRIES	257
 #define  ISP_TONE_ON		1	/* stock steady state */
 #define  ISP_TONE_OFF		3	/* stock opening state */
+#define ISP_BLC_OFF		0x203	/* 2 words: black level subtraction */
 #define ISP_WB			0x700
 #define  ISP_WB_B		5
 #define  ISP_WB_R		11
+#define ISP_CCM			0x750	/* 3x3 linear-RGB matrix (0x755..0x75a, s4.12) */
+#define  ISP_CCM_COEF		5
+#define ISP_LS_BANK		0xd09	/* write bank + index (0xd0a) + mesh port (0xd0b) */
+#define ISP_LS_WORDS		480
+
+#define ISP_CAL_MAGIC		0x4c414354	/* "TCAL" */
+#define ISP_CAL_VERSION		1
+#define ISP_CAL_FLAG_BL		BIT(0)
+#define ISP_CAL_FLAG_TONE	BIT(1)
+#define ISP_CAL_FLAG_LSC	BIT(2)
+#define ISP_CAL_FLAG_CCM	BIT(3)
+#define ISP_CAL_MAX_CCMS	4
 #define ISP_STATS_A		0x800
 #define ISP_STATS_B		0x820
 #define ISP_TILE		0xc00
@@ -334,6 +347,31 @@ module_param(isp_wb_swap, bool, 0644);
 MODULE_PARM_DESC(isp_wb_swap,
 		 "Tegra124 ISP: the red gain is 0x705 and the blue gain 0x70b (default: blue 0x705, red 0x70b)");
 
+static bool isp_ccm = true;
+module_param(isp_ccm, bool, 0644);
+MODULE_PARM_DESC(isp_ccm,
+		 "Tegra124 ISP: apply per-sensor 3x3 CCM (0x755..0x75a) from .cal sidecar (default on)");
+
+static bool isp_bl_cal = true;
+module_param(isp_bl_cal, bool, 0644);
+MODULE_PARM_DESC(isp_bl_cal,
+		 "Tegra124 ISP: apply per-sensor black level (0x203/0x204) from .cal sidecar (default on)");
+
+static bool isp_tone_cal = true;
+module_param(isp_tone_cal, bool, 0644);
+MODULE_PARM_DESC(isp_tone_cal,
+		 "Tegra124 ISP: apply per-sensor tone curve (0x651..0x658) from .cal sidecar (default on)");
+
+static bool isp_lsc_cal = true;
+module_param(isp_lsc_cal, bool, 0644);
+MODULE_PARM_DESC(isp_lsc_cal,
+		 "Tegra124 ISP: apply per-sensor LSC mesh (0xd0b) from .cal sidecar (default on)");
+
+struct isp_cal_ccm {
+	u32 cct;
+	s32 m[9];
+};
+
 struct isp_rec {
 	u32 type;
 	u32 width;
@@ -411,8 +449,22 @@ struct tegra_isp {
 	u32 wb_r, wb_b;
 	/* white balance of the working configuration */
 	u32 wb_rec_r, wb_rec_b;
+	/* per-sensor calibration sidecar ("TCAL" v1, optional) */
+	char sensor[32];
+	const struct firmware *cal_fw;
+	bool cal_has_bl, cal_has_tone, cal_has_lsc;
+	u32 cal_bl[2];
+	u32 cal_tone[ISP_TONE_ENTRIES];
+	u32 cal_lsc[ISP_LS_WORDS];
+	u32 cal_lsc_d08;
+	struct isp_cal_ccm cal_ccms[ISP_CAL_MAX_CCMS];
+	unsigned int cal_nccms;
+
 	/* state of the ISP after the jobs sent so far; ~0 = not known */
 	u32 cur_gamma, cur_sat, cur_wb_r, cur_wb_b;
+	int cur_tone_cal, cur_bl_cal, cur_ccm_on;
+	bool cur_lsc_done;
+	u32 cur_ccm_cct;
 	/* output code -> linear light (0..4096) under cur_gamma */
 	u16 lin[256];
 	u32 lin_gamma;
@@ -858,13 +910,137 @@ static void isp_wb_wanted(struct tegra_isp *isp, u32 *r, u32 *b)
 	*b = isp_wb_b ?: READ_ONCE(isp->wb_b) ?: isp->wb_rec_b;
 }
 
+static int isp_parse_cal(struct tegra_isp *isp)
+{
+	const u8 *d = isp->cal_fw->data;
+	size_t sz = isp->cal_fw->size, off = 12;
+	u32 hdr[3], flags, i, j;
+
+	if (sz < 12)
+		return -EINVAL;
+	memcpy(hdr, d, 12);
+	if (hdr[0] != ISP_CAL_MAGIC || hdr[1] != ISP_CAL_VERSION)
+		return -EINVAL;
+	flags = hdr[2];
+
+	if (flags & ISP_CAL_FLAG_BL) {
+		if (off + 8 > sz)
+			return -EINVAL;
+		memcpy(isp->cal_bl, d + off, 8);
+		off += 8;
+		isp->cal_has_bl = true;
+	}
+	if (flags & ISP_CAL_FLAG_TONE) {
+		if (off + sizeof(isp->cal_tone) > sz)
+			return -EINVAL;
+		memcpy(isp->cal_tone, d + off, sizeof(isp->cal_tone));
+		off += sizeof(isp->cal_tone);
+		isp->cal_has_tone = true;
+	}
+	if (flags & ISP_CAL_FLAG_LSC) {
+		if (off + sizeof(isp->cal_lsc) + 4 > sz)
+			return -EINVAL;
+		memcpy(isp->cal_lsc, d + off, sizeof(isp->cal_lsc));
+		off += sizeof(isp->cal_lsc);
+		memcpy(&isp->cal_lsc_d08, d + off, 4);
+		off += 4;
+		isp->cal_has_lsc = true;
+	}
+	if (flags & ISP_CAL_FLAG_CCM) {
+		u32 n;
+
+		if (off + 4 > sz)
+			return -EINVAL;
+		memcpy(&n, d + off, 4);
+		off += 4;
+		if (!n || n > ISP_CAL_MAX_CCMS || off + n * 40 > sz)
+			return -EINVAL;
+		for (i = 0; i < n; i++) {
+			memcpy(&isp->cal_ccms[i].cct, d + off, 4);
+			off += 4;
+			for (j = 0; j < 9; j++) {
+				memcpy(&isp->cal_ccms[i].m[j], d + off, 4);
+				off += 4;
+			}
+		}
+		isp->cal_nccms = n;
+	}
+
+	return 0;
+}
+
+/* linear light (0..4096) inverse of a 257-entry 4.12 tone curve */
+static void isp_lin_from_tone(struct tegra_isp *isp, const u32 *tab)
+{
+	unsigned int v, idx = 64;
+
+	for (v = 0; v < 256; v++) {
+		u32 target = 0x1000 + DIV_ROUND_CLOSEST(v * 0x2000, 255);
+
+		while (idx < 192 && tab[idx] < target)
+			idx++;
+		isp->lin[v] = (u16)((idx > 64 ? idx - 64 : 0) * 4096 / 128);
+	}
+	isp->lin_gamma = 1;
+}
+
+static u32 isp_ccm_cct(const struct tegra_isp *isp, u32 r, u32 b)
+{
+	u32 rb_q8, cct;
+
+	if (!isp->cal_nccms)
+		return 0;
+	/* Warm tungsten has higher B gain (low R/B); daylight has high R/B */
+	rb_q8 = (r && b) ? div_u64((u64)r * 256, b) : 256;
+	rb_q8 = clamp(rb_q8, 170u, 340u);
+	cct = 2400 + ((rb_q8 - 170) * 2600) / 170;
+	cct = DIV_ROUND_CLOSEST(cct, 50) * 50;
+	return clamp(cct, isp->cal_ccms[0].cct,
+		     isp->cal_ccms[isp->cal_nccms - 1].cct);
+}
+
+static void isp_ccm_interp(const struct tegra_isp *isp, u32 cct, s32 out[9])
+{
+	unsigned int i, j;
+
+	if (isp->cal_nccms == 1 || cct <= isp->cal_ccms[0].cct) {
+		memcpy(out, isp->cal_ccms[0].m, sizeof(s32) * 9);
+		return;
+	}
+	for (i = 0; i + 1 < isp->cal_nccms; i++) {
+		u32 c0 = isp->cal_ccms[i].cct;
+		u32 c1 = isp->cal_ccms[i + 1].cct;
+
+		if (cct <= c1 && c1 > c0) {
+			s64 num = (s64)(cct - c0);
+			s64 den = (s64)(c1 - c0);
+
+			for (j = 0; j < 9; j++) {
+				s64 v0 = isp->cal_ccms[i].m[j];
+				s64 v1 = isp->cal_ccms[i + 1].m[j];
+
+				out[j] = clamp_t(s32, v0 + div64_s64((v1 - v0) * num, den),
+						 -32768, 32767);
+			}
+			return;
+		}
+	}
+	memcpy(out, isp->cal_ccms[isp->cal_nccms - 1].m, sizeof(s32) * 9);
+}
+
+static u32 isp_s16(s32 v)
+{
+	return (u32)v & 0xffff;
+}
+
 /*
  * The configuration part of a frame job: whatever changed since the last
  * job, and the debugfs injections. The CAL record (0x053 latch) follows.
  */
 static int isp_emit_params(struct tegra_isp *isp)
 {
-	u32 gamma = isp_gamma, sat = min(isp_saturation, 200u), r, b;
+	u32 gamma = isp_gamma, sat = min(isp_saturation, 200u), r, b, cct;
+	bool want_bl, want_tone_cal, want_ccm;
 	unsigned int i, t;
 	int err;
 
@@ -874,11 +1050,45 @@ static int isp_emit_params(struct tegra_isp *isp)
 
 	err = isp_put(isp, OP_SETCLASS(isp->class_id));
 
-	if (!err && gamma != isp->cur_gamma) {
+	want_bl = isp_bl_cal && isp->cal_has_bl;
+	want_tone_cal = gamma && isp_tone_cal && isp->cal_has_tone;
+	want_ccm = isp_ccm && isp->cal_nccms > 0;
+	cct = want_ccm ? isp_ccm_cct(isp, r, b) : 0;
+
+	if (!err && isp_lsc_cal && isp->cal_has_lsc && !isp->cur_lsc_done) {
+		err = isp_put(isp, OP_INCR(ISP_LS_BANK, 2));
+		if (!err)
+			err = isp_put(isp, 0x21);
+		if (!err)
+			err = isp_put(isp, 0);
+		if (!err)
+			err = isp_put(isp, OP_NONINCR(ISP_LS_BANK + 2, ISP_LS_WORDS));
+		for (i = 0; !err && i < ISP_LS_WORDS; i++)
+			err = isp_put(isp, isp->cal_lsc[i]);
+		if (!err)
+			isp->cur_lsc_done = true;
+	}
+
+	if (!err && (int)want_bl != isp->cur_bl_cal &&
+	    (want_bl || isp->cur_bl_cal == 1)) {
+		err = isp_put(isp, OP_INCR(ISP_BLC_OFF, 2));
+		if (!err)
+			err = isp_put(isp, want_bl ? isp->cal_bl[0] : 0x00780078);
+		if (!err)
+			err = isp_put(isp, want_bl ? isp->cal_bl[1] : 0x00780078);
+		if (!err)
+			isp->cur_bl_cal = want_bl;
+	}
+
+	if (!err && (gamma != isp->cur_gamma ||
+		     (int)want_tone_cal != isp->cur_tone_cal)) {
 		if (gamma) {
 			u32 *tab = isp->tone;
 
-			isp_tone_table(gamma, tab);
+			if (want_tone_cal)
+				memcpy(tab, isp->cal_tone, sizeof(isp->tone));
+			else
+				isp_tone_table(gamma, tab);
 			/* the stock order: control, then each table's index and port */
 			err = isp_put(isp, OP_INCR(ISP_TONE, 3));
 			if (!err)
@@ -903,7 +1113,11 @@ static int isp_emit_params(struct tegra_isp *isp)
 		}
 		if (!err) {
 			isp->cur_gamma = gamma;
-			isp_lin_table(isp, gamma);
+			isp->cur_tone_cal = want_tone_cal;
+			if (want_tone_cal)
+				isp_lin_from_tone(isp, isp->tone);
+			else
+				isp_lin_table(isp, gamma);
 		}
 	}
 
@@ -943,6 +1157,31 @@ static int isp_emit_params(struct tegra_isp *isp)
 		}
 	}
 
+	if (!err && ((int)want_ccm != isp->cur_ccm_on ||
+		     (want_ccm && cct != isp->cur_ccm_cct)) &&
+	    (want_ccm || isp->cur_ccm_on == 1)) {
+		s32 m[9] = { 4096, 0, 0, 0, 4096, 0, 0, 0, 4096 };
+		u32 w[9];
+
+		if (want_ccm)
+			isp_ccm_interp(isp, cct, m);
+		w[0] = OP_INCR(ISP_CCM, 1);
+		w[1] = 3;
+		w[2] = OP_INCR(ISP_CCM + ISP_CCM_COEF, 6);
+		w[3] = isp_s16(m[0]) | (isp_s16(m[1]) << 16);
+		w[4] = isp_s16(m[2]);
+		w[5] = isp_s16(m[3]) | (isp_s16(m[4]) << 16);
+		w[6] = isp_s16(m[5]);
+		w[7] = isp_s16(m[6]) | (isp_s16(m[7]) << 16);
+		w[8] = isp_s16(m[8]);
+		for (i = 0; !err && i < ARRAY_SIZE(w); i++)
+			err = isp_put(isp, w[i]);
+		if (!err) {
+			isp->cur_ccm_on = want_ccm;
+			isp->cur_ccm_cct = cct;
+		}
+	}
+
 	for (i = 0; !err && i < isp->ninject; i++)
 		err = isp_put(isp, isp->inject[i]);
 	if (!err && isp->ninject) {
@@ -958,6 +1197,14 @@ void tegra124_isp_set_wb(struct tegra_isp *isp, u32 r, u32 b)
 {
 	WRITE_ONCE(isp->wb_r, r);
 	WRITE_ONCE(isp->wb_b, b);
+}
+
+void tegra124_isp_set_sensor(struct tegra_isp *isp, const char *name)
+{
+	mutex_lock(&isp->lock);
+	strscpy(isp->sensor, name && *name ? name : "ov5693",
+		sizeof(isp->sensor));
+	mutex_unlock(&isp->lock);
 }
 
 /* the white balance the frame jobs carry now (4.12) */
@@ -1018,6 +1265,10 @@ static int isp_status_show(struct seq_file *m, void *data)
 	seq_printf(m, "wb red 0x%04x blue 0x%04x (in effect 0x%04x 0x%04x, recorded 0x%04x 0x%04x, swap %d)\n",
 		   r, b, isp->cur_wb_r, isp->cur_wb_b, isp->wb_rec_r,
 		   isp->wb_rec_b, isp_wb_swap);
+	seq_printf(m, "sensor %s cal %d (bl %d tone %d lsc %d ccms %u), ccm %d cct %uK\n",
+		   isp->sensor[0] ? isp->sensor : "ov5693", !!isp->cal_fw,
+		   isp->cal_has_bl, isp->cal_has_tone, isp->cal_has_lsc,
+		   isp->cal_nccms, isp->cur_ccm_on, isp->cur_ccm_cct);
 	mutex_unlock(&isp->lock);
 
 	return 0;
@@ -1521,6 +1772,10 @@ static void isp_free_session(struct tegra_isp *isp)
 	isp->cal = NULL;
 	release_firmware(isp->fw);
 	isp->fw = NULL;
+	release_firmware(isp->cal_fw);
+	isp->cal_fw = NULL;
+	isp->cal_has_bl = isp->cal_has_tone = isp->cal_has_lsc = false;
+	isp->cal_nccms = 0;
 }
 
 /*
@@ -1551,6 +1806,9 @@ int tegra124_isp_open(struct tegra_isp *isp, unsigned int width,
 	isp->wb_rec_r = isp->wb_rec_b = 0;
 	isp->cur_gamma = isp->cur_sat = ~0u;
 	isp->cur_wb_r = isp->cur_wb_b = ~0u;
+	isp->cur_tone_cal = isp->cur_bl_cal = isp->cur_ccm_on = -1;
+	isp->cur_lsc_done = false;
+	isp->cur_ccm_cct = ~0u;
 
 	isp_step(isp, "open %ux%u: firmware %s", width, height, isp_firmware);
 	err = request_firmware(&isp->fw, isp_firmware, isp->dev);
@@ -1564,6 +1822,30 @@ int tegra124_isp_open(struct tegra_isp *isp, unsigned int width,
 		dev_err(isp->dev, "bad configuration %s: %d\n", isp_firmware, err);
 		err = -EINVAL;
 		goto free;
+	}
+
+	{
+		char cal_path[64];
+		const char *sname = isp->sensor[0] ? isp->sensor : "ov5693";
+
+		snprintf(cal_path, sizeof(cal_path),
+			 "nvidia/tegra124/isp-%s.cal", sname);
+		if (!firmware_request_nowarn(&isp->cal_fw, cal_path, isp->dev)) {
+			if (isp_parse_cal(isp)) {
+				dev_warn(isp->dev, "bad calibration %s\n", cal_path);
+				release_firmware(isp->cal_fw);
+				isp->cal_fw = NULL;
+				isp->cal_has_bl = isp->cal_has_tone = false;
+				isp->cal_has_lsc = false;
+				isp->cal_nccms = 0;
+			} else {
+				dev_info(isp->dev,
+					 "loaded %s (bl=%d tone=%d lsc=%d ccms=%u)\n",
+					 cal_path, isp->cal_has_bl,
+					 isp->cal_has_tone, isp->cal_has_lsc,
+					 isp->cal_nccms);
+			}
+		}
 	}
 
 	err = -ENOMEM;
