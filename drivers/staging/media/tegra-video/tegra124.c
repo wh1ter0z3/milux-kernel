@@ -1068,14 +1068,20 @@ static void tegra124_3a_frame(struct tegra_vi_channel *chan,
 			u64 kr = div64_u64(gg << 16, rg), kb = div64_u64(gg << 16, bg);
 			u32 r, b;
 
-			if (a->awb_updates >= 3) {
-				kr = int_sqrt64(kr << 16);
-				kb = int_sqrt64(kb << 16);
-			}
+			/*
+			 * Move a quarter of the way, and at most ~10% per step:
+			 * the gains reach the output a few frames late, and full
+			 * steps overshoot into a pink/green flicker.
+			 */
+			kr = clamp_t(u64, (kr + 3 * 65536) / 4, 58982, 72090);
+			kb = clamp_t(u64, (kb + 3 * 65536) / 4, 58982, 72090);
 
 			tegra124_isp_get_wb(isp, &r, &b);
-			if (r && b && (abs((s64)kr - 65536) > 655 ||
-				       abs((s64)kb - 65536) > 655)) {
+			/* settled: remember these gains for the next session of this sensor */
+			if (r && b && abs((s64)kr - 65536) <= 328 && abs((s64)kb - 65536) <= 328)
+				tegra124_isp_awb_settled(isp, r, b);
+			if (r && b && (abs((s64)kr - 65536) > 328 ||
+				       abs((s64)kb - 65536) > 328)) {
 				u32 nr = clamp_t(u64, (r * kr) >> 16, 0x800, 0x4000);
 				u32 nb = clamp_t(u64, (b * kb) >> 16, 0x800, 0x4000);
 

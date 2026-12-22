@@ -485,6 +485,8 @@ struct tegra_isp {
 	/* CCM left in the hardware by the last session: 1 matrix, 0 identity */
 	int hw_ccm_on;
 	u32 cur_ccm_pct;
+	/* last settled AWB gains per sensor (0: none yet): 0 ov5693, 1 imx179 */
+	u32 good_wb_r[2], good_wb_b[2];
 	/* output code -> linear light (0..4096) under cur_gamma */
 	u16 lin[256];
 	u32 lin_gamma;
@@ -1276,6 +1278,17 @@ void tegra124_isp_get_wb(struct tegra_isp *isp, u32 *r, u32 *b)
 	isp_wb_wanted(isp, r, b);
 }
 
+/* the AWB has settled: keep the gains (sane range only) for the next open */
+void tegra124_isp_awb_settled(struct tegra_isp *isp, u32 r, u32 b)
+{
+	int si = !strcmp(isp->sensor, "imx179");
+
+	if (r < 0xc00 || r > 0x3000 || b < 0xc00 || b > 0x3000)
+		return;
+	isp->good_wb_r[si] = r;
+	isp->good_wb_b[si] = b;
+}
+
 /* inverse of the colour matrix in effect (s4.12, identity when off) */
 void tegra124_isp_ccm_inv(struct tegra_isp *isp, s32 inv[9])
 {
@@ -1873,8 +1886,13 @@ int tegra124_isp_open(struct tegra_isp *isp, unsigned int width,
 	isp->frames = 0;
 	isp->quiet = false;
 	isp->wb_rec_r = isp->wb_rec_b = 0;
-	WRITE_ONCE(isp->wb_r, 0);
-	WRITE_ONCE(isp->wb_b, 0);
+	/* start from the last settled gains of this sensor, else the recorded ones */
+	{
+		int si = !strcmp(isp->sensor, "imx179");
+
+		WRITE_ONCE(isp->wb_r, isp->good_wb_r[si]);
+		WRITE_ONCE(isp->wb_b, isp->good_wb_b[si]);
+	}
 	isp->cur_gamma = isp->cur_sat = ~0u;
 	isp->cur_wb_r = isp->cur_wb_b = ~0u;
 	isp->cur_tone_cal = isp->cur_bl_cal = isp->cur_ccm_on = -1;
