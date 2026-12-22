@@ -347,6 +347,16 @@ module_param(isp_wb_swap, bool, 0644);
 MODULE_PARM_DESC(isp_wb_swap,
 		 "Tegra124 ISP: the red gain is 0x705 and the blue gain 0x70b (default: blue 0x705, red 0x70b)");
 
+static uint isp_ccm_pct_ov5693 = 100;
+module_param(isp_ccm_pct_ov5693, uint, 0644);
+MODULE_PARM_DESC(isp_ccm_pct_ov5693,
+		 "Tegra124 ISP: strength of the front (OV5693) colour matrix, percent of the stock matrix (default 100)");
+
+static uint isp_ccm_pct_imx179 = 100;
+module_param(isp_ccm_pct_imx179, uint, 0644);
+MODULE_PARM_DESC(isp_ccm_pct_imx179,
+		 "Tegra124 ISP: strength of the rear (IMX179) colour matrix, percent of the stock matrix (default 100)");
+
 static uint isp_ccm_hyst_k = 300;
 module_param(isp_ccm_hyst_k, uint, 0644);
 MODULE_PARM_DESC(isp_ccm_hyst_k,
@@ -474,6 +484,7 @@ struct tegra_isp {
 	s32 ccm_inv[9];
 	/* CCM left in the hardware by the last session: 1 matrix, 0 identity */
 	int hw_ccm_on;
+	u32 cur_ccm_pct;
 	/* output code -> linear light (0..4096) under cur_gamma */
 	u16 lin[256];
 	u32 lin_gamma;
@@ -1075,7 +1086,7 @@ static int isp_emit_params(struct tegra_isp *isp)
 {
 	u32 gamma = isp_gamma, sat = min(isp_saturation, 200u), r, b, cct;
 	bool want_bl, want_tone_cal, want_ccm;
-	unsigned int i, t;
+	unsigned int i, t, pct;
 	int err;
 
 	if (gamma)
@@ -1087,6 +1098,8 @@ static int isp_emit_params(struct tegra_isp *isp)
 	want_bl = isp_bl_cal && isp->cal_has_bl;
 	want_tone_cal = gamma && isp_tone_cal && isp->cal_has_tone;
 	want_ccm = isp_ccm && isp->cal_nccms > 0;
+	pct = min(strcmp(isp->sensor, "imx179") ? isp_ccm_pct_ov5693 :
+		  isp_ccm_pct_imx179, 100u);
 	cct = want_ccm ? isp_ccm_cct(isp, r, b) : 0;
 	/* only follow a real change of light; small AWB steps keep the matrix */
 	if (want_ccm && isp->cur_ccm_on == 1 &&
@@ -1196,14 +1209,22 @@ static int isp_emit_params(struct tegra_isp *isp)
 	}
 
 	if (!err && ((int)want_ccm != isp->cur_ccm_on ||
-		     (want_ccm && cct != isp->cur_ccm_cct)) &&
+		     (want_ccm && (cct != isp->cur_ccm_cct ||
+				   pct != isp->cur_ccm_pct))) &&
 	    (want_ccm || isp->cur_ccm_on == 1 ||
 	     (isp->cur_ccm_on == -1 && isp->hw_ccm_on != 0))) {
 		s32 m[9] = { 4096, 0, 0, 0, 4096, 0, 0, 0, 4096 };
 		u32 w[9];
 
-		if (want_ccm)
+		if (want_ccm) {
 			isp_ccm_interp(isp, cct, m);
+			/* blend towards the identity: m = I + pct * (M - I) */
+			for (i = 0; i < 9; i++) {
+				s32 id = (i % 4) ? 0 : 4096;
+
+				m[i] = id + DIV_ROUND_CLOSEST((m[i] - id) * (s32)pct, 100);
+			}
+		}
 		w[0] = OP_INCR(ISP_CCM, 1);
 		w[1] = 3;
 		w[2] = OP_INCR(ISP_CCM + ISP_CCM_COEF, 6);
@@ -1219,6 +1240,7 @@ static int isp_emit_params(struct tegra_isp *isp)
 			isp->cur_ccm_on = want_ccm;
 			isp->cur_ccm_cct = cct;
 			isp->hw_ccm_on = want_ccm;
+			isp->cur_ccm_pct = pct;
 			isp_ccm_invert(m, isp->ccm_inv);
 		}
 	}

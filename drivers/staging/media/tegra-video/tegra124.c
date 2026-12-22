@@ -27,6 +27,7 @@
 #include <linux/of.h>
 #include <linux/slab.h>
 
+#include <media/v4l2-mediabus.h>
 #include <media/videobuf2-v4l2.h>
 
 #include "host1x-compat.h"
@@ -749,6 +750,11 @@ static bool isp_awb = true;
 module_param(isp_awb, bool, 0644);
 MODULE_PARM_DESC(isp_awb, "Tegra124 ISP: auto white balance (default on)");
 
+static uint isp_awb_margin = 12;
+module_param(isp_awb_margin, uint, 0644);
+MODULE_PARM_DESC(isp_awb_margin,
+		 "Tegra124 ISP: AWB ignores pixels with a channel within this many codes of 0 or 255 (default 12)");
+
 static uint isp_awb_settle = 2;
 module_param(isp_awb_settle, uint, 0644);
 MODULE_PARM_DESC(isp_awb_settle,
@@ -993,7 +999,12 @@ static void tegra124_3a_frame(struct tegra_vi_channel *chan,
 			r = yy + 1436 * v / 1024;
 			g = yy - (352 * u + 731 * v) / 1024;
 			b = yy + 1815 * u / 1024;
-			if (yy < 16 || max3(r, g, b) >= 248 || min3(r, g, b) <= 2)
+			/*
+			 * Pixels the colour matrix pushed near black or white
+			 * can't be undone accurately; they would bias the AWB.
+			 */
+			if (yy < 16 || max3(r, g, b) >= 255 - (int)isp_awb_margin ||
+			    min3(r, g, b) <= (int)isp_awb_margin)
 				continue;
 
 			rl = lin[r];
@@ -1526,6 +1537,33 @@ static int tegra124_vi_start_streaming(struct vb2_queue *vq, u32 count)
 	if (chan->vi->isp) {
 		struct v4l2_subdev *src = tegra_channel_get_remote_source_subdev(chan);
 		struct tegra_isp_vi_shot shot;
+
+		/*
+		 * Re-apply the video format to the sensor: another opener can
+		 * leave the sensor in a different mode, and the ISP warm-up
+		 * then fails with a CSI error.
+		 */
+		if (src && chan->fmtinfo) {
+			struct v4l2_subdev_format sf = {
+				.which = V4L2_SUBDEV_FORMAT_ACTIVE,
+				.pad = 0,
+			};
+
+			v4l2_fill_mbus_format(&sf.format, &chan->format,
+					      chan->fmtinfo->code);
+			ret = v4l2_subdev_call(src, pad, set_fmt, NULL, &sf);
+			if (ret < 0 && ret != -ENOIOCTLCMD)
+				dev_warn(&chan->video.dev,
+					 "sensor format %ux%u not re-applied: %d\n",
+					 chan->format.width, chan->format.height, ret);
+			else if (sf.format.width != chan->format.width ||
+				 sf.format.height != chan->format.height)
+				dev_warn(&chan->video.dev,
+					 "sensor mode %ux%u differs from the video format %ux%u\n",
+					 sf.format.width, sf.format.height,
+					 chan->format.width, chan->format.height);
+			ret = 0;
+		}
 
 		tegra124_isp_set_sensor(chan->vi->isp,
 					src && strstr(src->name, "imx179") ?
