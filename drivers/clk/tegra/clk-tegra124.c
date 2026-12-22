@@ -1295,7 +1295,10 @@ static u32 tegra124_lp0_sclk_pol, tegra124_lp0_sys_rate, tegra124_lp0_disp1, teg
 #define TEGRA124_PLLP_OUTB	0x0a8
 #define TEGRA124_PLLP_OUTC	0x67c
 #define TEGRA124_SCLK_POLICY	0x028
+#define TEGRA124_SCLK_POLICY_MASK (GENMASK(27, 24) | GENMASK(14, 12) | \
+				   GENMASK(10, 8) | GENMASK(6, 4) | GENMASK(2, 0))
 #define TEGRA124_SYS_RATE	0x030
+#define TEGRA124_SYS_RATE_MASK	(BIT(7) | GENMASK(5, 4) | BIT(3) | GENMASK(1, 0))
 #define TEGRA124_SRC_DISP1	0x138
 #define TEGRA124_SRC_DISP2	0x13c
 #define TEGRA124_PLLC_DIV_MASK	(GENMASK(23, 20) | GENMASK(15, 0))
@@ -1374,6 +1377,23 @@ static bool tegra124_clk_lp0_resume(void)
 		v = (readl_relaxed(clk_base + PLLC_BASE) & ~TEGRA124_PLLC_DIV_MASK) |
 		    (tegra124_lp0_pllc_base & TEGRA124_PLLC_DIV_MASK);
 		writel_relaxed(v, clk_base + PLLC_BASE);
+	}
+
+	/*
+	 * TRM 5.7.12 / 5.7.14: restore SCLK_BURST_POLICY (FIQ/IRQ/IDLE/RUN sources and
+	 * auto-wakeup bits, leaving read-only SYS_STATE) and CLK_SYSTEM_RATE (AHB/APB
+	 * dividers). Measured drift on mocha: SCLK 0x20002242->0x20000040, SYSR 0x1->0x0.
+	 */
+	{
+		u32 sclk = (readl_relaxed(clk_base + TEGRA124_SCLK_POLICY) &
+			    ~TEGRA124_SCLK_POLICY_MASK) |
+			   (tegra124_lp0_sclk_pol & TEGRA124_SCLK_POLICY_MASK);
+		u32 sysr = (readl_relaxed(clk_base + TEGRA124_SYS_RATE) &
+			    ~TEGRA124_SYS_RATE_MASK) |
+			   (tegra124_lp0_sys_rate & TEGRA124_SYS_RATE_MASK);
+
+		writel_relaxed(sclk, clk_base + TEGRA124_SCLK_POLICY);
+		writel_relaxed(sysr, clk_base + TEGRA124_SYS_RATE);
 	}
 
 	/* clocks on before their sources and dividers change, then PLLs and rates, then resets */
