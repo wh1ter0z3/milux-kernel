@@ -49,6 +49,20 @@ host1x_reinit_syncpts(struct host1x *host)
 	host->syncpt_ops.reinit(host);
 }
 
+static inline void
+host1x_save_syncpts(struct host1x *host)
+{
+	if (host->syncpt_ops.save)
+		host->syncpt_ops.save(host);
+}
+
+static inline void
+host1x_restore_syncpts(struct host1x *host)
+{
+	if (host->syncpt_ops.restore)
+		host->syncpt_ops.restore(host);
+}
+
 static inline int
 host1x_init_channels(struct host1x *host)
 {

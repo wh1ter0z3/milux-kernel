@@ -54,6 +54,8 @@ int host1x07_init(struct host1x *host)
 	host->syncpt_ops.init		= host1x_soc_init_syncpts;
 	host->syncpt_ops.deinit		= host1x_soc_deinit_syncpts;
 	host->syncpt_ops.reinit		= host1x_soc_reinit_syncpts;
+	host->syncpt_ops.save		= host1x_soc_save_syncpts;
+	host->syncpt_ops.restore	= host1x_soc_restore_syncpts;
 	host->syncpt_ops.request	= host1x_soc_syncpt_request;
 	host->syncpt_ops.release	= host1x_soc_syncpt_release;
 	host->syncpt_ops.reset		= host1x_soc_syncpt_reset;

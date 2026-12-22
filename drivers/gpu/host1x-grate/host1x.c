@@ -9,6 +9,7 @@
 #include <linux/pm_runtime.h>
 
 #include <soc/tegra/common.h>
+#include <soc/tegra/pmc.h>
 
 #include "bus.h"
 #include "host1x.h"
@@ -330,6 +331,12 @@ static int __maybe_unused host1x_runtime_suspend(struct device *dev)
 	struct host1x *host = dev_get_drvdata(dev);
 	int err;
 
+	host1x_save_syncpts(host);
+	if (tegra_pmc_lp0_armed())
+		dev_info(dev, "LP0: host1x-grate syncpts saved (sp0=%u/%u)\n",
+			 host->saved_syncpt_val ? host->saved_syncpt_val[0] : 0,
+			 host->saved_syncpt_thresh ? host->saved_syncpt_thresh[0] : 0);
+
 	err = reset_control_bulk_assert(host->nresets, host->resets);
 	if (err) {
 		dev_err(dev, "failed to assert reset: %d\n", err);
@@ -375,6 +382,11 @@ static int __maybe_unused host1x_runtime_resume(struct device *dev)
 
 	host1x_setup_sid_table(host);
 	host1x_reinit_syncpts(host);
+	host1x_restore_syncpts(host);
+	if (tegra_pmc_lp0_entered())
+		dev_info(dev, "LP0: host1x-grate syncpts restored (sp0=%u/%u)\n",
+			 host->saved_syncpt_val ? host->saved_syncpt_val[0] : 0,
+			 host->saved_syncpt_thresh ? host->saved_syncpt_thresh[0] : 0);
 
 	return 0;
 

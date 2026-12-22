@@ -20,6 +20,15 @@ static int host1x_soc_init_syncpts(struct host1x *host)
 		goto err_destroy_idr;
 	}
 
+	host->saved_syncpt_val = kcalloc(HOST1X_SYNCPTS_NUM, sizeof(u32),
+					 GFP_KERNEL);
+	host->saved_syncpt_thresh = kcalloc(HOST1X_SYNCPTS_NUM, sizeof(u32),
+					    GFP_KERNEL);
+	if (!host->saved_syncpt_val || !host->saved_syncpt_thresh) {
+		err = -ENOMEM;
+		goto err_free_saved;
+	}
+
 	/*
 	 * Create cache for sync points to avoid stalls during allocations
 	 * and to increase locality of the data.
@@ -27,7 +36,7 @@ static int host1x_soc_init_syncpts(struct host1x *host)
 	host->syncpts_slab = KMEM_CACHE(host1x_syncpt, 0);
 	if (!host->syncpts_slab) {
 		err = -ENOMEM;
-		goto err_free_bitmap;
+		goto err_free_saved;
 	}
 
 	host1x_hw_init_syncpts(host);
@@ -42,6 +51,9 @@ static int host1x_soc_init_syncpts(struct host1x *host)
 
 err_destroy_slab:
 	kmem_cache_destroy(host->syncpts_slab);
+err_free_saved:
+	kfree(host->saved_syncpt_thresh);
+	kfree(host->saved_syncpt_val);
 err_free_bitmap:
 	bitmap_free(host->active_syncpts);
 err_destroy_idr:
@@ -62,6 +74,8 @@ static void host1x_soc_deinit_syncpts(struct host1x *host)
 		host1x_hw_syncpt_set_interrupt(host, i, false);
 
 	kmem_cache_destroy(host->syncpts_slab);
+	kfree(host->saved_syncpt_thresh);
+	kfree(host->saved_syncpt_val);
 	bitmap_free(host->active_syncpts);
 	idr_destroy(&host->syncpts);
 }
@@ -69,6 +83,38 @@ static void host1x_soc_deinit_syncpts(struct host1x *host)
 static void host1x_soc_reinit_syncpts(struct host1x *host)
 {
 	host1x_hw_init_syncpts(host);
+}
+
+static void host1x_soc_save_syncpts(struct host1x *host)
+{
+	struct host1x_syncpt *syncpt;
+	unsigned long flags;
+	int id;
+
+	spin_lock_irqsave(&host1x_syncpts_lock, flags);
+	idr_for_each_entry(&host->syncpts, syncpt, id) {
+		host->saved_syncpt_val[id] = host1x_hw_syncpt_value(host, id);
+		host->saved_syncpt_thresh[id] = host1x_hw_syncpt_thresh(host, id);
+	}
+	host->syncpts_saved = true;
+	spin_unlock_irqrestore(&host1x_syncpts_lock, flags);
+}
+
+static void host1x_soc_restore_syncpts(struct host1x *host)
+{
+	struct host1x_syncpt *syncpt;
+	unsigned long flags;
+	int id;
+
+	if (!host->syncpts_saved)
+		return;
+
+	spin_lock_irqsave(&host1x_syncpts_lock, flags);
+	idr_for_each_entry(&host->syncpts, syncpt, id) {
+		host1x_hw_syncpt_set_value(host, id, host->saved_syncpt_val[id]);
+		host1x_hw_syncpt_set_threshold(host, id, host->saved_syncpt_thresh[id]);
+	}
+	spin_unlock_irqrestore(&host1x_syncpts_lock, flags);
 }
 
 static struct host1x_syncpt *

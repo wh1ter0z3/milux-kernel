@@ -219,6 +219,22 @@ struct host1x_soc_syncpt_ops {
 	void (*reinit)(struct host1x *host);
 
 	/**
+	 * @save:
+	 *
+	 * Hook for saving sync point hardware counters and thresholds before
+	 * suspend or reset.
+	 */
+	void (*save)(struct host1x *host);
+
+	/**
+	 * @restore:
+	 *
+	 * Hook for restoring sync point hardware counters and thresholds after
+	 * resume from suspend or reset.
+	 */
+	void (*restore)(struct host1x *host);
+
+	/**
 	 * @request:
 	 *
 	 * Hook to allocate and return one sync point.
@@ -403,6 +419,9 @@ struct host1x {
 	void __iomem *hv_regs;
 	void __iomem *base_regs;
 	unsigned long *active_syncpts;
+	u32 *saved_syncpt_val;
+	u32 *saved_syncpt_thresh;
+	bool syncpts_saved;
 	struct idr syncpts;
 	struct kmem_cache *syncpts_slab;
 	struct completion syncpt_release_complete;
