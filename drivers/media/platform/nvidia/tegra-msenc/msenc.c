@@ -10,31 +10,58 @@
  * This driver currently brings the engine up and provides a self test:
  * it powers the partition, boots the firmware, sends one class method
  * through the falcon's MMIO method window and reports the falcon state.
- * Job submission will be added on top.
+ *
+ * For bringing up encoding, debugfs (tegra-msenc/) offers a raw job path:
+ * a DMA work area the test program fills and reads back ("mem", supports
+ * read/write and mmap; base address in "iova"), a list of class methods
+ * ("methods", one "method value" pair per line, both hex; a value
+ * "m+OFFSET" is the work area address plus OFFSET in the 256-byte units
+ * the buffer methods take), and "run", which sends the methods through
+ * the method window, waits for the engine to go idle and leaves the
+ * falcon state in "run". "reset" forces a hardware reset and firmware
+ * reboot.
  *
  * The engine is only powered when the "enable" module parameter is set.
  */
 
 #include <linux/clk.h>
+#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
 #include <linux/firmware.h>
+#include <linux/highmem.h>
+#include <linux/iommu.h>
 #include <linux/iopoll.h>
+#include <linux/miscdevice.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/pci_ids.h>
 #include <linux/platform_device.h>
+#include <linux/pm_opp.h>
 #include <linux/pm_runtime.h>
 #include <linux/reset.h>
+#include <linux/scatterlist.h>
+#include <linux/slab.h>
+#include <linux/seq_file.h>
+#include <linux/sizes.h>
+#include <linux/string.h>
 #include <linux/sysfs.h>
+#include <linux/uaccess.h>
+
+#include "tegra-msenc-uapi.h"
+#include <linux/vmalloc.h>
 
 #include <soc/tegra/pmc.h>
 
 #define MSENC_FIRMWARE			"nvidia/tegra124/nvenc.bin"
-#define MSENC_CLK_RATE			300000000UL
+#define MSENC_CLK_RATE_DEFAULT		300000000UL
+#define MSENC_CLK_RATE_MIN		120000000UL
+#define MSENC_CLK_RATE_NOM_MAX		348000000UL
+#define MSENC_CLK_RATE_ABS_MAX		528000000UL
 #define MSENC_AUTOSUSPEND_MS		500
 #define MSENC_TIMEOUT_US		100000
 
@@ -84,9 +111,50 @@
 #define NVENC_SET_APPLICATION_ID	0x200
 #define  NVENC_APPLICATION_ID_H264	1
 
+/* debugfs job path */
+#define MSENC_JOB_MAX_METHODS		64
+#define MSENC_JOB_TIMEOUT_US		2000000
+#define MSENC_WORK_SIZE_MAX		SZ_128M
+
+/* Fixed 16 MiB-aligned IOVAs inside our dedicated SMMU paging domain */
+#define MSENC_FW_IOVA			0x10000000UL
+#define MSENC_WORK_IOVA			0x20000000UL
+
+static unsigned int msenc_work_size = SZ_4M;
+module_param_named(work_size, msenc_work_size, uint, 0444);
+MODULE_PARM_DESC(work_size, "Size of the debugfs DMA work area (bytes)");
+
 static bool msenc_enable;
 module_param_named(enable, msenc_enable, bool, 0644);
 MODULE_PARM_DESC(enable, "Allow powering up the engine (default: off)");
+
+static unsigned long msenc_clk_rate = MSENC_CLK_RATE_DEFAULT;
+module_param_named(clk_rate, msenc_clk_rate, ulong, 0644);
+MODULE_PARM_DESC(clk_rate, "Target MSENC clock rate in Hz (default: 300000000)");
+
+static bool msenc_allow_oc;
+module_param_named(allow_oc, msenc_allow_oc, bool, 0644);
+MODULE_PARM_DESC(allow_oc, "Allow clk_rate > 348 MHz when no OPP table is present");
+
+static unsigned int msenc_irqdest = FALCON_IRQ_EXT(0xff) | FALCON_IRQ_SWGEN1 |
+				    FALCON_IRQ_SWGEN0 | FALCON_IRQ_EXTERR |
+				    FALCON_IRQ_HALT;
+module_param_named(irqdest, msenc_irqdest, uint, 0644);
+MODULE_PARM_DESC(irqdest, "FALCON_IRQDEST value (default: 0xfff0, host gets EXT)");
+
+static unsigned int msenc_irqmset = FALCON_IRQ_EXT(0xff) | FALCON_IRQ_SWGEN1 |
+				    FALCON_IRQ_SWGEN0 | FALCON_IRQ_EXTERR |
+				    FALCON_IRQ_HALT | FALCON_IRQ_WDTMR;
+module_param_named(irqmset, msenc_irqmset, uint, 0644);
+
+/*
+ * THI INCR_SYNCPT (offset 0x000) armed before the methods, as stock's job
+ * does (0x114: increment syncpoint 20 on OP_DONE). 0 = off. Test value
+ * 0x11f: OP_DONE on syncpoint 31.
+ */
+static unsigned int msenc_thi_incr;
+module_param_named(thi_incr, msenc_thi_incr, uint, 0644);
+MODULE_PARM_DESC(irqmset, "FALCON_IRQMSET value");
 
 struct msenc_fw_bin_header {
 	__le32 magic;
@@ -117,19 +185,45 @@ struct tegra_msenc {
 	struct reset_control *rst;
 	struct reset_control *rst_mc;
 	struct tegra_pmc *pmc;
+	struct iommu_group *iommu_group;
+	struct iommu_domain *iommu_domain;
+	bool has_opp;
+	unsigned long cur_rate;
 
-	/* serialises self tests and the firmware load */
+	/* serialises self tests, firmware load, reset and jobs */
 	struct mutex lock;
 
 	/* firmware image, copied for the falcon's DMA engine */
 	void *fw_virt;
+	dma_addr_t fw_phys;
 	dma_addr_t fw_iova;
 	size_t fw_size;
+	bool fw_iommu_mapped;
 	u32 fw_bin_data;
 	struct msenc_fw_segment fw_code;
 	struct msenc_fw_segment fw_data;
 
 	char result[256];
+
+	/* debugfs job path, under the lock */
+	struct dentry *debugfs;
+	struct page **work_pages;
+	unsigned long work_nr_pages;
+	struct sg_table work_sgt;
+	bool work_is_sg;
+	void *work_virt;	/* coherent fallback only */
+	dma_addr_t work_iova;
+	size_t work_size;
+	unsigned int num_methods;
+	u32 method[MSENC_JOB_MAX_METHODS];
+	u32 value[MSENC_JOB_MAX_METHODS];
+	u32 value_offset[MSENC_JOB_MAX_METHODS];	/* ~0: literal */
+	char job_result[512];
+	s64 last_hw_us;
+	const struct tegra_msenc_job *cur_job;
+	struct miscdevice misc;
+	atomic_t misc_open;
+	bool needs_reset;
 };
 
 static u32 msenc_readl(struct tegra_msenc *msenc, unsigned int offset)
@@ -149,6 +243,59 @@ static int msenc_wait_idle(struct tegra_msenc *msenc)
 
 	return readl_poll_timeout(msenc->regs + FALCON_IDLESTATE, value,
 				  value == 0, 10, MSENC_TIMEOUT_US);
+}
+
+static unsigned long msenc_target_rate(struct tegra_msenc *msenc)
+{
+	unsigned long rate = clamp(msenc_clk_rate, MSENC_CLK_RATE_MIN,
+				   MSENC_CLK_RATE_ABS_MAX);
+
+	if (!msenc->has_opp && !msenc_allow_oc && rate > MSENC_CLK_RATE_NOM_MAX)
+		rate = MSENC_CLK_RATE_NOM_MAX;
+
+	return rate;
+}
+
+static int msenc_apply_rate(struct tegra_msenc *msenc)
+{
+	unsigned long rate = msenc_target_rate(msenc);
+	struct clk *parent = clk_get_parent(msenc->clk);
+	bool scaling_up = rate > msenc->cur_rate;
+	int err;
+
+	/*
+	 * When scaling up with an OPP table (pd_core), vote voltage before
+	 * raising pll_c3; when scaling down, lower pll_c3 before dropping
+	 * voltage. tegra_clk_msenc lacks CLK_SET_RATE_PARENT, and pll_c3 has
+	 * no other consumers on Tegra124.
+	 */
+	if (msenc->has_opp && scaling_up) {
+		err = dev_pm_opp_set_rate(msenc->dev, rate);
+		if (err < 0)
+			goto out_err;
+	}
+
+	if (parent) {
+		err = clk_set_rate(parent, rate);
+		if (err < 0)
+			dev_warn(msenc->dev,
+				 "parent clk_set_rate(%lu) failed: %d\n",
+				 rate, err);
+	}
+
+	if (msenc->has_opp && !scaling_up)
+		err = dev_pm_opp_set_rate(msenc->dev, rate);
+	else
+		err = clk_set_rate(msenc->clk, rate);
+
+out_err:
+	if (err < 0) {
+		dev_err(msenc->dev, "failed to set rate %lu Hz: %d\n", rate, err);
+		return err;
+	}
+
+	msenc->cur_rate = clk_get_rate(msenc->clk);
+	return 0;
 }
 
 static bool msenc_fw_range_ok(size_t fw_size, u32 base,
@@ -208,12 +355,28 @@ static int msenc_load_firmware(struct tegra_msenc *msenc)
 		goto invalid;
 
 	/* whole 256-byte blocks are read past the end of each segment */
-	msenc->fw_size = ALIGN(fw->size, 256);
+	msenc->fw_size = PAGE_ALIGN(ALIGN(fw->size, 256));
 	msenc->fw_virt = dma_alloc_coherent(msenc->dev, msenc->fw_size,
-					    &msenc->fw_iova, GFP_KERNEL);
+					    &msenc->fw_phys, GFP_KERNEL);
 	if (!msenc->fw_virt) {
 		err = -ENOMEM;
 		goto release;
+	}
+
+	if (msenc->iommu_domain) {
+		err = iommu_map(msenc->iommu_domain, MSENC_FW_IOVA,
+				msenc->fw_phys, msenc->fw_size,
+				IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
+		if (err < 0) {
+			dma_free_coherent(msenc->dev, msenc->fw_size,
+					  msenc->fw_virt, msenc->fw_phys);
+			msenc->fw_virt = NULL;
+			goto release;
+		}
+		msenc->fw_iova = MSENC_FW_IOVA;
+		msenc->fw_iommu_mapped = true;
+	} else {
+		msenc->fw_iova = msenc->fw_phys;
 	}
 
 	/* the falcon reads the image as little-endian words */
@@ -242,8 +405,14 @@ static void msenc_free_firmware(struct tegra_msenc *msenc)
 	if (!msenc->fw_virt)
 		return;
 
+	if (msenc->fw_iommu_mapped) {
+		iommu_unmap(msenc->iommu_domain, msenc->fw_iova,
+			    msenc->fw_size);
+		msenc->fw_iommu_mapped = false;
+	}
+
 	dma_free_coherent(msenc->dev, msenc->fw_size, msenc->fw_virt,
-			  msenc->fw_iova);
+			  msenc->fw_phys);
 	msenc->fw_virt = NULL;
 }
 
@@ -305,12 +474,8 @@ static int msenc_boot(struct tegra_msenc *msenc)
 		return err;
 	}
 
-	msenc_writel(msenc, FALCON_IRQ_EXT(0xff) | FALCON_IRQ_SWGEN1 |
-		     FALCON_IRQ_SWGEN0 | FALCON_IRQ_EXTERR | FALCON_IRQ_HALT |
-		     FALCON_IRQ_WDTMR, FALCON_IRQMSET);
-	msenc_writel(msenc, FALCON_IRQ_EXT(0xff) | FALCON_IRQ_SWGEN1 |
-		     FALCON_IRQ_SWGEN0 | FALCON_IRQ_EXTERR | FALCON_IRQ_HALT,
-		     FALCON_IRQDEST);
+	msenc_writel(msenc, msenc_irqmset, FALCON_IRQMSET);
+	msenc_writel(msenc, msenc_irqdest, FALCON_IRQDEST);
 	msenc_writel(msenc, FALCON_ITFEN_MTHDEN | FALCON_ITFEN_CTXEN,
 		     FALCON_ITFEN);
 
@@ -325,26 +490,69 @@ static int msenc_boot(struct tegra_msenc *msenc)
 		return err < 0 ? err : -EIO;
 	}
 
-	dev_info(msenc->dev, "falcon booted, HWCFG %#x OS %#x\n", hwcfg,
-		 msenc_readl(msenc, FALCON_OS));
+	msenc->needs_reset = false;
+	dev_info(msenc->dev, "falcon booted, HWCFG %#x OS %#x clk %lu Hz\n",
+		 hwcfg, msenc_readl(msenc, FALCON_OS),
+		 clk_get_rate(msenc->clk));
 
 	return 0;
+}
+
+static int msenc_reset_and_reboot(struct tegra_msenc *msenc)
+{
+	int err;
+
+	dev_info(msenc->dev, "resetting MSENC falcon\n");
+
+	/* flush and block the memory client before asserting engine reset */
+	if (msenc->rst_mc) {
+		err = reset_control_assert(msenc->rst_mc);
+		if (err < 0)
+			return err;
+	}
+	err = reset_control_assert(msenc->rst);
+	if (err < 0)
+		goto deassert_mc;
+
+	usleep_range(20, 40);
+
+	err = reset_control_deassert(msenc->rst);
+	if (err < 0)
+		goto deassert_mc;
+
+	usleep_range(20, 40);
+
+deassert_mc:
+	if (msenc->rst_mc)
+		reset_control_deassert(msenc->rst_mc);
+	if (err < 0)
+		return err;
+
+	usleep_range(20, 40);
+
+	return msenc_boot(msenc);
 }
 
 static void msenc_power_off(struct tegra_msenc *msenc)
 {
 	/* flush and block the memory client before the partition goes */
-	reset_control_assert(msenc->rst_mc);
+	if (msenc->rst_mc)
+		reset_control_assert(msenc->rst_mc);
 	reset_control_assert(msenc->rst);
 	usleep_range(10, 20);
 
-	if (!msenc->dev->pm_domain)
-		tegra_pmc_powergate_power_off(msenc->pmc, TEGRA_POWERGATE_MPE);
+	/*
+	 * Always powergate MPE via PMC directly: if DT attaches pd_core for
+	 * vdd_core voltage DVFS, dev->pm_domain is a voltage-only genpd and
+	 * does not control the MPE power partition.
+	 */
+	tegra_pmc_powergate_power_off(msenc->pmc, TEGRA_POWERGATE_MPE);
 
 	clk_disable_unprepare(msenc->clk);
 
 	reset_control_release(msenc->rst);
-	reset_control_release(msenc->rst_mc);
+	if (msenc->rst_mc)
+		reset_control_release(msenc->rst_mc);
 }
 
 static int msenc_runtime_suspend(struct device *dev)
@@ -362,46 +570,45 @@ static int msenc_runtime_resume(struct device *dev)
 	struct tegra_msenc *msenc = dev_get_drvdata(dev);
 	int err;
 
-	/* nothing but the self test resumes us; it checks this first */
 	if (!msenc_enable || !msenc->fw_virt)
 		return -EPERM;
 
-	err = reset_control_acquire(msenc->rst_mc);
-	if (err < 0)
-		return err;
+	if (msenc->rst_mc) {
+		err = reset_control_acquire(msenc->rst_mc);
+		if (err < 0)
+			return err;
+	}
 
 	err = reset_control_acquire(msenc->rst);
 	if (err < 0)
 		goto release_mc;
 
-	err = reset_control_assert(msenc->rst_mc);
-	if (err < 0)
-		goto release;
-
-	err = clk_set_rate(msenc->clk, MSENC_CLK_RATE);
-	if (err < 0)
-		goto release;
-
-	if (!dev->pm_domain) {
-		/* returns with the clock enabled and the reset deasserted */
-		err = tegra_pmc_powergate_sequence_power_up(msenc->pmc,
-							    TEGRA_POWERGATE_MPE,
-							    msenc->clk,
-							    msenc->rst);
+	if (msenc->rst_mc) {
+		err = reset_control_assert(msenc->rst_mc);
 		if (err < 0)
 			goto release;
-	} else {
-		err = clk_prepare_enable(msenc->clk);
-		if (err < 0)
-			goto release;
-
-		usleep_range(10, 20);
-		reset_control_deassert(msenc->rst);
 	}
 
-	err = reset_control_deassert(msenc->rst_mc);
+	err = msenc_apply_rate(msenc);
 	if (err < 0)
-		goto power_off;
+		goto release;
+
+	/*
+	 * Always power-up MPE via PMC (pd_core, if attached, only manages
+	 * vdd_core voltage). Returns with clock enabled and reset deasserted.
+	 */
+	err = tegra_pmc_powergate_sequence_power_up(msenc->pmc,
+						    TEGRA_POWERGATE_MPE,
+						    msenc->clk,
+						    msenc->rst);
+	if (err < 0)
+		goto release;
+
+	if (msenc->rst_mc) {
+		err = reset_control_deassert(msenc->rst_mc);
+		if (err < 0)
+			goto power_off;
+	}
 
 	usleep_range(10, 20);
 
@@ -421,7 +628,8 @@ power_off:
 release:
 	reset_control_release(msenc->rst);
 release_mc:
-	reset_control_release(msenc->rst_mc);
+	if (msenc->rst_mc)
+		reset_control_release(msenc->rst_mc);
 	return err;
 }
 
@@ -471,6 +679,15 @@ static int msenc_selftest(struct tegra_msenc *msenc)
 		goto fail;
 	}
 
+	if (msenc->needs_reset || msenc_readl(msenc, FALCON_IDLESTATE) != 0) {
+		err = msenc_reset_and_reboot(msenc);
+		if (err < 0) {
+			pm_runtime_mark_last_busy(dev);
+			pm_runtime_put_autosuspend(dev);
+			goto fail;
+		}
+	}
+
 	msenc_report(msenc, "booted", &len);
 
 	/* start from a clean interrupt status, nothing services it */
@@ -492,6 +709,9 @@ static int msenc_selftest(struct tegra_msenc *msenc)
 		     (irqstat & FALCON_IRQ_ERRORS)))
 		err = -EIO;
 
+	if (err < 0)
+		msenc->needs_reset = true;
+
 	pm_runtime_mark_last_busy(dev);
 	pm_runtime_put_autosuspend(dev);
 
@@ -509,6 +729,969 @@ fail:
 	dev_err(dev, "self test failed: %d\n", err);
 
 	return err;
+}
+
+static void msenc_work_free(struct tegra_msenc *msenc)
+{
+	unsigned long i;
+
+	if (msenc->work_is_sg) {
+		iommu_unmap(msenc->iommu_domain, msenc->work_iova,
+			    msenc->work_size);
+		dma_unmap_sgtable(msenc->dev, &msenc->work_sgt,
+				  DMA_BIDIRECTIONAL, 0);
+		sg_free_table(&msenc->work_sgt);
+		for (i = 0; i < msenc->work_nr_pages; i++)
+			__free_page(msenc->work_pages[i]);
+		kvfree(msenc->work_pages);
+		msenc->work_pages = NULL;
+		msenc->work_nr_pages = 0;
+		msenc->work_is_sg = false;
+	} else if (msenc->work_virt) {
+		dma_free_coherent(msenc->dev, msenc->work_size,
+				  msenc->work_virt, msenc->work_iova);
+		msenc->work_virt = NULL;
+	}
+
+	msenc->work_iova = 0;
+	msenc->work_size = 0;
+}
+
+static int msenc_work_alloc(struct tegra_msenc *msenc)
+{
+	unsigned long nr_pages, i;
+	size_t size, mapped;
+	int err;
+
+	if (msenc->work_is_sg || msenc->work_virt)
+		return 0;
+
+	size = PAGE_ALIGN(clamp_t(size_t, msenc_work_size, PAGE_SIZE,
+				  MSENC_WORK_SIZE_MAX));
+	nr_pages = size >> PAGE_SHIFT;
+
+	/*
+	 * tegra-smmu defaults every device to IOMMU_DOMAIN_IDENTITY. When we
+	 * have a dedicated paging domain, allocate scattered pages (HighMem
+	 * friendly, zero CMA, zero vmalloc) and map them at one contiguous
+	 * 16 MiB-aligned IOVA (MSENC_WORK_IOVA).
+	 */
+	if (msenc->iommu_domain) {
+		msenc->work_pages = kvcalloc(nr_pages, sizeof(struct page *),
+					     GFP_KERNEL);
+		if (!msenc->work_pages)
+			return -ENOMEM;
+
+		for (i = 0; i < nr_pages; i++) {
+			msenc->work_pages[i] = alloc_page(GFP_HIGHUSER |
+							  __GFP_ZERO);
+			if (!msenc->work_pages[i]) {
+				err = -ENOMEM;
+				goto err_pages;
+			}
+		}
+
+		err = sg_alloc_table_from_pages(&msenc->work_sgt,
+						msenc->work_pages, nr_pages,
+						0, size, GFP_KERNEL);
+		if (err < 0)
+			goto err_pages;
+
+		/*
+		 * Unmanaged domain + dma_direct cache maintenance contract:
+		 * On Tegra124 (CONFIG_ARM_DMA_USE_IOMMU off, tegra-smmu default
+		 * IDENTITY), dma_map_sgtable() only fills sg->dma_address via
+		 * phys_to_dma() and performs CPU cache maintenance — it does
+		 * NOT create a second IOMMU mapping. Our paging domain owns
+		 * the SMMU mapping (MSENC_WORK_IOVA), and sync_sgtable calls
+		 * maintain CPU<->RAM coherency on that table.
+		 */
+		err = dma_map_sgtable(msenc->dev, &msenc->work_sgt,
+				      DMA_BIDIRECTIONAL, 0);
+		if (err < 0) {
+			sg_free_table(&msenc->work_sgt);
+			goto err_pages;
+		}
+
+		mapped = iommu_map_sg(msenc->iommu_domain, MSENC_WORK_IOVA,
+				      msenc->work_sgt.sgl,
+				      msenc->work_sgt.orig_nents,
+				      IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
+		if (mapped < size) {
+			if (mapped)
+				iommu_unmap(msenc->iommu_domain,
+					    MSENC_WORK_IOVA, mapped);
+			dma_unmap_sgtable(msenc->dev, &msenc->work_sgt,
+					  DMA_BIDIRECTIONAL, 0);
+			sg_free_table(&msenc->work_sgt);
+			err = -ENOMEM;
+			goto err_pages;
+		}
+
+		msenc->work_nr_pages = nr_pages;
+		msenc->work_size = size;
+		msenc->work_iova = MSENC_WORK_IOVA;
+		msenc->work_is_sg = true;
+
+		dev_info(msenc->dev,
+			 "work buffer (SMMU SG): %zu bytes (%lu pages, %u sgl) @ iova %pad\n",
+			 msenc->work_size, nr_pages,
+			 msenc->work_sgt.orig_nents, &msenc->work_iova);
+		return 0;
+
+err_pages:
+		while (i--)
+			__free_page(msenc->work_pages[i]);
+		kvfree(msenc->work_pages);
+		msenc->work_pages = NULL;
+		return err;
+	}
+
+	/* Fallback for non-SMMU devices */
+	msenc->work_size = size;
+	msenc->work_virt = dma_alloc_coherent(msenc->dev, msenc->work_size,
+					      &msenc->work_iova, GFP_KERNEL);
+	if (!msenc->work_virt) {
+		msenc->work_size = 0;
+		return -ENOMEM;
+	}
+
+	dev_info(msenc->dev, "work buffer (coherent): %zu bytes @ iova %pad\n",
+		 msenc->work_size, &msenc->work_iova);
+	return 0;
+}
+
+static void msenc_work_sync_for_device(struct tegra_msenc *msenc)
+{
+	if (msenc->work_is_sg)
+		dma_sync_sgtable_for_device(msenc->dev, &msenc->work_sgt,
+					    DMA_BIDIRECTIONAL);
+}
+
+static void msenc_work_sync_for_cpu(struct tegra_msenc *msenc)
+{
+	if (msenc->work_is_sg)
+		dma_sync_sgtable_for_cpu(msenc->dev, &msenc->work_sgt,
+					 DMA_BIDIRECTIONAL);
+}
+
+/* send the method list, wait for idle; the falcon state goes to job_result */
+/* cache maintenance for part of the SG work area */
+static void msenc_work_sync_range(struct tegra_msenc *msenc, u32 offset,
+				  u32 size, bool to_device)
+{
+	struct scatterlist *sg;
+	u64 pos = 0, end = (u64)offset + size;
+	unsigned int i;
+
+	if (!msenc->work_is_sg || !size)
+		return;
+
+	for_each_sgtable_dma_sg(&msenc->work_sgt, sg, i) {
+		u64 s0 = pos, s1 = pos + sg_dma_len(sg);
+		u64 a = max_t(u64, s0, offset), b = min_t(u64, s1, end);
+
+		if (a < b) {
+			if (to_device)
+				dma_sync_single_range_for_device(msenc->dev,
+					sg_dma_address(sg), a - s0, b - a,
+					DMA_BIDIRECTIONAL);
+			else
+				dma_sync_single_range_for_cpu(msenc->dev,
+					sg_dma_address(sg), a - s0, b - a,
+					DMA_BIDIRECTIONAL);
+		}
+		pos = s1;
+		if (pos >= end)
+			break;
+	}
+}
+
+static void msenc_job_sync(struct tegra_msenc *msenc, bool to_device)
+{
+	const struct tegra_msenc_job *job = msenc->cur_job;
+	unsigned int i, n;
+
+	n = job ? (to_device ? job->num_to_device : job->num_from_device) : 0;
+	if (!job || (!job->num_to_device && !job->num_from_device)) {
+		if (to_device)
+			msenc_work_sync_for_device(msenc);
+		else
+			msenc_work_sync_for_cpu(msenc);
+		return;
+	}
+	for (i = 0; i < n; i++) {
+		const struct tegra_msenc_range *r = to_device ?
+			&job->to_device[i] : &job->from_device[i];
+
+		msenc_work_sync_range(msenc, r->offset, r->size, to_device);
+	}
+}
+
+static int msenc_job_run(struct tegra_msenc *msenc)
+{
+	struct device *dev = msenc->dev;
+	u32 cpuctl, irqstat, value;
+	ktime_t t0, t1, t2, t3;
+	s64 sync_dev_us, hw_us, sync_cpu_us;
+	unsigned int i;
+	size_t len = 0;
+	int err;
+
+	msenc->job_result[0] = '\0';
+
+	if (!msenc_enable)
+		return -EPERM;
+
+	err = msenc_load_firmware(msenc);
+	if (err < 0)
+		return err;
+
+	err = msenc_work_alloc(msenc);
+	if (err < 0)
+		return err;
+
+	err = pm_runtime_resume_and_get(dev);
+	if (err < 0) {
+		pm_runtime_set_suspended(dev);
+		return err;
+	}
+
+	/* update clock if user changed clk_rate while active */
+	if (msenc->cur_rate != msenc_target_rate(msenc)) {
+		err = msenc_apply_rate(msenc);
+		if (err < 0)
+			goto put;
+	}
+
+	/* recover cleanly if a previous run wedged or halted the falcon */
+	cpuctl = msenc_readl(msenc, FALCON_CPUCTL);
+	if (msenc->needs_reset ||
+	    (cpuctl & FALCON_CPUCTL_HALTED) ||
+	    msenc_readl(msenc, FALCON_IDLESTATE) != 0) {
+		err = msenc_reset_and_reboot(msenc);
+		if (err < 0)
+			goto put;
+	}
+
+	t0 = ktime_get();
+	msenc_job_sync(msenc, true);
+	t1 = ktime_get();
+
+	msenc_writel(msenc, msenc_readl(msenc, FALCON_IRQSTAT), FALCON_IRQSCLR);
+
+	if (msenc_thi_incr)
+		msenc_writel(msenc, msenc_thi_incr, 0x000);	/* THI INCR_SYNCPT */
+
+	for (i = 0; i < msenc->num_methods; i++) {
+		value = msenc->value[i];
+		if (msenc->value_offset[i] != ~0u)
+			value = (msenc->work_iova + msenc->value_offset[i]) >> 8;
+
+		msenc_writel(msenc, msenc->method[i] >> 2,
+			     FALCON_UCLASS_METHOD_OFFSET);
+		msenc_writel(msenc, value, FALCON_UCLASS_METHOD_DATA);
+
+		/*
+		 * The firmware signals the end of EXECUTE with SWGEN0 (the
+		 * interrupt that increments the syncpoint) and stays busy
+		 * until the interrupt is cleared.
+		 */
+		err = readl_poll_timeout(msenc->regs + FALCON_IDLESTATE, value,
+					 value == 0 ||
+					 (msenc_readl(msenc, FALCON_IRQSTAT) &
+					  (FALCON_IRQ_SWGEN0 | FALCON_IRQ_ERRORS)),
+					 10, MSENC_JOB_TIMEOUT_US);
+		if (err < 0)
+			break;
+
+		irqstat = msenc_readl(msenc, FALCON_IRQSTAT);
+		if (irqstat & FALCON_IRQ_ERRORS)
+			break;
+	}
+
+	t2 = ktime_get();
+	cpuctl = msenc_readl(msenc, FALCON_CPUCTL);
+	irqstat = msenc_readl(msenc, FALCON_IRQSTAT);
+	msenc_writel(msenc, irqstat, FALCON_IRQSCLR);
+	usleep_range(100, 200);
+	if (!err && ((cpuctl & FALCON_CPUCTL_HALTED) ||
+		     (irqstat & FALCON_IRQ_ERRORS)))
+		err = -EIO;
+
+	msenc_job_sync(msenc, false);
+	t3 = ktime_get();
+
+	sync_dev_us = ktime_us_delta(t1, t0);
+	hw_us = ktime_us_delta(t2, t1);
+	msenc->last_hw_us = hw_us;
+	sync_cpu_us = ktime_us_delta(t3, t2);
+
+	len += scnprintf(msenc->job_result + len,
+			 sizeof(msenc->job_result) - len,
+			 "methods %u/%u, %lld us, err %d (clk %lu sync_d %lld sync_c %lld)\n",
+			 i, msenc->num_methods, hw_us, err,
+			 clk_get_rate(msenc->clk), sync_dev_us, sync_cpu_us);
+	len += scnprintf(msenc->job_result + len,
+			 sizeof(msenc->job_result) - len,
+			 "cpuctl %#x idle (after irq clear) %#x irqstat %#x mbox %#x %#x os %#x\n",
+			 cpuctl, msenc_readl(msenc, FALCON_IDLESTATE), irqstat,
+			 msenc_readl(msenc, FALCON_MAILBOX0),
+			 msenc_readl(msenc, FALCON_MAILBOX1),
+			 msenc_readl(msenc, FALCON_OS));
+	if (err < 0)
+		dev_warn(dev, "job: %s", msenc->job_result);
+	else if (msenc->cur_job)
+		dev_dbg(dev, "job: %s", msenc->job_result);	/* one per frame */
+	else
+		dev_info(dev, "job: %s", msenc->job_result);
+
+	/*
+	 * Reset immediately on timeout, halt, or falcon error so the engine
+	 * never stays wedged in IDLESTATE=0x2001 across jobs.
+	 */
+	if (err < 0 || msenc_readl(msenc, FALCON_IDLESTATE) != 0) {
+		int rerr = msenc_reset_and_reboot(msenc);
+
+		if (rerr < 0)
+			msenc->needs_reset = true;
+	}
+
+put:
+	pm_runtime_mark_last_busy(dev);
+	pm_runtime_put_autosuspend(dev);
+
+	return err;
+}
+
+static ssize_t msenc_methods_write(struct file *file, const char __user *ubuf,
+				   size_t count, loff_t *ppos)
+{
+	struct tegra_msenc *msenc = file->private_data;
+	char *buf, *line, *cur;
+	unsigned int n = 0;
+	int err = 0;
+
+	if (count > PAGE_SIZE)
+		return -E2BIG;
+
+	buf = memdup_user_nul(ubuf, count);
+	if (IS_ERR(buf))
+		return PTR_ERR(buf);
+
+	mutex_lock(&msenc->lock);
+
+	cur = buf;
+	while ((line = strsep(&cur, "\n")) != NULL) {
+		char *mthd, *val;
+		u32 m, v, off = ~0u;
+
+		mthd = strsep(&line, " \t");
+		if (!mthd || !*mthd || *mthd == '#')
+			continue;
+
+		val = line ? skip_spaces(line) : NULL;
+		if (!val || !*val || n == MSENC_JOB_MAX_METHODS) {
+			err = -EINVAL;
+			break;
+		}
+
+		err = kstrtou32(mthd, 16, &m);
+		if (err)
+			break;
+
+		if (!strncmp(val, "m+", 2)) {
+			err = kstrtou32(strim(val + 2), 16, &off);
+			v = 0;
+		} else {
+			err = kstrtou32(strim(val), 16, &v);
+		}
+		if (err)
+			break;
+
+		if (m & 3 || m > 0xffc ||
+		    (off != ~0u && (off & 0xff || off >= msenc_work_size))) {
+			err = -EINVAL;
+			break;
+		}
+
+		msenc->method[n] = m;
+		msenc->value[n] = v;
+		msenc->value_offset[n] = off;
+		n++;
+	}
+
+	if (!err)
+		msenc->num_methods = n;
+
+	mutex_unlock(&msenc->lock);
+	kfree(buf);
+
+	return err ? err : count;
+}
+
+static ssize_t msenc_methods_read(struct file *file, char __user *ubuf,
+				  size_t count, loff_t *ppos)
+{
+	struct tegra_msenc *msenc = file->private_data;
+	size_t len = 0, size = MSENC_JOB_MAX_METHODS * 24;
+	unsigned int i;
+	ssize_t ret;
+	char *buf;
+
+	buf = kmalloc(size, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	mutex_lock(&msenc->lock);
+	for (i = 0; i < msenc->num_methods; i++) {
+		if (msenc->value_offset[i] != ~0u)
+			len += scnprintf(buf + len, size - len, "%03x m+%x\n",
+					 msenc->method[i],
+					 msenc->value_offset[i]);
+		else
+			len += scnprintf(buf + len, size - len, "%03x %x\n",
+					 msenc->method[i], msenc->value[i]);
+	}
+	mutex_unlock(&msenc->lock);
+
+	ret = simple_read_from_buffer(ubuf, count, ppos, buf, len);
+	kfree(buf);
+
+	return ret;
+}
+
+static const struct file_operations msenc_methods_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.read = msenc_methods_read,
+	.write = msenc_methods_write,
+	.llseek = default_llseek,
+};
+
+static ssize_t msenc_mem_rw_sg(struct tegra_msenc *msenc, char __user *ubuf,
+			       size_t count, loff_t *ppos, bool write)
+{
+	size_t done = 0;
+	char *tmp;
+
+	if (*ppos < 0 || *ppos >= msenc->work_size)
+		return write && count ? -ENOSPC : 0;
+
+	count = min_t(size_t, count, msenc->work_size - *ppos);
+	if (!count)
+		return 0;
+
+	tmp = (char *)__get_free_page(GFP_KERNEL);
+	if (!tmp)
+		return -ENOMEM;
+
+	while (done < count) {
+		loff_t pos = *ppos + done;
+		unsigned long idx = pos >> PAGE_SHIFT;
+		unsigned int off = pos & ~PAGE_MASK;
+		size_t chunk = min_t(size_t, count - done, PAGE_SIZE - off);
+
+		if (write) {
+			if (copy_from_user(tmp, ubuf + done, chunk)) {
+				free_page((unsigned long)tmp);
+				return done ? done : -EFAULT;
+			}
+			memcpy_to_page(msenc->work_pages[idx], off, tmp, chunk);
+		} else {
+			memcpy_from_page(tmp, msenc->work_pages[idx], off, chunk);
+			if (copy_to_user(ubuf + done, tmp, chunk)) {
+				free_page((unsigned long)tmp);
+				return done ? done : -EFAULT;
+			}
+		}
+		done += chunk;
+	}
+
+	free_page((unsigned long)tmp);
+	*ppos += done;
+	return done;
+}
+
+static ssize_t msenc_mem_rw(struct file *file, char __user *ubuf,
+			    size_t count, loff_t *ppos, bool write)
+{
+	struct tegra_msenc *msenc = file->private_data;
+	ssize_t ret;
+
+	mutex_lock(&msenc->lock);
+
+	ret = msenc_work_alloc(msenc);
+	if (ret < 0)
+		goto unlock;
+
+	if (msenc->work_is_sg) {
+		ret = msenc_mem_rw_sg(msenc, ubuf, count, ppos, write);
+	} else if (write) {
+		if (*ppos < 0 || *ppos >= msenc->work_size) {
+			ret = count ? -ENOSPC : 0;
+			goto unlock;
+		}
+
+		count = min_t(size_t, count, msenc->work_size - *ppos);
+		if (copy_from_user(msenc->work_virt + *ppos, ubuf, count)) {
+			ret = -EFAULT;
+			goto unlock;
+		}
+
+		*ppos += count;
+		ret = count;
+	} else {
+		ret = simple_read_from_buffer(ubuf, count, ppos,
+					      msenc->work_virt,
+					      msenc->work_size);
+	}
+unlock:
+	mutex_unlock(&msenc->lock);
+
+	return ret;
+}
+
+static ssize_t msenc_mem_read(struct file *file, char __user *ubuf,
+			      size_t count, loff_t *ppos)
+{
+	return msenc_mem_rw(file, ubuf, count, ppos, false);
+}
+
+static ssize_t msenc_mem_write(struct file *file, const char __user *ubuf,
+			       size_t count, loff_t *ppos)
+{
+	return msenc_mem_rw(file, (char __user *)ubuf, count, ppos, true);
+}
+
+static int msenc_mem_mmap(struct file *file, struct vm_area_struct *vma)
+{
+	struct tegra_msenc *msenc = file->private_data;
+	unsigned long size = vma->vm_end - vma->vm_start;
+	unsigned long off = vma->vm_pgoff << PAGE_SHIFT;
+	int err;
+
+	if (off >= SIZE_MAX || size == 0)
+		return -EINVAL;
+
+	mutex_lock(&msenc->lock);
+	err = msenc_work_alloc(msenc);
+	if (err < 0)
+		goto unlock;
+
+	if (off > msenc->work_size || size > msenc->work_size - off) {
+		err = -EINVAL;
+		goto unlock;
+	}
+
+	if (msenc->work_is_sg)
+		err = vm_map_pages(vma, msenc->work_pages,
+				   msenc->work_nr_pages);
+	else
+		err = dma_mmap_coherent(msenc->dev, vma, msenc->work_virt,
+					msenc->work_iova, msenc->work_size);
+
+unlock:
+	mutex_unlock(&msenc->lock);
+	return err;
+}
+
+static int msenc_mem_open(struct inode *inode, struct file *file)
+{
+	struct tegra_msenc *msenc = inode->i_private;
+	int err;
+
+	file->private_data = msenc;
+
+	mutex_lock(&msenc->lock);
+	err = msenc_work_alloc(msenc);
+	if (!err)
+		i_size_write(inode, msenc->work_size);
+	mutex_unlock(&msenc->lock);
+
+	return err;
+}
+
+static const struct file_operations msenc_mem_fops = {
+	.owner = THIS_MODULE,
+	.open = msenc_mem_open,
+	.read = msenc_mem_read,
+	.write = msenc_mem_write,
+	.mmap = msenc_mem_mmap,
+	.llseek = default_llseek,
+};
+
+static int msenc_iova_show(struct seq_file *s, void *data)
+{
+	struct tegra_msenc *msenc = s->private;
+	int err;
+
+	mutex_lock(&msenc->lock);
+	err = msenc_work_alloc(msenc);
+	if (!err)
+		seq_printf(s, "%pad %zu\n", &msenc->work_iova,
+			   msenc->work_size);
+	mutex_unlock(&msenc->lock);
+
+	return err;
+}
+DEFINE_SHOW_ATTRIBUTE(msenc_iova);
+
+static ssize_t msenc_run_write(struct file *file, const char __user *ubuf,
+			       size_t count, loff_t *ppos)
+{
+	struct tegra_msenc *msenc = file->private_data;
+	bool run;
+	int err;
+
+	err = kstrtobool_from_user(ubuf, count, &run);
+	if (err)
+		return err;
+
+	if (!run)
+		return count;
+
+	mutex_lock(&msenc->lock);
+	err = msenc_job_run(msenc);
+	mutex_unlock(&msenc->lock);
+
+	return err < 0 ? err : count;
+}
+
+static ssize_t msenc_run_read(struct file *file, char __user *ubuf,
+			      size_t count, loff_t *ppos)
+{
+	struct tegra_msenc *msenc = file->private_data;
+	ssize_t ret;
+
+	mutex_lock(&msenc->lock);
+	ret = simple_read_from_buffer(ubuf, count, ppos, msenc->job_result,
+				      strlen(msenc->job_result));
+	mutex_unlock(&msenc->lock);
+
+	return ret;
+}
+
+static const struct file_operations msenc_run_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.read = msenc_run_read,
+	.write = msenc_run_write,
+	.llseek = default_llseek,
+};
+
+static ssize_t msenc_reset_write(struct file *file, const char __user *ubuf,
+				 size_t count, loff_t *ppos)
+{
+	struct tegra_msenc *msenc = file->private_data;
+	bool do_reset;
+	int err;
+
+	err = kstrtobool_from_user(ubuf, count, &do_reset);
+	if (err)
+		return err;
+	if (!do_reset)
+		return count;
+	if (!msenc_enable)
+		return -EPERM;
+
+	mutex_lock(&msenc->lock);
+	err = msenc_load_firmware(msenc);
+	if (err < 0)
+		goto unlock;
+
+	err = pm_runtime_resume_and_get(msenc->dev);
+	if (err < 0) {
+		pm_runtime_set_suspended(msenc->dev);
+		goto unlock;
+	}
+
+	err = msenc_reset_and_reboot(msenc);
+	pm_runtime_mark_last_busy(msenc->dev);
+	pm_runtime_put_autosuspend(msenc->dev);
+
+unlock:
+	mutex_unlock(&msenc->lock);
+	return err < 0 ? err : count;
+}
+
+static const struct file_operations msenc_reset_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = msenc_reset_write,
+	.llseek = default_llseek,
+};
+
+/*
+ * /dev/tegra-msenc: the job path for unprivileged userspace. One opener at a
+ * time; mmap() maps the work area, TEGRA_MSENC_IOC_RUN sends a method list
+ * whose buffer arguments are work area offsets. Jobs still need enable=1.
+ */
+static struct tegra_msenc *msenc_from_file(struct file *file)
+{
+	return container_of(file->private_data, struct tegra_msenc, misc);
+}
+
+static int msenc_misc_open(struct inode *inode, struct file *file)
+{
+	struct tegra_msenc *msenc = msenc_from_file(file);
+	int err;
+
+	if (atomic_cmpxchg(&msenc->misc_open, 0, 1))
+		return -EBUSY;
+
+	mutex_lock(&msenc->lock);
+	err = msenc_work_alloc(msenc);
+	mutex_unlock(&msenc->lock);
+	if (err)
+		atomic_set(&msenc->misc_open, 0);
+
+	return err;
+}
+
+static int msenc_misc_release(struct inode *inode, struct file *file)
+{
+	struct tegra_msenc *msenc = msenc_from_file(file);
+
+	/*
+	 * Give the (large) work area back. Pages still mapped by userspace
+	 * keep their own reference until munmap.
+	 */
+	mutex_lock(&msenc->lock);
+	msenc_work_free(msenc);
+	mutex_unlock(&msenc->lock);
+	atomic_set(&msenc->misc_open, 0);
+	return 0;
+}
+
+static int msenc_misc_mmap(struct file *file, struct vm_area_struct *vma)
+{
+	struct tegra_msenc *msenc = msenc_from_file(file);
+	struct file fake = { .private_data = msenc };
+
+	return msenc_mem_mmap(&fake, vma);
+}
+
+static long msenc_misc_ioctl(struct file *file, unsigned int cmd,
+			     unsigned long arg)
+{
+	struct tegra_msenc *msenc = msenc_from_file(file);
+	void __user *uarg = (void __user *)arg;
+
+	switch (cmd) {
+	case TEGRA_MSENC_IOC_INFO: {
+		struct tegra_msenc_info info = {
+			.work_size = msenc->work_size,
+			.work_iova = (u32)msenc->work_iova,
+			.clk_rate = (u32)msenc->cur_rate,
+		};
+
+		return copy_to_user(uarg, &info, sizeof(info)) ? -EFAULT : 0;
+	}
+	case TEGRA_MSENC_IOC_RUN: {
+		struct tegra_msenc_job *job;
+		unsigned int i;
+		long ret = 0;
+
+		job = memdup_user(uarg, sizeof(*job));
+		if (IS_ERR(job))
+			return PTR_ERR(job);
+		if (job->flags || !job->num_methods ||
+		    job->num_methods > TEGRA_MSENC_MAX_METHODS ||
+		    job->num_to_device > TEGRA_MSENC_MAX_RANGES ||
+		    job->num_from_device > TEGRA_MSENC_MAX_RANGES) {
+			kfree(job);
+			return -EINVAL;
+		}
+
+		mutex_lock(&msenc->lock);
+		for (i = 0; i < job->num_methods; i++) {
+			u32 m = job->method[i], off = job->offset[i];
+
+			if (m & 3 || m > 0xffc ||
+			    (off != TEGRA_MSENC_LITERAL &&
+			     (off & 0xff || off >= msenc->work_size))) {
+				ret = -EINVAL;
+				break;
+			}
+			msenc->method[i] = m;
+			msenc->value[i] = job->value[i];
+			msenc->value_offset[i] = off;
+		}
+		if (!ret) {
+			for (i = 0; i < job->num_to_device + job->num_from_device; i++) {
+				const struct tegra_msenc_range *r = i < job->num_to_device ?
+					&job->to_device[i] :
+					&job->from_device[i - job->num_to_device];
+
+				if (r->offset > msenc->work_size ||
+				    r->size > msenc->work_size - r->offset)
+					ret = -EINVAL;
+			}
+		}
+		if (!ret) {
+			msenc->num_methods = job->num_methods;
+			msenc->cur_job = job;
+			job->result = msenc_job_run(msenc);
+			msenc->cur_job = NULL;
+			job->hw_us = (u32)msenc->last_hw_us;
+		}
+		mutex_unlock(&msenc->lock);
+
+		if (!ret && copy_to_user(uarg, job, sizeof(*job)))
+			ret = -EFAULT;
+		kfree(job);
+		return ret;
+	}
+	case TEGRA_MSENC_IOC_SYNC: {
+		struct tegra_msenc_sync sy;
+
+		if (copy_from_user(&sy, uarg, sizeof(sy)))
+			return -EFAULT;
+		if (sy.offset > msenc->work_size ||
+		    sy.size > msenc->work_size - sy.offset)
+			return -EINVAL;
+		mutex_lock(&msenc->lock);
+		msenc_work_sync_range(msenc, sy.offset, sy.size, sy.to_device);
+		mutex_unlock(&msenc->lock);
+		return 0;
+	}
+	default:
+		return -ENOTTY;
+	}
+}
+
+static const struct file_operations msenc_misc_fops = {
+	.owner = THIS_MODULE,
+	.open = msenc_misc_open,
+	.release = msenc_misc_release,
+	.mmap = msenc_misc_mmap,
+	.unlocked_ioctl = msenc_misc_ioctl,
+	.llseek = noop_llseek,
+};
+
+/*
+ * Lockless register and DMEM peek for watching a job in flight from a
+ * second process: write "<offset> <count>" (hex), read back the words.
+ * "peek" reads the MMIO aperture, "dmem" reads falcon DMEM through port 0.
+ * Nothing is read while the engine is runtime-suspended.
+ */
+static u32 msenc_peek_off, msenc_peek_cnt = 1;
+static u32 msenc_dmem_off, msenc_dmem_cnt = 1;
+
+static ssize_t msenc_peek_common(struct tegra_msenc *msenc, char __user *ubuf,
+				 size_t count, loff_t *ppos, bool dmem)
+{
+	u32 off = dmem ? msenc_dmem_off : msenc_peek_off;
+	u32 cnt = dmem ? msenc_dmem_cnt : msenc_peek_cnt;
+	size_t len = 0, size = cnt * 20 + 16;
+	char *buf;
+	ssize_t ret;
+	u32 i;
+
+	if (*ppos)
+		return 0;
+	buf = kzalloc(size, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	if (pm_runtime_get_if_active(msenc->dev) <= 0) {
+		len = scnprintf(buf, size, "off\n");
+	} else {
+		if (dmem)
+			msenc_writel(msenc, BIT(25) | off, 0x11c0);
+		for (i = 0; i < cnt; i++) {
+			u32 v = dmem ? msenc_readl(msenc, 0x11c4) :
+				       msenc_readl(msenc, off + i * 4);
+
+			len += scnprintf(buf + len, size - len, "%05x %08x\n",
+					 off + i * 4, v);
+		}
+		pm_runtime_put_autosuspend(msenc->dev);
+	}
+	ret = simple_read_from_buffer(ubuf, count, ppos, buf, len);
+	kfree(buf);
+	return ret;
+}
+
+static ssize_t msenc_peek_set(const char __user *ubuf, size_t count,
+			      u32 *off, u32 *cnt, u32 limit)
+{
+	char kbuf[64];
+	u32 o, c = 1;
+
+	if (count >= sizeof(kbuf))
+		return -EINVAL;
+	if (copy_from_user(kbuf, ubuf, count))
+		return -EFAULT;
+	kbuf[count] = 0;
+	if (sscanf(kbuf, "%x %x", &o, &c) < 1)
+		return -EINVAL;
+	if ((o & 3) || !c || c > 1024 || o >= limit || c * 4 > limit - o)
+		return -EINVAL;
+	*off = o;
+	*cnt = c;
+	return count;
+}
+
+static ssize_t msenc_peek_read(struct file *file, char __user *ubuf,
+			       size_t count, loff_t *ppos)
+{
+	return msenc_peek_common(file->private_data, ubuf, count, ppos, false);
+}
+
+static ssize_t msenc_peek_write(struct file *file, const char __user *ubuf,
+				size_t count, loff_t *ppos)
+{
+	return msenc_peek_set(ubuf, count, &msenc_peek_off, &msenc_peek_cnt,
+			      0x40000);
+}
+
+static ssize_t msenc_dmem_read(struct file *file, char __user *ubuf,
+			       size_t count, loff_t *ppos)
+{
+	return msenc_peek_common(file->private_data, ubuf, count, ppos, true);
+}
+
+static ssize_t msenc_dmem_write(struct file *file, const char __user *ubuf,
+				size_t count, loff_t *ppos)
+{
+	return msenc_peek_set(ubuf, count, &msenc_dmem_off, &msenc_dmem_cnt,
+			      0x10000);
+}
+
+static const struct file_operations msenc_peek_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.read = msenc_peek_read,
+	.write = msenc_peek_write,
+	.llseek = default_llseek,
+};
+
+static const struct file_operations msenc_dmem_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.read = msenc_dmem_read,
+	.write = msenc_dmem_write,
+	.llseek = default_llseek,
+};
+
+static void msenc_debugfs_init(struct tegra_msenc *msenc)
+{
+	msenc->debugfs = debugfs_create_dir("tegra-msenc", NULL);
+	debugfs_create_file("methods", 0600, msenc->debugfs, msenc,
+			    &msenc_methods_fops);
+	debugfs_create_file_unsafe("mem", 0600, msenc->debugfs, msenc,
+				   &msenc_mem_fops);
+	debugfs_create_file("iova", 0400, msenc->debugfs, msenc,
+			    &msenc_iova_fops);
+	debugfs_create_file("run", 0600, msenc->debugfs, msenc,
+			    &msenc_run_fops);
+	debugfs_create_file("reset", 0200, msenc->debugfs, msenc,
+			    &msenc_reset_fops);
+	debugfs_create_file_unsafe("peek", 0600, msenc->debugfs, msenc,
+				   &msenc_peek_fops);
+	debugfs_create_file_unsafe("dmem", 0600, msenc->debugfs, msenc,
+				   &msenc_dmem_fops);
 }
 
 static ssize_t selftest_store(struct device *dev,
@@ -553,6 +1736,52 @@ static struct attribute *tegra_msenc_attrs[] = {
 	NULL
 };
 ATTRIBUTE_GROUPS(tegra_msenc);
+
+static void msenc_iommu_deinit(struct tegra_msenc *msenc)
+{
+	if (!msenc->iommu_domain)
+		return;
+
+	iommu_detach_group(msenc->iommu_domain, msenc->iommu_group);
+	iommu_domain_free(msenc->iommu_domain);
+	iommu_group_put(msenc->iommu_group);
+	msenc->iommu_domain = NULL;
+	msenc->iommu_group = NULL;
+}
+
+static int msenc_iommu_init(struct tegra_msenc *msenc)
+{
+	struct device *dev = msenc->dev;
+	struct iommu_group *group;
+	struct iommu_domain *domain;
+	int err;
+
+	group = iommu_group_get(dev);
+	if (!group)
+		return 0;
+
+	domain = iommu_paging_domain_alloc(dev);
+	if (IS_ERR(domain)) {
+		err = PTR_ERR(domain);
+		dev_warn(dev, "IOMMU paging domain alloc failed: %d\n", err);
+		iommu_group_put(group);
+		return 0;
+	}
+
+	err = iommu_attach_group(domain, group);
+	if (err < 0) {
+		dev_warn(dev, "IOMMU attach group failed: %d\n", err);
+		iommu_domain_free(domain);
+		iommu_group_put(group);
+		return 0;
+	}
+
+	msenc->iommu_group = group;
+	msenc->iommu_domain = domain;
+	dev_info(dev, "SMMU paging domain attached (fw %#lx, work %#lx)\n",
+		 MSENC_FW_IOVA, MSENC_WORK_IOVA);
+	return 0;
+}
 
 static int tegra_msenc_probe(struct platform_device *pdev)
 {
@@ -599,11 +1828,30 @@ static int tegra_msenc_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(msenc->pmc),
 				     "failed to get PMC\n");
 
+	msenc_iommu_init(msenc);
+
+	err = devm_pm_opp_of_add_table(dev);
+	if (!err && dev_pm_opp_get_opp_count(dev) > 0) {
+		msenc->has_opp = true;
+		dev_info(dev, "OPP table loaded (%d entries)\n",
+			 dev_pm_opp_get_opp_count(dev));
+	}
+
 	platform_set_drvdata(pdev, msenc);
 
 	pm_runtime_set_autosuspend_delay(dev, MSENC_AUTOSUSPEND_MS);
 	pm_runtime_use_autosuspend(dev);
 	pm_runtime_enable(dev);
+
+	msenc_debugfs_init(msenc);
+
+	msenc->misc.minor = MISC_DYNAMIC_MINOR;
+	msenc->misc.name = "tegra-msenc";
+	msenc->misc.fops = &msenc_misc_fops;
+	msenc->misc.parent = &pdev->dev;
+	msenc->misc.mode = 0660;
+	if (misc_register(&msenc->misc))
+		dev_warn(&pdev->dev, "no /dev/tegra-msenc\n");
 
 	dev_info(dev, "MSENC registered, power-up %s\n",
 		 msenc_enable ? "enabled" : "disabled (tegra_msenc.enable=0)");
@@ -616,6 +1864,10 @@ static void tegra_msenc_remove(struct platform_device *pdev)
 	struct tegra_msenc *msenc = platform_get_drvdata(pdev);
 	struct device *dev = &pdev->dev;
 
+	if (msenc->misc.this_device)
+		misc_deregister(&msenc->misc);
+	debugfs_remove_recursive(msenc->debugfs);
+
 	pm_runtime_dont_use_autosuspend(dev);
 	pm_runtime_disable(dev);
 
@@ -624,7 +1876,9 @@ static void tegra_msenc_remove(struct platform_device *pdev)
 		pm_runtime_set_suspended(dev);
 	}
 
+	msenc_work_free(msenc);
 	msenc_free_firmware(msenc);
+	msenc_iommu_deinit(msenc);
 }
 
 static const struct dev_pm_ops tegra_msenc_pm_ops = {
