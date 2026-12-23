@@ -1803,6 +1803,15 @@ unsigned long tegra124_isp_clk_rate(struct tegra_isp *isp)
 	return clk_get_rate(isp->clk);
 }
 
+/*
+ * The "isp" mux/divider: ISP-A's own clock, while ISP-B's clock is a gate below it. Both ISPs run at the
+ * rate of this one divider.
+ */
+static struct clk *isp_mux_clk(struct tegra_isp *isp)
+{
+	return isp->class_id == ISP_CLASS_A ? isp->clk : clk_get_parent(isp->clk);
+}
+
 /* the open session runs the ISP from PLL_C4 */
 bool tegra124_isp_on_pllc4(struct tegra_isp *isp)
 {
@@ -2002,8 +2011,7 @@ int tegra124_isp_open(struct tegra_isp *isp, unsigned int width,
 	if (!pllc4_hz)
 		pllc4_hz = isp_pllc4_hz;
 	if (isp_clk_src == 1) {
-		/* ISP-B is a gate below the "isp" mux/divider */
-		struct clk *mux = clk_get_parent(isp->clk);
+		struct clk *mux = isp_mux_clk(isp);
 		struct clk *pllc4 = clk_get_sys(NULL, "pll_c4");
 
 		if (mux && !IS_ERR(pllc4)) {
@@ -2026,10 +2034,9 @@ int tegra124_isp_open(struct tegra_isp *isp, unsigned int width,
 		}
 	}
 	if (err && isp_clk_hz) {
-		/* ISP-B is a gate below the "isp" divider */
-		struct clk *parent = clk_get_parent(isp->clk);
+		struct clk *mux = isp_mux_clk(isp);
 
-		err = clk_set_rate(parent ? parent : isp->clk, isp_clk_hz);
+		err = clk_set_rate(mux ? mux : isp->clk, isp_clk_hz);
 		if (err)
 			dev_warn(isp->dev, "clock %u Hz: %d\n", isp_clk_hz, err);
 	}
@@ -2417,8 +2424,7 @@ void tegra124_isp_close(struct tegra_isp *isp)
 			icc_set_bw(isp->icc, 0, 0);
 		pm_runtime_put_sync(isp->dev);
 		if (isp->clk_parent_saved) {
-			clk_set_parent(clk_get_parent(isp->clk),
-				       isp->clk_parent_saved);
+			clk_set_parent(isp_mux_clk(isp), isp->clk_parent_saved);
 			isp->clk_parent_saved = NULL;
 		}
 		isp_free_session(isp);

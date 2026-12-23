@@ -411,14 +411,14 @@ static void tegra124_channel_capture_setup(struct tegra_vi_channel *chan)
 	u32 data_type = chan->fmtinfo->img_dt;
 	u32 word_count = (width * chan->fmtinfo->bit_width) / 8;
 
-	if (chan->vi->isp) {
+	if (chan->isp) {
 		/* to the ISP: pixel transformation on, ISP interface enabled */
 		tegra_vi_write(chan, TEGRA_VI_CFG_DVFS, isp_vi_dvfs);
 		vi_csi_write(chan, portno, TEGRA_VI_CSI_ERROR_STATUS, 0xffffffff);
 		vi_csi_write(chan, portno, TEGRA_VI_CSI_SINGLE_SHOT_STATE_UPDATE, 1);
 		vi_csi_write(chan, portno, TEGRA_VI_CSI_IMAGE_DEF,
 			     (format << IMAGE_DEF_FORMAT_OFFSET) |
-			     tegra124_isp_vi_dest(chan->vi->isp));
+			     tegra124_isp_vi_dest(chan->isp));
 		vi_csi_write(chan, portno, TEGRA_VI_CSI_RGB2Y_CTRL, T124_RGB2Y_ISP);
 		vi_csi_write(chan, portno, TEGRA_VI_CSI_MEM_TILING, 0);
 		vi_csi_write(chan, portno, TEGRA_VI_CSI_ISPINTF_CONFIG,
@@ -564,7 +564,7 @@ static void tegra124_isp_shot(struct tegra_vi_channel *chan,
 
 	shot->csi_base = TEGRA124_VI_CSI_BASE(portno);
 	shot->image_def = (chan->fmtinfo->img_fmt << IMAGE_DEF_FORMAT_OFFSET) |
-			  tegra124_isp_vi_dest(chan->vi->isp);
+			  tegra124_isp_vi_dest(chan->isp);
 	shot->rgb2y = T124_RGB2Y_ISP;
 	shot->image_size = (height << IMAGE_SIZE_HEIGHT_OFFSET) | width;
 	shot->word_count = (width * chan->fmtinfo->bit_width) / 8;
@@ -625,7 +625,7 @@ static unsigned long tegra124_isp_session_rate(struct tegra_vi_channel *chan)
 static s64 tegra124_isp_pace_source(struct tegra_vi_channel *chan)
 {
 	struct v4l2_subdev *src = tegra_channel_get_remote_source_subdev(chan);
-	unsigned long isp_rate = tegra124_isp_clk_rate(chan->vi->isp);
+	unsigned long isp_rate = tegra124_isp_clk_rate(chan->isp);
 	u32 width = chan->format.width;
 	struct v4l2_ctrl *ctrl;
 	s64 pixel_rate, old, hblank;
@@ -678,7 +678,7 @@ static s64 tegra124_isp_pace_source(struct tegra_vi_channel *chan)
 static void tegra124_isp_repace_source(struct tegra_vi_channel *chan, u32 k)
 {
 	struct v4l2_subdev *src = tegra_channel_get_remote_source_subdev(chan);
-	unsigned long isp_rate = tegra124_isp_clk_rate(chan->vi->isp);
+	unsigned long isp_rate = tegra124_isp_clk_rate(chan->isp);
 	u32 width = chan->format.width;
 	struct v4l2_ctrl *ctrl;
 	s64 pixel_rate, hblank;
@@ -962,7 +962,7 @@ static void tegra124_3a_frame(struct tegra_vi_channel *chan,
 			      struct tegra_channel_buffer *buf)
 {
 	unsigned int w = chan->format.width, h = chan->format.height;
-	struct tegra_isp *isp = chan->vi->isp;
+	struct tegra_isp *isp = chan->isp;
 	struct tegra124_3a *a = chan->isp_3a;
 	u64 ysum = 0, wsum = 0, ra = 0, ga = 0, ba = 0, rg = 0, gg = 0, bg = 0;
 	unsigned int i, j, n = 0, nsat = 0, nall = 0, ngrey = 0, sat;
@@ -1159,7 +1159,7 @@ static int tegra124_isp_complete_prev(struct tegra_vi_channel *chan)
 		return 0;
 
 	chan->isp_prev = NULL;
-	err = tegra124_isp_frame_complete(chan->vi->isp);
+	err = tegra124_isp_frame_complete(chan->isp);
 	if (err)
 		dev_err_ratelimited(&chan->video.dev, "ISP frame failed: %d\n",
 				    err);
@@ -1179,9 +1179,9 @@ static int tegra124_channel_capture_frame_isp(struct tegra_vi_channel *chan,
 
 	tegra124_isp_shot(chan, &shot);
 
-	if (tegra124_isp_can_pipeline(chan->vi->isp, &shot)) {
+	if (tegra124_isp_can_pipeline(chan->isp, &shot)) {
 		/* queue this frame behind the one in flight, then finish that */
-		err = tegra124_isp_frame_queue(chan->vi->isp, buf->addr, &shot);
+		err = tegra124_isp_frame_queue(chan->isp, buf->addr, &shot);
 		if (err) {
 			dev_err_ratelimited(&chan->video.dev,
 					    "ISP frame not queued: %d\n", err);
@@ -1198,7 +1198,7 @@ static int tegra124_channel_capture_frame_isp(struct tegra_vi_channel *chan,
 
 	err = tegra124_isp_complete_prev(chan);
 	if (!err)
-		err = tegra124_isp_frame(chan->vi->isp, buf->addr, &shot);
+		err = tegra124_isp_frame(chan->isp, buf->addr, &shot);
 	if (err)
 		dev_err_ratelimited(&chan->video.dev, "ISP frame failed: %d\n",
 				    err);
@@ -1317,7 +1317,7 @@ static int chan_capture_kthread_start(void *data)
 		 */
 		while (chan->isp_prev && !kthread_should_stop() &&
 		       list_empty(&chan->capture)) {
-			if (tegra124_isp_frame_ready(chan->vi->isp)) {
+			if (tegra124_isp_frame_ready(chan->isp)) {
 				tegra124_isp_complete_prev(chan);
 				break;
 			}
@@ -1345,7 +1345,7 @@ static int chan_capture_kthread_start(void *data)
 		list_del_init(&buf->queue);
 		spin_unlock(&chan->start_lock);
 
-		if (chan->vi->isp)
+		if (chan->isp)
 			err = tegra124_channel_capture_frame_isp(chan, buf);
 		else
 			err = tegra124_channel_capture_frame(chan, buf);
@@ -1419,7 +1419,7 @@ static void tegra124_vi_update_clock(struct tegra_vi_channel *chan, bool on)
 
 	if (on) {
 		pixel_rate = tegra124_source_pixel_rate(chan);
-		if (chan->vi->isp && isp_vi_clk_hz)
+		if (chan->isp && isp_vi_clk_hz)
 			pixel_rate = div_u64((u64)isp_vi_clk_hz * 5, 6);
 		if (pixel_rate > 0)
 			need = min_t(u64, div_u64(pixel_rate * 6, 5), ULONG_MAX);
@@ -1487,7 +1487,7 @@ static void tegra124_vi_isp_clock(struct tegra_vi_channel *chan, bool on)
 		return;
 	}
 
-	if (!isp_vi_pllc4 || tegra124_vi_pllc4_chan || !tegra124_isp_on_pllc4(vi->isp)) {
+	if (!isp_vi_pllc4 || tegra124_vi_pllc4_chan || !tegra124_isp_on_pllc4(chan->isp)) {
 		mutex_unlock(&tegra124_vi_clk_lock);
 		return;
 	}
@@ -1546,7 +1546,7 @@ static int tegra124_vi_start_streaming(struct vb2_queue *vq, u32 count)
 		goto error_pipeline_start;
 
 	vi_step(chan, "start VI_CSI_%u %ux%u%s", portno, chan->format.width,
-		chan->format.height, chan->vi->isp ? " through the ISP" : "");
+		chan->format.height, chan->isp ? " through the ISP" : "");
 	tegra124_vi_update_clock(chan, true);
 
 	chan->mw_recover = false;
@@ -1554,7 +1554,7 @@ static int tegra124_vi_start_streaming(struct vb2_queue *vq, u32 count)
 	tegra124_channel_capture_setup(chan);
 	vi_step(chan, "VI channel set up");
 
-	if (chan->vi->isp) {
+	if (chan->isp) {
 		struct v4l2_subdev *src = tegra_channel_get_remote_source_subdev(chan);
 		struct tegra_isp_vi_shot shot;
 
@@ -1585,11 +1585,11 @@ static int tegra124_vi_start_streaming(struct vb2_queue *vq, u32 count)
 			ret = 0;
 		}
 
-		tegra124_isp_set_sensor(chan->vi->isp,
+		tegra124_isp_set_sensor(chan->isp,
 					src && strstr(src->name, "imx179") ?
 					"imx179" : "ov5693");
 		tegra124_isp_shot(chan, &shot);
-		ret = tegra124_isp_open(chan->vi->isp, chan->format.width,
+		ret = tegra124_isp_open(chan->isp, chan->format.width,
 					chan->format.height,
 					tegra124_isp_session_rate(chan), &shot);
 		if (ret < 0)
@@ -1600,7 +1600,7 @@ static int tegra124_vi_start_streaming(struct vb2_queue *vq, u32 count)
 	chan->isp_hblank = -1;
 	chan->isp_vblank = -1;
 	chan->isp_prev = NULL;
-	if (chan->vi->isp) {
+	if (chan->isp) {
 		chan->isp_hblank = tegra124_isp_pace_source(chan);
 		tegra124_3a_start(chan);
 	}
@@ -1611,12 +1611,12 @@ static int tegra124_vi_start_streaming(struct vb2_queue *vq, u32 count)
 		goto error_isp;
 	vi_step(chan, "sensor streaming");
 
-	if (chan->vi->isp) {
+	if (chan->isp) {
 		struct tegra_isp_vi_shot shot;
 
 		/* the warm-up frames need the sensor streaming */
 		tegra124_isp_shot(chan, &shot);
-		ret = tegra124_isp_warmup(chan->vi->isp, &shot);
+		ret = tegra124_isp_warmup(chan->isp, &shot);
 		if (ret < 0) {
 			dev_err(&chan->video.dev, "ISP warm-up failed: %d\n", ret);
 			goto error_kthread_start;
@@ -1659,9 +1659,9 @@ error_kthread_done:
 error_kthread_start:
 	tegra_channel_set_stream(chan, false);
 error_isp:
-	if (chan->vi->isp) {
+	if (chan->isp) {
 		tegra124_vi_isp_clock(chan, false);
-		tegra124_isp_close(chan->vi->isp);
+		tegra124_isp_close(chan->isp);
 		tegra124_isp_unpace_source(chan);
 		tegra124_3a_stop(chan);
 	}
@@ -1689,9 +1689,9 @@ static void tegra124_vi_stop_streaming(struct vb2_queue *vq)
 
 	vi_step(chan, "stop: capture threads stopped, sensor off");
 	tegra_channel_set_stream(chan, false);
-	if (chan->vi->isp) {
+	if (chan->isp) {
 		tegra124_vi_isp_clock(chan, false);
-		tegra124_isp_close(chan->vi->isp);
+		tegra124_isp_close(chan->isp);
 		tegra124_isp_unpace_source(chan);
 		tegra124_3a_stop(chan);
 	}
@@ -1757,50 +1757,88 @@ static const struct tegra_video_format tegra124_isp_video_formats[] = {
 
 static const struct tegra_vi_soc tegra124_vi_isp_soc;
 
+static void tegra124_vi_put_isps(struct tegra_vi *vi)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(vi->port_isp); i++) {
+		if (vi->port_isp[i] && vi->port_isp[i] != vi->isp)
+			tegra124_isp_put(vi->port_isp[i]);
+		vi->port_isp[i] = NULL;
+		vi->port_dma_dev[i] = NULL;
+	}
+	if (vi->isp) {
+		tegra124_isp_put(vi->isp);
+		vi->isp = NULL;
+		vi->dma_dev = NULL;
+		vi->soc = &tegra124_vi_soc;
+	}
+}
+
+/*
+ * nvidia,isp: one ISP for every port, or one per port in port order (stock: ISP-A for the rear on
+ * VI_CSI_0, ISP-B for the front on VI_CSI_1). A port whose ISP is missing or disabled captures through
+ * the first one found.
+ */
 static int tegra124_vi_enable(struct tegra_vi *vi, bool on)
 {
 	struct device_node *np;
 	struct tegra_isp *tisp;
+	int i, n;
 
 	if (!on) {
-		if (vi->isp) {
-			tegra124_isp_put(vi->isp);
-			vi->isp = NULL;
-			vi->dma_dev = NULL;
-			vi->soc = &tegra124_vi_soc;
-		}
+		tegra124_vi_put_isps(vi);
 		return 0;
 	}
 
 	if (!isp)
 		return 0;
 
-	np = of_parse_phandle(vi->dev->of_node, "nvidia,isp", 0);
-	if (!np)
+	n = of_count_phandle_with_args(vi->dev->of_node, "nvidia,isp", NULL);
+	if (n <= 0)
 		return 0;
+	n = min_t(int, n, ARRAY_SIZE(vi->port_isp));
 
-	if (!of_device_is_available(np)) {
+	for (i = 0; i < n; i++) {
+		np = of_parse_phandle(vi->dev->of_node, "nvidia,isp", i);
+		if (!np)
+			continue;
+		if (!of_device_is_available(np)) {
+			of_node_put(np);
+			continue;
+		}
+
+		tisp = tegra124_isp_get(np);
 		of_node_put(np);
-		return 0;
+		if (IS_ERR(tisp)) {
+			if (PTR_ERR(tisp) == -EPROBE_DEFER) {
+				tegra124_vi_put_isps(vi);
+				return -EPROBE_DEFER;
+			}
+			dev_warn(vi->dev, "ISP %d unavailable (%pe)\n", i, tisp);
+			continue;
+		}
+
+		if (!device_link_add(vi->dev, tegra124_isp_dev(tisp),
+				     DL_FLAG_AUTOREMOVE_CONSUMER))
+			dev_warn(vi->dev, "failed to link to the ISP\n");
+
+		if (n > 1) {
+			vi->port_isp[i] = tisp;
+			vi->port_dma_dev[i] = tegra124_isp_dev(tisp);
+		}
+		if (!vi->isp) {
+			vi->isp = tisp;
+			vi->dma_dev = tegra124_isp_dev(tisp);
+		}
+		dev_info(vi->dev, "port %s captures through %s\n", n > 1 ? (i ? "1" : "0") : "0/1",
+			 dev_name(tegra124_isp_dev(tisp)));
 	}
 
-	tisp = tegra124_isp_get(np);
-	of_node_put(np);
-	if (IS_ERR(tisp)) {
-		if (PTR_ERR(tisp) == -EPROBE_DEFER)
-			return -EPROBE_DEFER;
-		dev_warn(vi->dev, "ISP unavailable (%pe), raw capture\n", tisp);
-		return 0;
-	}
-
-	if (!device_link_add(vi->dev, tegra124_isp_dev(tisp),
-			     DL_FLAG_AUTOREMOVE_CONSUMER))
-		dev_warn(vi->dev, "failed to link to the ISP\n");
-
-	vi->isp = tisp;
-	vi->dma_dev = tegra124_isp_dev(tisp);
-	vi->soc = &tegra124_vi_isp_soc;
-	dev_info(vi->dev, "capturing through %s\n", dev_name(vi->dma_dev));
+	if (vi->isp)
+		vi->soc = &tegra124_vi_isp_soc;
+	else
+		dev_warn(vi->dev, "no ISP available, raw capture\n");
 
 	return 0;
 }

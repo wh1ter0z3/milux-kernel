@@ -1212,7 +1212,12 @@ static int tegra_channel_init(struct tegra_vi_channel *chan)
 	chan->queue.mem_ops = &vb2_dma_contig_memops;
 	chan->queue.timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
 	chan->queue.min_queued_buffers = 2;
+	chan->isp = vi->isp;
 	chan->queue.dev = vi->dma_dev ?: vi->dev;
+	if (chan->portnos[0] < ARRAY_SIZE(vi->port_isp) && vi->port_isp[chan->portnos[0]]) {
+		chan->isp = vi->port_isp[chan->portnos[0]];
+		chan->queue.dev = vi->port_dma_dev[chan->portnos[0]];
+	}
 	ret = vb2_queue_init(&chan->queue);
 	if (ret < 0) {
 		dev_err(vi->dev, "failed to initialize vb2 queue: %d\n", ret);

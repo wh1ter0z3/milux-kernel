@@ -151,6 +151,17 @@
 		 * ISP test DT: ISP-B, the ISP the stock kernel uses for the front camera (VI channel 1).
 		 * In the VENC partition with the VI; its source clock "isp" is set up on the vi node.
 		 */
+		/*
+		 * ISP-A (the stock kernel's ISP for the rear camera) stays off: capture
+		 * buffers mapped for it crash the compositor (Mesa) when it releases them.
+		 * Both cameras go through ISP-B, one at a time.
+		 */
+		ispa: isp@54600000 {
+			power-domains = <&pd_venc>;
+			interconnects = <&mc TEGRA124_MC_ISPWA &emc>;
+			interconnect-names = "write";
+		};
+
 		ispb: isp@54680000 {
 			power-domains = <&pd_venc>;
 			interconnects = <&mc TEGRA124_MC_ISPWAB &emc>;
@@ -176,7 +187,7 @@
 			assigned-clock-parents = <&tegra_car TEGRA124_CLK_PLL_P>,
 						 <&tegra_car TEGRA124_CLK_PLL_P>;
 			assigned-clock-rates = <204000000>, <204000000>;
-			/* ISP test: capture through ISP-B (tegra_video.isp=1) */
+			/* through the ISP (tegra_video.isp=1); <&ispa>, <&ispb> would give each port its own */
 			nvidia,isp = <&ispb>;
 			status = "okay";
 

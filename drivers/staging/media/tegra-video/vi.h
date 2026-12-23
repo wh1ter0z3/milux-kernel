@@ -99,6 +99,8 @@ struct tegra_vi_soc {
  * @vi_chans: list head for VI channels
  * @dma_dev: device the capture buffers are allocated and mapped for
  * @isp: Tegra124 ISP the frames are routed through (NULL: raw to memory)
+ * @port_isp: per VI port (0, 1): its own ISP, if the VI names one per port
+ * @port_dma_dev: per VI port: the device its buffers are mapped for
  */
 struct tegra_isp;
 
@@ -114,6 +116,9 @@ struct tegra_vi {
 	struct device *dma_dev;
 	/* Tegra124: ISP the channels capture through, if any */
 	struct tegra_isp *isp;
+	/* Tegra124: one ISP per port (ISP-A for VI_CSI_0, ISP-B for VI_CSI_1 as stock) */
+	struct tegra_isp *port_isp[2];
+	struct device *port_dma_dev[2];
 };
 
 /**
@@ -194,6 +199,8 @@ struct tegra_vi_channel {
 	s64 isp_hblank;
 	s64 isp_vblank;
 	struct tegra_channel_buffer *isp_prev;
+	/* Tegra124: the ISP this channel captures through (NULL: raw to memory) */
+	struct tegra_isp *isp;
 	/* Tegra124 ISP path: auto exposure / white balance state */
 	void *isp_3a;
 	struct host1x_syncpt *frame_start_sp[GANG_PORTS_MAX];
