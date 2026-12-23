@@ -14,7 +14,7 @@ of the MiLux distribution. **Work in progress**, tested daily on real hardware; 
 
 ## Status
 
-Works = tested on the developer's tablet (Atmel touchscreen variant), kernel r194.
+Works = tested on the developer's tablet (Atmel touchscreen variant), kernel r203.
 
 | Area | Status | Notes |
 |---|---|---|
@@ -39,8 +39,8 @@ Works = tested on the developer's tablet (Atmel touchscreen variant), kernel r19
 | Headphones, microphones | Works | Realtek RT5671 (rt5670 driver, extended), MAX97220, headset jack detection, internal and headset mics |
 | FM radio | Works | BCM4354 FM over HCI (userspace tool); audio into the codec's AIF4 through the RT5671 "FM Switch"; recording while playing |
 | **Hardware video decode** | Works | Tegra VDE, V4L2 stateless H.264 (see below) |
-| Hardware video encode | Works | MSENC H.264 (I and P frames, motion search, reference pictures) through `/dev/tegra-msenc`; 720p ~110 fps, 1080p ~55 fps at 300 MHz; rate control in userspace (`milux-venc`). Not a V4L2 encoder yet |
-| Cameras | Works | Tegra124 VI/CSI/ISP driver: rear Sony IMX179 (8 MP, AD5823 autofocus) and front OV5693 (5 MP), preview at 30 fps, per-sensor colour matrix, lens shading, tone curve, AE/AWB; one camera at a time (ISP-B). Image quality still being tuned |
+| Hardware video encode | Works | MSENC H.264 (I and P frames, motion search, reference pictures) through `/dev/tegra-msenc` with dma-buf export for GPU tiling; 480 MHz with core DVFS (720p ~5.2 ms/frame); rate control in userspace (`milux-venc`). Not a V4L2 encoder yet |
+| Cameras | Works | Tegra124 VI/CSI/ISP driver at 420 MHz: rear Sony IMX179 (8 MP, AD5823 autofocus) and front OV5693 (5 MP, sensor scaler for FHD), per-port ISP support (both on ISP-B on Mi Pad), per-sensor colour matrix, lens shading, tone curve, AE/AWB. Image quality still being tuned |
 | **Connectivity** | | |
 | Wi-Fi | Works | BCM4354 SDIO |
 | Bluetooth | Works | BCM4354 UART at 3 Mbaud, LPO clock and address from the BKB partition; Bluetooth audio (A2DP) works |
