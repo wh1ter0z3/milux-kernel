@@ -46,8 +46,22 @@ struct tegra_msenc_sync {
 	__u32 reserved;
 };
 
+/*
+ * A page-aligned range of the work area as a dma-buf (e.g. for the GPU to
+ * write an input picture straight into it). The buffer keeps its pages after
+ * the device is closed; the range is the same memory the jobs address by
+ * work area offset.
+ */
+struct tegra_msenc_export {
+	__u32 offset;		/* page aligned */
+	__u32 size;		/* page aligned, > 0 */
+	__u32 flags;		/* O_CLOEXEC and/or O_RDWR for the fd */
+	__s32 fd;		/* out */
+};
+
 #define TEGRA_MSENC_IOC_INFO	_IOR('M', 0x00, struct tegra_msenc_info)
 #define TEGRA_MSENC_IOC_RUN	_IOWR('M', 0x01, struct tegra_msenc_job)
 #define TEGRA_MSENC_IOC_SYNC	_IOW('M', 0x02, struct tegra_msenc_sync)
+#define TEGRA_MSENC_IOC_EXPORT	_IOWR('M', 0x03, struct tegra_msenc_export)
 
 #endif

@@ -5,6 +5,7 @@ config VIDEO_TEGRA_MSENC
 	depends on HAS_IOMEM
 	depends on HAS_DMA
 	depends on PM
+	select DMA_SHARED_BUFFER
 	select FW_LOADER
 	help
 	  Support for the MSENC video encoder of NVIDIA Tegra124 SoCs. The

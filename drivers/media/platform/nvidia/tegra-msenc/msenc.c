@@ -28,6 +28,7 @@
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/device.h>
+#include <linux/dma-buf.h>
 #include <linux/dma-mapping.h>
 #include <linux/firmware.h>
 #include <linux/highmem.h>
@@ -1465,6 +1466,134 @@ static int msenc_misc_release(struct inode *inode, struct file *file)
 	return 0;
 }
 
+/*
+ * Work area ranges as dma-bufs. Each buffer holds its own reference on its
+ * pages, so they stay valid after the work area is given back (close); the
+ * importer maps them through its own device, the engine keeps reaching them
+ * at their work area offset while the area exists.
+ */
+struct msenc_dmabuf {
+	struct page **pages;
+	unsigned long nr_pages;
+};
+
+static struct sg_table *msenc_dmabuf_map(struct dma_buf_attachment *attach,
+					 enum dma_data_direction dir)
+{
+	struct msenc_dmabuf *buf = attach->dmabuf->priv;
+	struct sg_table *sgt;
+	int err;
+
+	sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
+	if (!sgt)
+		return ERR_PTR(-ENOMEM);
+
+	err = sg_alloc_table_from_pages(sgt, buf->pages, buf->nr_pages, 0,
+					buf->nr_pages << PAGE_SHIFT, GFP_KERNEL);
+	if (!err) {
+		err = dma_map_sgtable(attach->dev, sgt, dir, 0);
+		if (err)
+			sg_free_table(sgt);
+	}
+	if (err) {
+		kfree(sgt);
+		return ERR_PTR(err);
+	}
+
+	return sgt;
+}
+
+static void msenc_dmabuf_unmap(struct dma_buf_attachment *attach,
+			       struct sg_table *sgt,
+			       enum dma_data_direction dir)
+{
+	dma_unmap_sgtable(attach->dev, sgt, dir, 0);
+	sg_free_table(sgt);
+	kfree(sgt);
+}
+
+static void msenc_dmabuf_free(struct msenc_dmabuf *buf)
+{
+	unsigned long i;
+
+	for (i = 0; i < buf->nr_pages; i++)
+		put_page(buf->pages[i]);
+	kvfree(buf->pages);
+	kfree(buf);
+}
+
+static void msenc_dmabuf_release(struct dma_buf *dmabuf)
+{
+	msenc_dmabuf_free(dmabuf->priv);
+}
+
+static int msenc_dmabuf_mmap(struct dma_buf *dmabuf, struct vm_area_struct *vma)
+{
+	struct msenc_dmabuf *buf = dmabuf->priv;
+
+	return vm_map_pages(vma, buf->pages, buf->nr_pages);
+}
+
+static const struct dma_buf_ops msenc_dmabuf_ops = {
+	.map_dma_buf = msenc_dmabuf_map,
+	.unmap_dma_buf = msenc_dmabuf_unmap,
+	.release = msenc_dmabuf_release,
+	.mmap = msenc_dmabuf_mmap,
+};
+
+/* under msenc->lock */
+static int msenc_work_export(struct tegra_msenc *msenc,
+			     struct tegra_msenc_export *ex)
+{
+	DEFINE_DMA_BUF_EXPORT_INFO(info);
+	struct msenc_dmabuf *buf;
+	struct dma_buf *dmabuf;
+	unsigned long first, i;
+	int fd;
+
+	if (!msenc->work_is_sg)
+		return -ENODEV;
+	if (!ex->size || !PAGE_ALIGNED(ex->offset) || !PAGE_ALIGNED(ex->size) ||
+	    ex->offset > msenc->work_size ||
+	    ex->size > msenc->work_size - ex->offset ||
+	    ex->flags & ~(O_CLOEXEC | O_ACCMODE))
+		return -EINVAL;
+
+	buf = kzalloc(sizeof(*buf), GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	buf->nr_pages = ex->size >> PAGE_SHIFT;
+	buf->pages = kvcalloc(buf->nr_pages, sizeof(*buf->pages), GFP_KERNEL);
+	if (!buf->pages) {
+		kfree(buf);
+		return -ENOMEM;
+	}
+	first = ex->offset >> PAGE_SHIFT;
+	for (i = 0; i < buf->nr_pages; i++) {
+		buf->pages[i] = msenc->work_pages[first + i];
+		get_page(buf->pages[i]);
+	}
+
+	info.ops = &msenc_dmabuf_ops;
+	info.size = ex->size;
+	info.flags = O_RDWR;
+	info.priv = buf;
+	dmabuf = dma_buf_export(&info);
+	if (IS_ERR(dmabuf)) {
+		msenc_dmabuf_free(buf);
+		return PTR_ERR(dmabuf);
+	}
+
+	fd = dma_buf_fd(dmabuf, ex->flags & O_CLOEXEC);
+	if (fd < 0) {
+		dma_buf_put(dmabuf);	/* releases the pages */
+		return fd;
+	}
+	ex->fd = fd;
+
+	return 0;
+}
+
 static int msenc_misc_mmap(struct file *file, struct vm_area_struct *vma)
 {
 	struct tegra_msenc *msenc = msenc_from_file(file);
@@ -1542,6 +1671,19 @@ static long msenc_misc_ioctl(struct file *file, unsigned int cmd,
 		if (!ret && copy_to_user(uarg, job, sizeof(*job)))
 			ret = -EFAULT;
 		kfree(job);
+		return ret;
+	}
+	case TEGRA_MSENC_IOC_EXPORT: {
+		struct tegra_msenc_export ex;
+		long ret;
+
+		if (copy_from_user(&ex, uarg, sizeof(ex)))
+			return -EFAULT;
+		mutex_lock(&msenc->lock);
+		ret = msenc_work_export(msenc, &ex);
+		mutex_unlock(&msenc->lock);
+		if (!ret && copy_to_user(uarg, &ex, sizeof(ex)))
+			ret = -EFAULT;	/* the fd stays open; nothing to undo safely */
 		return ret;
 	}
 	case TEGRA_MSENC_IOC_SYNC: {
@@ -1916,4 +2058,5 @@ module_platform_driver(tegra_msenc_driver);
 
 MODULE_DESCRIPTION("NVIDIA Tegra124 MSENC video encoder");
 MODULE_LICENSE("GPL");
+MODULE_IMPORT_NS("DMA_BUF");
 MODULE_FIRMWARE(MSENC_FIRMWARE);
