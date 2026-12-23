@@ -98,6 +98,16 @@
 #define OV5693_FORMAT2_HBIN_EN			BIT(0)
 
 #define OV5693_ISP_CTRL2_REG			CCI_REG8(0x5002)
+#define OV5693_ISP_CTRL2_SCALE_EN		BIT(7)
+/*
+ * Scaled modes: the vendor 1080p recording mode's line (4032 pixels, the
+ * scaled output is narrower than the array read) and enough lines after the
+ * window for the scaler to drain. With 4 lines the frame ends short of the
+ * output height (the receiver flags FRAME_HEIGHT_SHORT); 102 work; the
+ * vendor mode leaves 524.
+ */
+#define OV5693_SCALE_PPL			4032
+#define OV5693_SCALE_VBLANK_EXTRA		100
 #define OV5693_ISP_SCALE_ENABLE			BIT(7)
 
 /* Pixel Array */
@@ -191,6 +201,8 @@ struct ov5693_device {
 		struct v4l2_mbus_framefmt format;
 		bool binning_x;
 		bool binning_y;
+		/* sensor scaler: crop read unbinned, scaled to the format */
+		bool scale;
 		unsigned int inc_x_odd;
 		unsigned int inc_y_odd;
 		unsigned int vts;
@@ -692,6 +704,11 @@ static int ov5693_mode_configure(struct ov5693_device *ov5693)
 			OV5693_FORMAT2_HBIN_EN,
 			mode->binning_x ? OV5693_FORMAT2_HBIN_EN : 0, &ret);
 
+	/* Scaler */
+	cci_update_bits(ov5693->regmap, OV5693_ISP_CTRL2_REG,
+			OV5693_ISP_CTRL2_SCALE_EN,
+			mode->scale ? OV5693_ISP_CTRL2_SCALE_EN : 0, &ret);
+
 	return ret;
 }
 
@@ -936,8 +953,9 @@ static int ov5693_set_fmt(struct v4l2_subdev *sd,
 	struct ov5693_device *ov5693 = to_ov5693_sensor(sd);
 	const struct v4l2_rect *crop;
 	struct v4l2_mbus_framefmt *fmt;
-	unsigned int hratio, vratio;
-	unsigned int width, height;
+	unsigned int hratio, vratio, hpct, vpct;
+	unsigned int width, height, rows, vblank_min;
+	bool scale;
 	unsigned int hblank;
 	int exposure_max;
 
@@ -961,11 +979,27 @@ static int ov5693_set_fmt(struct v4l2_subdev *sd,
 	vratio = clamp_t(unsigned int,
 			 DIV_ROUND_CLOSEST(crop->height, height), 1, 2);
 
+	/*
+	 * Between the two, on both axes (e.g. 2560x1440 -> 1920x1080): the
+	 * sensor's scaler shrinks the unbinned crop to the format, as the vendor
+	 * camera's 1080p recording mode does (2624x1460 -> 1920x1080). The
+	 * picture keeps the crop's field of view instead of losing its edges.
+	 */
+	hpct = DIV_ROUND_CLOSEST(crop->width * 100, width);
+	vpct = DIV_ROUND_CLOSEST(crop->height * 100, height);
+	scale = hpct > 102 && hpct < 195 && vpct > 102 && vpct < 195;
+
 	fmt = __ov5693_get_pad_format(ov5693, state, format->pad,
 				      format->which);
 
-	fmt->width = crop->width / hratio;
-	fmt->height = crop->height / vratio;
+	if (scale) {
+		hratio = vratio = 1;
+		fmt->width = width;
+		fmt->height = height;
+	} else {
+		fmt->width = crop->width / hratio;
+		fmt->height = crop->height / vratio;
+	}
 	fmt->code = MEDIA_BUS_FMT_SBGGR10_1X10;
 
 	format->format = *fmt;
@@ -976,17 +1010,24 @@ static int ov5693_set_fmt(struct v4l2_subdev *sd,
 	mutex_lock(&ov5693->lock);
 
 	/* a new format starts from the shortest line */
-	ov5693->ppl = ov5693->ppl_min;
+	ov5693->ppl = scale ? min_t(unsigned int, ov5693->ppl_min, OV5693_SCALE_PPL) :
+			      ov5693->ppl_min;
 
 	ov5693->mode.binning_x = hratio > 1;
 	ov5693->mode.inc_x_odd = hratio > 1 ? 3 : 1;
 	ov5693->mode.binning_y = vratio > 1;
 	ov5693->mode.inc_y_odd = vratio > 1 ? 3 : 1;
+	ov5693->mode.scale = scale;
 
-	ov5693->mode.vts = __ov5693_calc_vts(ov5693, fmt->height);
+	/* the frame must hold every array row read, not just the output rows */
+	rows = scale ? crop->height + 2 * OV5693_ISP_MARGIN : fmt->height;
+	vblank_min = scale ? rows - fmt->height + OV5693_SCALE_VBLANK_EXTRA :
+			     OV5693_TIMING_MIN_VTS;
+	ov5693->mode.vts = max(__ov5693_calc_vts(ov5693, rows),
+			       fmt->height + vblank_min);
 
 	__v4l2_ctrl_modify_range(ov5693->ctrls.vblank,
-				 OV5693_TIMING_MIN_VTS,
+				 vblank_min,
 				 OV5693_TIMING_MAX_VTS - fmt->height,
 				 1, ov5693->mode.vts - fmt->height);
 	__v4l2_ctrl_s_ctrl(ov5693->ctrls.vblank,
@@ -1084,6 +1125,14 @@ static int ov5693_set_selection(struct v4l2_subdev *sd,
 						 sel->which);
 		format->width = rect.width;
 		format->height = rect.height;
+		/* the format is the crop now: no binning, no scaling */
+		if (sel->which == V4L2_SUBDEV_FORMAT_ACTIVE) {
+			ov5693->mode.binning_x = false;
+			ov5693->mode.binning_y = false;
+			ov5693->mode.inc_x_odd = 1;
+			ov5693->mode.inc_y_odd = 1;
+			ov5693->mode.scale = false;
+		}
 	}
 
 	*__crop = rect;
