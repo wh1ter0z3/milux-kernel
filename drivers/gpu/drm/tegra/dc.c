@@ -411,13 +411,28 @@ static void tegra_plane_setup_blending(struct tegra_plane *plane,
 	tegra_plane_writel(plane, value, DC_WIN_BLEND_LAYER_CONTROL);
 }
 
+/*
+ * With SCAN_COLUMN set, memfetch walks the surface column by column, so the
+ * window's prescaled size, DDA and filters see the source transposed (TRM
+ * section 21.3.1.1, "Rotation Support").
+ */
+static unsigned int tegra_dc_window_src_w(const struct tegra_dc_window *window)
+{
+	return window->scan_column ? window->src.h : window->src.w;
+}
+
+static unsigned int tegra_dc_window_src_h(const struct tegra_dc_window *window)
+{
+	return window->scan_column ? window->src.w : window->src.h;
+}
+
 static bool
 tegra_plane_use_horizontal_filtering(struct tegra_plane *plane,
 				     const struct tegra_dc_window *window)
 {
 	struct tegra_dc *dc = plane->dc;
 
-	if (window->src.w == window->dst.w)
+	if (tegra_dc_window_src_w(window) == window->dst.w)
 		return false;
 
 	if (plane->index == 0 && dc->soc->has_win_a_without_filters)
@@ -432,7 +447,7 @@ tegra_plane_use_vertical_filtering(struct tegra_plane *plane,
 {
 	struct tegra_dc *dc = plane->dc;
 
-	if (window->src.h == window->dst.h)
+	if (tegra_dc_window_src_h(window) == window->dst.h)
 		return false;
 
 	if (plane->index == 0 && dc->soc->has_win_a_without_filters)
@@ -472,10 +487,12 @@ static void tegra_dc_setup_window(struct tegra_plane *plane,
 	value = V_SIZE(window->dst.h) | H_SIZE(window->dst.w);
 	tegra_plane_writel(plane, value, DC_WIN_SIZE);
 
+	/* offsets are in surface (pre-rotation) coordinates */
 	h_offset = window->src.x * bpp;
 	v_offset = window->src.y;
-	h_size = window->src.w * bpp;
-	v_size = window->src.h;
+	/* sizes, DDA and filters are post-rotation */
+	h_size = tegra_dc_window_src_w(window) * bpp;
+	v_size = tegra_dc_window_src_h(window);
 
 	if (window->reflect_x)
 		h_offset += (window->src.w - 1) * bpp;
@@ -493,8 +510,10 @@ static void tegra_dc_setup_window(struct tegra_plane *plane,
 	if (yuv && planes > 1)
 		bpp = 2;
 
-	h_dda = compute_dda_inc(window->src.w, window->dst.w, false, bpp);
-	v_dda = compute_dda_inc(window->src.h, window->dst.h, true, bpp);
+	h_dda = compute_dda_inc(tegra_dc_window_src_w(window), window->dst.w,
+				false, bpp);
+	v_dda = compute_dda_inc(tegra_dc_window_src_h(window), window->dst.h,
+				true, bpp);
 
 	value = V_DDA_INC(v_dda) | H_DDA_INC(h_dda);
 	tegra_plane_writel(plane, value, DC_WIN_DDA_INC);
@@ -590,6 +609,9 @@ static void tegra_dc_setup_window(struct tegra_plane *plane,
 
 	if (window->reflect_y)
 		value |= V_DIRECTION;
+
+	if (window->scan_column)
+		value |= SCAN_COLUMN;
 
 	if (tegra_plane_use_horizontal_filtering(plane, window)) {
 		/*
@@ -736,6 +758,19 @@ static const u64 tegra124_modifiers[] = {
 	DRM_FORMAT_MOD_INVALID
 };
 
+/*
+ * Only window A of head A can rotate planar YCbCr surfaces by 90/270
+ * degrees (TRM table 74, "Window Feature Summary"). Windows B/C of head A
+ * rotate packed formats only, and head B cannot rotate at all; those are
+ * left without rotation for now.
+ */
+static bool tegra_dc_plane_can_rotate(struct tegra_dc *dc,
+				      struct tegra_plane *plane)
+{
+	return dc->soc->has_win_a_rotation && dc->pipe == 0 &&
+	       plane->index == 0;
+}
+
 static int tegra_plane_atomic_check(struct drm_plane *plane,
 				    struct drm_atomic_commit *state)
 {
@@ -749,6 +784,7 @@ static int tegra_plane_atomic_check(struct drm_plane *plane,
 	struct tegra_bo_tiling *tiling = &plane_state->tiling;
 	struct tegra_plane *tegra = to_tegra_plane(plane);
 	struct tegra_dc *dc = to_tegra_dc(new_plane_state->crtc);
+	unsigned int src_w, src_h;
 	int err;
 
 	plane_state->peak_memory_bandwidth = 0;
@@ -797,17 +833,60 @@ static int tegra_plane_atomic_check(struct drm_plane *plane,
 	if (tegra_fb_is_bottom_up(new_plane_state->fb))
 		rotation |= DRM_MODE_REFLECT_Y;
 
+	if (tegra_dc_plane_can_rotate(dc, tegra))
+		supported_rotation |= DRM_MODE_ROTATE_90 | DRM_MODE_ROTATE_270;
+
 	rotation = drm_rotation_simplify(rotation, supported_rotation);
 
-	if (rotation & DRM_MODE_REFLECT_X)
-		plane_state->reflect_x = true;
-	else
-		plane_state->reflect_x = false;
+	if (rotation & (DRM_MODE_ROTATE_90 | DRM_MODE_ROTATE_270)) {
+		src_w = new_plane_state->src_w >> 16;
+		src_h = new_plane_state->src_h >> 16;
 
-	if (rotation & DRM_MODE_REFLECT_Y)
-		plane_state->reflect_y = true;
-	else
-		plane_state->reflect_y = false;
+		/* reflections on top of a 90/270 rotation are not wired up */
+		if (rotation & (DRM_MODE_REFLECT_X | DRM_MODE_REFLECT_Y)) {
+			DRM_DEBUG_KMS("rotation %#x not supported\n", rotation);
+			return -EINVAL;
+		}
+
+		/*
+		 * Memfetch can only walk block-linear surfaces column by
+		 * column, and the line buffers limit rotation to 2560x1600
+		 * (TRM sections 21.1.3 and 21.3.1.1).
+		 */
+		if (tiling->mode != TEGRA_BO_TILING_MODE_BLOCK) {
+			DRM_DEBUG_KMS("90/270 rotation needs a block-linear framebuffer\n");
+			return -EINVAL;
+		}
+
+		if (max(src_w, src_h) > 2560 || min(src_w, src_h) > 1600) {
+			DRM_DEBUG_KMS("source %ux%u too large for rotation\n",
+				      src_w, src_h);
+			return -EINVAL;
+		}
+
+		/*
+		 * Column scan plus one direction bit: H_DIRECTION gives
+		 * DRM's (counter-clockwise) 90 degrees, V_DIRECTION 270.
+		 * Measured on Tegra124 with display controller CRCs against
+		 * a CPU-rotated reference; the TRM's rotation table (1, 0, 1
+		 * and 1, 1, 1) does not match DRM's sense.
+		 */
+		plane_state->scan_column = true;
+		plane_state->reflect_x = !!(rotation & DRM_MODE_ROTATE_90);
+		plane_state->reflect_y = !!(rotation & DRM_MODE_ROTATE_270);
+	} else {
+		plane_state->scan_column = false;
+
+		if (rotation & DRM_MODE_REFLECT_X)
+			plane_state->reflect_x = true;
+		else
+			plane_state->reflect_x = false;
+
+		if (rotation & DRM_MODE_REFLECT_Y)
+			plane_state->reflect_y = true;
+		else
+			plane_state->reflect_y = false;
+	}
 
 	/*
 	 * Tegra doesn't support different strides for U and V planes so we
@@ -875,6 +954,7 @@ static void tegra_plane_atomic_update(struct drm_plane *plane,
 	window.bits_per_pixel = fb->format->cpp[0] * 8;
 	window.reflect_x = tegra_plane_state->reflect_x;
 	window.reflect_y = tegra_plane_state->reflect_y;
+	window.scan_column = tegra_plane_state->scan_column;
 
 	/* copy from state */
 	window.zpos = new_state->normalized_zpos;
@@ -947,6 +1027,7 @@ static struct drm_plane *tegra_primary_plane_create(struct drm_device *drm,
 	enum drm_plane_type type = DRM_PLANE_TYPE_PRIMARY;
 	struct tegra_plane *plane;
 	unsigned int num_formats;
+	unsigned int rotations;
 	const u64 *modifiers;
 	const u32 *formats;
 	int err;
@@ -982,12 +1063,15 @@ static struct drm_plane *tegra_primary_plane_create(struct drm_device *drm,
 	drm_plane_create_blend_mode_property(&plane->base, blend_caps);
 	drm_plane_create_zpos_property(&plane->base, plane->index, 0, 255);
 
+	rotations = DRM_MODE_ROTATE_0 | DRM_MODE_ROTATE_180 |
+		    DRM_MODE_REFLECT_X | DRM_MODE_REFLECT_Y;
+
+	if (tegra_dc_plane_can_rotate(dc, plane))
+		rotations |= DRM_MODE_ROTATE_90 | DRM_MODE_ROTATE_270;
+
 	err = drm_plane_create_rotation_property(&plane->base,
 						 DRM_MODE_ROTATE_0,
-						 DRM_MODE_ROTATE_0 |
-						 DRM_MODE_ROTATE_180 |
-						 DRM_MODE_REFLECT_X |
-						 DRM_MODE_REFLECT_Y);
+						 rotations);
 	if (err < 0)
 		dev_err(dc->dev, "failed to create rotation property: %d\n",
 			err);
@@ -3274,6 +3358,7 @@ static const struct tegra_dc_soc_info tegra124_dc_soc_info = {
 	.plane_tiled_memory_bandwidth_x2 = false,
 	.has_pll_d2_out0 = true,
 	.has_cmu = true,
+	.has_win_a_rotation = true,
 };
 
 static const struct tegra_dc_soc_info tegra210_dc_soc_info = {

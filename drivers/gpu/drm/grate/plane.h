@@ -58,6 +58,7 @@ struct tegra_plane_state {
 
 	bool reflect_x;
 	bool reflect_y;
+	bool scan_column;
 
 	struct drm_property_blob *csc_blob;
 
