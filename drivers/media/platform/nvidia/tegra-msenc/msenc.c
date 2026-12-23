@@ -55,6 +55,7 @@
 #include "tegra-msenc-uapi.h"
 #include <linux/vmalloc.h>
 
+#include <soc/tegra/common.h>
 #include <soc/tegra/pmc.h>
 
 #define MSENC_FIRMWARE			"nvidia/tegra124/nvenc.bin"
@@ -1830,8 +1831,17 @@ static int tegra_msenc_probe(struct platform_device *pdev)
 
 	msenc_iommu_init(msenc);
 
-	err = devm_pm_opp_of_add_table(dev);
-	if (!err && dev_pm_opp_get_opp_count(dev) > 0) {
+	/*
+	 * Core DVFS (pd_core): the Tegra helper registers the SoC speedo and
+	 * process IDs for opp-supported-hw (a plain OPP table would drop every
+	 * entry of the Tegra124 table) and syncs the vote with the current
+	 * clock. Without an OPP table the clock stays at or below 348 MHz.
+	 * The vote is dropped by genpd whenever the encoder runtime-suspends.
+	 */
+	err = devm_tegra_core_dev_init_opp_table_common(dev);
+	if (err)
+		return dev_err_probe(dev, err, "failed to set up the OPP table\n");
+	if (dev_pm_opp_get_opp_count(dev) > 0) {
 		msenc->has_opp = true;
 		dev_info(dev, "OPP table loaded (%d entries)\n",
 			 dev_pm_opp_get_opp_count(dev));

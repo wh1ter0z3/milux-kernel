@@ -337,6 +337,100 @@
 		};
 	};
 
+	msenc_dvfs_opp_table: opp-table-msenc {
+		compatible = "operating-points-v2";
+
+		opp-120000000-800 {
+			opp-hz = /bits/ 64 <120000000>;
+			opp-supported-hw = <0x1 0x1>, <0x1 0x2>, <0x2 0x3>;
+			required-opps = <&core_opp_800>;
+		};
+
+		opp-216000000-850 {
+			opp-hz = /bits/ 64 <216000000>;
+			opp-supported-hw = <0x1 0x1>;
+			required-opps = <&core_opp_850>;
+		};
+
+		opp-228000000-850 {
+			opp-hz = /bits/ 64 <228000000>;
+			opp-supported-hw = <0x1 0x2>, <0x2 0x3>;
+			required-opps = <&core_opp_850>;
+		};
+
+		opp-276000000-900 {
+			opp-hz = /bits/ 64 <276000000>;
+			opp-supported-hw = <0x1 0x2>, <0x2 0x3>;
+			required-opps = <&core_opp_900>;
+		};
+
+		opp-288000000-900 {
+			opp-hz = /bits/ 64 <288000000>;
+			opp-supported-hw = <0x1 0x1>;
+			required-opps = <&core_opp_900>;
+		};
+
+		opp-336000000-950 {
+			opp-hz = /bits/ 64 <336000000>;
+			opp-supported-hw = <0x1 0x1>;
+			required-opps = <&core_opp_950>;
+		};
+
+		opp-348000000-950 {
+			opp-hz = /bits/ 64 <348000000>;
+			opp-supported-hw = <0x1 0x2>, <0x2 0x3>;
+			required-opps = <&core_opp_950>;
+		};
+
+		opp-384000000-1000 {
+			opp-hz = /bits/ 64 <384000000>;
+			opp-supported-hw = <0x1 0x1>;
+			required-opps = <&core_opp_1000>;
+		};
+
+		opp-396000000-1000 {
+			opp-hz = /bits/ 64 <396000000>;
+			opp-supported-hw = <0x1 0x2>, <0x2 0x3>;
+			required-opps = <&core_opp_1000>;
+		};
+
+		opp-432000000-1050 {
+			opp-hz = /bits/ 64 <432000000>;
+			opp-supported-hw = <0x1 0x1>;
+			required-opps = <&core_opp_1050>;
+		};
+
+		opp-444000000-1050 {
+			opp-hz = /bits/ 64 <444000000>;
+			opp-supported-hw = <0x1 0x2>, <0x2 0x3>;
+			required-opps = <&core_opp_1050>;
+		};
+
+		opp-456000000-1100 {
+			opp-hz = /bits/ 64 <456000000>;
+			opp-supported-hw = <0x1 0x1>;
+			required-opps = <&core_opp_1100>;
+		};
+
+		opp-480000000-1100 {
+			opp-hz = /bits/ 64 <480000000>;
+			opp-supported-hw = <0x1 0x2>, <0x2 0x3>;
+			required-opps = <&core_opp_1100>;
+		};
+
+		opp-480000000-1150 {
+			opp-hz = /bits/ 64 <480000000>;
+			opp-supported-hw = <0x1 0x1>;
+			required-opps = <&core_opp_1150>;
+		};
+
+		opp-528000000-1150 {
+			opp-hz = /bits/ 64 <528000000>;
+			opp-supported-hw = <0x2 0x3>;
+			required-opps = <&core_opp_1150>;
+		};
+	};
+
 	sdmmc_dvfs_opp_table: opp-table-sdmmc {
 		compatible = "operating-points-v2";
 		/* sdmmc1/sdmmc3; any clock needs 900 mV, nothing listed at 800/850 mV */
@@ -453,6 +547,12 @@
 
 &vde {
 	operating-points-v2 = <&vde_dvfs_opp_table>;
+	power-domains = <&pd_core>;
+};
+
+/* MSENC: same core-voltage table as the VDE in L4T (tegra12_dvfs.c), up to 480 MHz at 1.10 V */
+&{/host1x@50000000/msenc@544c0000} {
+	operating-points-v2 = <&msenc_dvfs_opp_table>;
 	power-domains = <&pd_core>;
 };
 
