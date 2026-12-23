@@ -702,6 +702,27 @@ static const u32 tegra124_primary_formats[] = {
 	/* new on Tegra124 */
 	DRM_FORMAT_RGBX8888,
 	DRM_FORMAT_BGRX8888,
+	/*
+	 * Window A has the same YCbCr datapath (CSC, H/V scaling) as windows
+	 * B and C (TRM section 21.1.3), so it can scan out video frames as
+	 * the primary plane, e.g. a fullscreen client buffer.
+	 */
+	/* packed formats */
+	DRM_FORMAT_UYVY,
+	DRM_FORMAT_YUYV,
+	DRM_FORMAT_YVYU,
+	DRM_FORMAT_VYUY,
+	/* planar formats */
+	DRM_FORMAT_YUV420,
+	DRM_FORMAT_YUV422,
+	DRM_FORMAT_YUV444,
+	/* semi-planar formats */
+	DRM_FORMAT_NV12,
+	DRM_FORMAT_NV21,
+	DRM_FORMAT_NV16,
+	DRM_FORMAT_NV61,
+	DRM_FORMAT_NV24,
+	DRM_FORMAT_NV42,
 };
 
 static const u64 tegra124_modifiers[] = {
