@@ -459,6 +459,68 @@ tegra_plane_use_vertical_filtering(struct tegra_plane *plane,
 	return true;
 }
 
+/*
+ * YCbCr to RGB coefficients for DC_WIN_CSC_*: YOF is s.7.0, KYRGB 2.8,
+ * KUR/KVR/KUB/KVB s.2.8 and KUG/KVG s.1.8, all two's complement (TRM
+ * section 21.9.19 ff.). Limited range scales luma by 255/219 and chroma
+ * by 255/224; the BT.601 limited set keeps the driver's historic values.
+ */
+struct tegra_dc_csc {
+	u16 yof, kyrgb, kur, kvr, kug, kvg, kub, kvb;
+};
+
+static const struct tegra_dc_csc tegra_dc_csc[][2] = {
+	[DRM_COLOR_YCBCR_BT601] = {
+		[DRM_COLOR_YCBCR_LIMITED_RANGE] = {
+			0x00f0, 0x012a, 0x0000, 0x0198, 0x039b, 0x032f, 0x0204, 0x0000
+		},
+		[DRM_COLOR_YCBCR_FULL_RANGE] = {
+			0x0000, 0x0100, 0x0000, 0x0167, 0x03a8, 0x0349, 0x01c6, 0x0000
+		},
+	},
+	[DRM_COLOR_YCBCR_BT709] = {
+		[DRM_COLOR_YCBCR_LIMITED_RANGE] = {
+			0x00f0, 0x012a, 0x0000, 0x01cb, 0x03c9, 0x0378, 0x021d, 0x0000
+		},
+		[DRM_COLOR_YCBCR_FULL_RANGE] = {
+			0x0000, 0x0100, 0x0000, 0x0193, 0x03d0, 0x0388, 0x01db, 0x0000
+		},
+	},
+	[DRM_COLOR_YCBCR_BT2020] = {
+		[DRM_COLOR_YCBCR_LIMITED_RANGE] = {
+			0x00f0, 0x012a, 0x0000, 0x01ae, 0x03d0, 0x0359, 0x0224, 0x0000
+		},
+		[DRM_COLOR_YCBCR_FULL_RANGE] = {
+			0x0000, 0x0100, 0x0000, 0x017a, 0x03d6, 0x036e, 0x01e2, 0x0000
+		},
+	},
+};
+
+static void tegra_plane_setup_csc(struct tegra_plane *plane,
+				  const struct tegra_dc_window *window)
+{
+	enum drm_color_encoding encoding = window->color_encoding;
+	enum drm_color_range range = window->color_range;
+	const struct tegra_dc_csc *csc;
+
+	if (encoding >= ARRAY_SIZE(tegra_dc_csc))
+		encoding = DRM_COLOR_YCBCR_BT601;
+
+	if (range != DRM_COLOR_YCBCR_FULL_RANGE)
+		range = DRM_COLOR_YCBCR_LIMITED_RANGE;
+
+	csc = &tegra_dc_csc[encoding][range];
+
+	tegra_plane_writel(plane, csc->yof, DC_WIN_CSC_YOF);
+	tegra_plane_writel(plane, csc->kyrgb, DC_WIN_CSC_KYRGB);
+	tegra_plane_writel(plane, csc->kur, DC_WIN_CSC_KUR);
+	tegra_plane_writel(plane, csc->kvr, DC_WIN_CSC_KVR);
+	tegra_plane_writel(plane, csc->kug, DC_WIN_CSC_KUG);
+	tegra_plane_writel(plane, csc->kvg, DC_WIN_CSC_KVG);
+	tegra_plane_writel(plane, csc->kub, DC_WIN_CSC_KUB);
+	tegra_plane_writel(plane, csc->kvb, DC_WIN_CSC_KVB);
+}
+
 static void tegra_dc_setup_window(struct tegra_plane *plane,
 				  const struct tegra_dc_window *window)
 {
@@ -589,16 +651,7 @@ static void tegra_dc_setup_window(struct tegra_plane *plane,
 	value = WIN_ENABLE;
 
 	if (yuv) {
-		/* setup default colorspace conversion coefficients */
-		tegra_plane_writel(plane, 0x00f0, DC_WIN_CSC_YOF);
-		tegra_plane_writel(plane, 0x012a, DC_WIN_CSC_KYRGB);
-		tegra_plane_writel(plane, 0x0000, DC_WIN_CSC_KUR);
-		tegra_plane_writel(plane, 0x0198, DC_WIN_CSC_KVR);
-		tegra_plane_writel(plane, 0x039b, DC_WIN_CSC_KUG);
-		tegra_plane_writel(plane, 0x032f, DC_WIN_CSC_KVG);
-		tegra_plane_writel(plane, 0x0204, DC_WIN_CSC_KUB);
-		tegra_plane_writel(plane, 0x0000, DC_WIN_CSC_KVB);
-
+		tegra_plane_setup_csc(plane, window);
 		value |= CSC_ENABLE;
 	} else if (window->bits_per_pixel < 24) {
 		value |= COLOR_EXPAND;
@@ -757,6 +810,34 @@ static const u64 tegra124_modifiers[] = {
 	DRM_FORMAT_MOD_NVIDIA_16BX2_BLOCK(5),
 	DRM_FORMAT_MOD_INVALID
 };
+
+static void tegra_plane_create_color_properties(struct tegra_dc *dc,
+						struct drm_plane *plane,
+						const u32 *formats,
+						unsigned int num_formats)
+{
+	unsigned int i;
+	int err;
+
+	for (i = 0; i < num_formats; i++)
+		if (drm_format_info(formats[i])->is_yuv)
+			break;
+
+	if (i == num_formats)
+		return;
+
+	err = drm_plane_create_color_properties(plane,
+						BIT(DRM_COLOR_YCBCR_BT601) |
+						BIT(DRM_COLOR_YCBCR_BT709) |
+						BIT(DRM_COLOR_YCBCR_BT2020),
+						BIT(DRM_COLOR_YCBCR_LIMITED_RANGE) |
+						BIT(DRM_COLOR_YCBCR_FULL_RANGE),
+						DRM_COLOR_YCBCR_BT601,
+						DRM_COLOR_YCBCR_LIMITED_RANGE);
+	if (err < 0)
+		dev_err(dc->dev, "failed to create color properties: %d\n",
+			err);
+}
 
 /*
  * Only window A of head A can rotate planar YCbCr surfaces by 90/270
@@ -961,6 +1042,8 @@ static void tegra_plane_atomic_update(struct drm_plane *plane,
 	window.tiling = tegra_plane_state->tiling;
 	window.format = tegra_plane_state->format;
 	window.swap = tegra_plane_state->swap;
+	window.color_encoding = new_state->color_encoding;
+	window.color_range = new_state->color_range;
 
 	for (i = 0; i < fb->format->num_planes; i++) {
 		window.base[i] = tegra_plane_state->iova[i] + fb->offsets[i];
@@ -1062,6 +1145,9 @@ static struct drm_plane *tegra_primary_plane_create(struct drm_device *drm,
 	drm_plane_helper_add(&plane->base, &tegra_plane_helper_funcs);
 	drm_plane_create_blend_mode_property(&plane->base, blend_caps);
 	drm_plane_create_zpos_property(&plane->base, plane->index, 0, 255);
+
+	tegra_plane_create_color_properties(dc, &plane->base, formats,
+					    num_formats);
 
 	rotations = DRM_MODE_ROTATE_0 | DRM_MODE_ROTATE_180 |
 		    DRM_MODE_REFLECT_X | DRM_MODE_REFLECT_Y;
@@ -1535,6 +1621,8 @@ static struct drm_plane *tegra_dc_overlay_plane_create(struct drm_device *drm,
 	drm_plane_helper_add(&plane->base, &tegra_plane_helper_funcs);
 	drm_plane_create_blend_mode_property(&plane->base, blend_caps);
 	drm_plane_create_zpos_property(&plane->base, plane->index, 0, 255);
+	tegra_plane_create_color_properties(dc, &plane->base, formats,
+					    num_formats);
 
 	err = drm_plane_create_rotation_property(&plane->base,
 						 DRM_MODE_ROTATE_0,

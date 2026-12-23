@@ -165,6 +165,9 @@ struct tegra_dc_window {
 	struct tegra_bo_tiling tiling;
 	u32 format;
 	u32 swap;
+
+	enum drm_color_encoding color_encoding;
+	enum drm_color_range color_range;
 };
 
 /* from dc.c */

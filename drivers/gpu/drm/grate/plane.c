@@ -957,6 +957,8 @@ void tegra_plane_copy_state(struct drm_plane *plane,
 	plane->state->src_h = state->src_h;
 	plane->state->alpha = state->alpha;
 	plane->state->rotation = state->rotation;
+	plane->state->color_encoding = state->color_encoding;
+	plane->state->color_range = state->color_range;
 	plane->state->zpos = state->zpos;
 	plane->state->normalized_zpos = state->normalized_zpos;
 	plane->state->src = state->src;
