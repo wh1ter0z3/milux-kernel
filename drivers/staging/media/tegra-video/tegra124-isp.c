@@ -250,7 +250,7 @@ static uint isp_clk_src = 1;
 module_param(isp_clk_src, uint, 0644);
 MODULE_PARM_DESC(isp_clk_src, "Tegra124 ISP: clock source, 0 PLL_P (isp_clk_hz), 1 PLL_C4 at isp_pllc4_hz (default; falls back to 0)");
 
-static uint isp_pllc4_hz = 600000000;
+static uint isp_pllc4_hz = 420000000;
 module_param(isp_pllc4_hz, uint, 0644);
 MODULE_PARM_DESC(isp_pllc4_hz, "Tegra124 ISP: PLL_C4 rate with isp_clk_src=1 (Hz, default 420 MHz as stock; 600000000 = the r156 rate)");
 
