@@ -2116,7 +2116,7 @@ unlock:
 int tegra124_isp_warmup(struct tegra_isp *isp,
 			const struct tegra_isp_vi_shot *shot)
 {
-	const struct isp_rec *real = NULL, *fallback = NULL;
+	const struct isp_rec *real = NULL, *fallback = NULL, *aspect = NULL;
 	unsigned int i;
 	int err = 0;
 
@@ -2135,10 +2135,23 @@ int tegra124_isp_warmup(struct tegra_isp *isp,
 		if (r->width == isp->width && r->height == isp->height &&
 		    !isp_formula)
 			real = r;
+		else if (r->width && !isp_formula && !aspect &&
+			 r->width * isp->height == r->height * isp->width)
+			aspect = r;
 		else if (!r->width && !fallback)
 			fallback = r;
 	}
 
+	/*
+	 * No configuration recorded at this size: one recorded at the same aspect ratio, its geometry
+	 * scaled (isp_patch), rather than the size-independent one. That one comes from the 4:3 photo
+	 * mode, and its other settings shift the lens shading: 16:9 frames turn pink at the corners.
+	 */
+	if (!real && aspect) {
+		dev_info(isp->dev, "no recorded configuration for %ux%u, scaling the %ux%u one\n",
+			 isp->width, isp->height, aspect->width, aspect->height);
+		real = aspect;
+	}
 	if (!real) {
 		dev_info(isp->dev,
 			 "no recorded configuration for %ux%u, geometry by formula\n",
