@@ -261,12 +261,14 @@ unsigned long tegra124_isp_pllc4_rate(void)
 }
 
 /*
- * Which event of a queued frame releases the next frame job: 5 STATS_DONE
- * (as the stock camera's tick), 4 OP_DONE (output written).
+ * Which event of a queued frame releases the next frame job: 4 OP_DONE (output written) or 5 STATS_DONE
+ * (the stock camera's tick). With STATS_DONE the next job reprograms the output planes while the current
+ * frame's last rows are still being written: those rows land in the next buffer and the current one keeps
+ * rows of an older frame (a horizontal tear in moving pictures). OP_DONE keeps 30 fps at 1080p.
  */
-static uint isp_chain_cond = 5;
+static uint isp_chain_cond = 4;
 module_param(isp_chain_cond, uint, 0644);
-MODULE_PARM_DESC(isp_chain_cond, "Tegra124 ISP: event that releases the next queued frame, 4 OP_DONE or 5 STATS_DONE (default)");
+MODULE_PARM_DESC(isp_chain_cond, "Tegra124 ISP: event that releases the next queued frame, 4 OP_DONE (default) or 5 STATS_DONE");
 
 /*
  * Diagnostics for the frame size work: isp_formula uses the size-independent
