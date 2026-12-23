@@ -1411,6 +1411,7 @@ static struct drm_plane *tegra_dc_overlay_plane_create(struct drm_device *drm,
 	struct tegra_plane *plane;
 	unsigned int num_formats;
 	enum drm_plane_type type;
+	const u64 *modifiers;
 	const u32 *formats;
 	int err;
 
@@ -1425,6 +1426,16 @@ static struct drm_plane *tegra_dc_overlay_plane_create(struct drm_device *drm,
 	num_formats = dc->soc->num_overlay_formats;
 	formats = dc->soc->overlay_formats;
 
+	/*
+	 * Windows B and C fetch block-linear surfaces just like window A
+	 * (DC_WINBUF_SURFACE_KIND is per window), so they can scan out the
+	 * same tiled buffers as the primary plane.
+	 */
+	if (dc->soc->supports_block_linear)
+		modifiers = dc->soc->modifiers;
+	else
+		modifiers = linear_modifiers;
+
 	err = tegra_plane_interconnect_init(plane);
 	if (err) {
 		kfree(plane);
@@ -1438,7 +1449,7 @@ static struct drm_plane *tegra_dc_overlay_plane_create(struct drm_device *drm,
 
 	err = drm_universal_plane_init(drm, &plane->base, possible_crtcs,
 				       &tegra_plane_funcs, formats,
-				       num_formats, linear_modifiers,
+				       num_formats, modifiers,
 				       type, NULL);
 	if (err < 0) {
 		kfree(plane);
