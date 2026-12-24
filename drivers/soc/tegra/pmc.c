@@ -5492,6 +5492,17 @@ static u32 tegra_pmc_lp0_wb_phys;
 #define PMC_SCRATCH4_LP0		0x60
 #define PMC_SCRATCH43		0x22c
 static unsigned int tegra_pm_lp0_pmc;
+
+/*
+ * Extra LP0 wake events 0-31 (tegra_pm.lp0_wake_extra, runtime, default none) and which of
+ * them wake on a high level (tegra_pm.lp0_wake_level_extra; the others wake on low). TRM
+ * WAKE_STATUS table: wake6 = GPIO PU5 = the BCM4354 Wi-Fi host-wake (OOB, active high on
+ * the Mi Pad), wake7 = GPIO PU6. The stock kernel arms wake 6, 7, 11, 12, 16, 18 and 23
+ * (WAKE_MASK 0x008518c0) with 6 and 7 high (WAKE_LEVEL 0x000100c0). Wake on Wi-Fi:
+ * lp0_wake_extra=0x40 lp0_wake_level_extra=0x40, plus WoWLAN armed in brcmfmac.
+ */
+static unsigned int tegra_pm_lp0_wake_extra;
+static unsigned int tegra_pm_lp0_wake_level_extra;
 static u32 tegra_pmc_lp0_saved[12];
 
 static bool tegra_pm_lp0;
@@ -5712,9 +5723,11 @@ void tegra_pmc_lp0_prepare(u32 resume)
 	if (status >> 32)
 		tegra_pmc_32k_writel(upper_32_bits(status), PMC_WAKE2_STATUS);
 
-	tegra_pmc_writel(pmc, lower_32_bits(TEGRA124_LP0_WAKE_LEVEL), PMC_WAKE_LEVEL);
+	tegra_pmc_writel(pmc, lower_32_bits(TEGRA124_LP0_WAKE_LEVEL) |
+			 (tegra_pm_lp0_wake_level_extra & tegra_pm_lp0_wake_extra), PMC_WAKE_LEVEL);
 	tegra_pmc_writel(pmc, upper_32_bits(TEGRA124_LP0_WAKE_LEVEL), PMC_WAKE2_LEVEL);
-	tegra_pmc_writel(pmc, lower_32_bits(TEGRA124_LP0_WAKE_MASK), PMC_WAKE_MASK);
+	tegra_pmc_writel(pmc, lower_32_bits(TEGRA124_LP0_WAKE_MASK) | tegra_pm_lp0_wake_extra,
+			 PMC_WAKE_MASK);
 	tegra_pmc_writel(pmc, upper_32_bits(TEGRA124_LP0_WAKE_MASK), PMC_WAKE2_MASK);
 	tegra_lp0_trace_step(0x07);
 
@@ -5985,6 +5998,10 @@ module_param_named(lp0, tegra_pm_lp0, bool, 0644);
 module_param_named(lp0_wb, tegra_pm_lp0_wb, int, 0644);
 module_param_named(lp0_pmc, tegra_pm_lp0_pmc, uint, 0644);
 module_param_named(lp0_dpd_late, tegra_pm_lp0_dpd_late, bool, 0644);
+module_param_named(lp0_wake_extra, tegra_pm_lp0_wake_extra, uint, 0644);
+module_param_named(lp0_wake_level_extra, tegra_pm_lp0_wake_level_extra, uint, 0644);
+MODULE_PARM_DESC(lp0_wake_extra, "extra LP0 wake events 0-31 as a mask (0x40 = wake6, Wi-Fi host-wake GPIO PU5)");
+MODULE_PARM_DESC(lp0_wake_level_extra, "of lp0_wake_extra, the events that wake on a high level (others low)");
 MODULE_PARM_DESC(lp0_pmc, "Mi Pad LP0 debug (PMC): bit0 no IO DPD, bit1 USB pads out of DPD, bit2 vendor core timers, bit3 ignored (was: no SYSCLK_OE), bit4 clear SCRATCH43, bit5 stock CPU timers");
 MODULE_PARM_DESC(lp0_wb, "LP0 warm boot code: 0 bootloader copy, 1 kernel copy, 2 mocha-wb0-debug.bin");
 MODULE_PARM_DESC(lp0, "Mi Pad: system suspend in LP0 (SoC off) instead of LP1 (experimental)");
