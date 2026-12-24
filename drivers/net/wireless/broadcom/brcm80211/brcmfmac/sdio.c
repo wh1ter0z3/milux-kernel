@@ -323,6 +323,17 @@ struct rte_console {
 					 */
 #define BRCMF_IDLE_INTERVAL	1
 
+/*
+ * sdio_idle (runtime, 0644): -1 = driver default (put the bus to sleep after
+ * BRCMF_IDLE_INTERVAL idle watchdog ticks: clock request dropped, and on
+ * save/restore chips such as the BCM4354 the KSO bit cleared), 0 = never put
+ * the bus to sleep, N > 0 = after N idle ticks. A debug aid for SDIO errors
+ * that may come from the sleep/wake (KSO) handshake; 0 costs Wi-Fi idle power.
+ */
+static int brcmf_sdio_idle = -1;
+module_param_named(sdio_idle, brcmf_sdio_idle, int, 0644);
+MODULE_PARM_DESC(sdio_idle, "SDIO bus sleep after N idle watchdog ticks (-1 driver default, 0 never)");
+
 #define KSO_WAIT_US 50
 #define MAX_KSO_ATTEMPTS (PMU_MAX_TRANSITION_DLY/KSO_WAIT_US)
 #define BRCMF_SDIO_MAX_ACCESS_ERRORS	5
@@ -2725,6 +2736,9 @@ static void brcmf_sdio_dpc(struct brcmf_sdio *bus)
 
 	if ((bus->sdiodev->state != BRCMF_SDIOD_DATA) || (err != 0)) {
 		brcmf_err("failed backplane access over SDIO, halting operation\n");
+		brcmf_err("SDIO: err %d state %d clkstate %d sleeping %d sr %d ipend %d\n",
+			  err, bus->sdiodev->state, bus->clkstate, bus->sleeping,
+			  bus->sr_enabled, atomic_read(&bus->ipend));
 		atomic_set(&bus->intstatus, 0);
 		if (bus->ctrl_frame_stat) {
 			sdio_claim_host(bus->sdiodev->func1);
@@ -3730,11 +3744,16 @@ static void brcmf_sdio_bus_watchdog(struct brcmf_sdio *bus)
 
 	/* On idle timeout clear activity flag and/or turn off clock */
 	if (!bus->dpc_triggered) {
+		int idletime;
+
 		rmb();
-		if ((!bus->dpc_running) && (bus->idletime > 0) &&
+		idletime = READ_ONCE(brcmf_sdio_idle);
+		if (idletime < 0)
+			idletime = bus->idletime;
+		if ((!bus->dpc_running) && (idletime > 0) &&
 		    (bus->clkstate == CLK_AVAIL)) {
 			bus->idlecount++;
-			if (bus->idlecount > bus->idletime) {
+			if (bus->idlecount > idletime) {
 				brcmf_dbg(SDIO, "idle\n");
 				sdio_claim_host(bus->sdiodev->func1);
 #ifdef DEBUG
