@@ -114,11 +114,18 @@ module_param_named(runpm, nouveau_runtime_pm, int, 0400);
 /*
  * Tegra (GK20A): power the GPU down when it has been idle for tegra_railgate_ms
  * (runtime PM of the platform device: state saved as for a runtime suspend, then
- * reset, clamps, clocks off and vdd_gpu released). Off by default.
+ * reset, clamps, clocks off and vdd_gpu released).
+ *
+ * 0 (default): no runtime PM, as before.
+ * 1: runtime PM set up but forbidden; nothing gates until it is allowed at run
+ *    time with "echo auto > /sys/bus/platform/devices/57000000.gpu/power/control"
+ *    ("echo on" stops it again). A boot with 1 behaves like 0 until then, so a
+ *    gating attempt that hangs is undone by the next (watchdog) reboot.
+ * 2: allowed from boot (the r159 behaviour, which hung the boot then).
  */
-static bool nouveau_tegra_railgate;
-module_param_named(tegra_railgate, nouveau_tegra_railgate, bool, 0400);
-MODULE_PARM_DESC(tegra_railgate, "Tegra GPU: power down (clamps, clocks, vdd_gpu) when idle (default off)");
+static int nouveau_tegra_railgate;
+module_param_named(tegra_railgate, nouveau_tegra_railgate, int, 0400);
+MODULE_PARM_DESC(tegra_railgate, "Tegra GPU: power down when idle (0 off, 1 opt in at run time through power/control, 2 from boot)");
 static int nouveau_tegra_railgate_ms = 2000;
 module_param_named(tegra_railgate_ms, nouveau_tegra_railgate_ms, int, 0400);
 MODULE_PARM_DESC(tegra_railgate_ms, "Tegra GPU: idle time before rail gating (ms, default 2000)");
@@ -126,7 +133,7 @@ MODULE_PARM_DESC(tegra_railgate_ms, "Tegra GPU: idle time before rail gating (ms
 static bool
 nouveau_platform_runpm(struct device *dev)
 {
-	return nouveau_tegra_railgate && !dev_is_pci(dev);
+	return nouveau_tegra_railgate > 0 && !dev_is_pci(dev);
 }
 
 static struct drm_driver driver_stub;
@@ -711,9 +718,12 @@ nouveau_drm_device_init(struct nouveau_drm *drm)
 		pm_runtime_set_autosuspend_delay(dev->dev, nouveau_tegra_railgate_ms);
 		pm_runtime_get_noresume(dev->dev);
 		pm_runtime_enable(dev->dev);
+		if (nouveau_tegra_railgate == 1)
+			pm_runtime_forbid(dev->dev);
 		pm_runtime_mark_last_busy(dev->dev);
 		pm_runtime_put_autosuspend(dev->dev);
-		NV_INFO(drm, "rail gating after %d ms idle\n", nouveau_tegra_railgate_ms);
+		NV_INFO(drm, "rail gating after %d ms idle%s\n", nouveau_tegra_railgate_ms,
+			nouveau_tegra_railgate == 1 ? " once allowed (power/control = auto)" : "");
 	} else if (nouveau_pmops_runtime()) {
 		pm_runtime_use_autosuspend(dev->dev);
 		pm_runtime_set_autosuspend_delay(dev->dev, 5000);

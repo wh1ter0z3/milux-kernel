@@ -98,6 +98,17 @@ struct gk20a_devfreq {
 
 	/** @kbps: EMC bandwidth last requested, in kB/s. */
 	u32 kbps;
+
+	/**
+	 * @gated: set by gk20a_devfreq_suspend() until gk20a_devfreq_resume(). The GPU may be in
+	 * reset with its clocks off: a devfreq update that still runs (a thermal cooling state
+	 * change goes through PM QoS even with the monitor suspended, and a read of cur_freq)
+	 * must not touch its registers, or the bus hangs.
+	 */
+	bool gated;
+
+	/** @cur_freq: GPC clock last set, reported while gated. */
+	unsigned long cur_freq;
 };
 
 static struct gk20a_devfreq *dev_to_gk20a_devfreq(struct device *dev)
@@ -244,6 +255,12 @@ static int gk20a_devfreq_target(struct device *dev, unsigned long *freq,
 	 * runtime-resumed the I2C charger ~65 times a second with an idle GPU. Only ask for a different pstate.
 	 */
 	gdevfreq = dev_to_gk20a_devfreq(dev);
+	if (gdevfreq && READ_ONCE(gdevfreq->gated)) {
+		/* powered down: request the clock again at resume (pstate 0 = none yet) */
+		*freq = pstates[i].base.domain[nv_clk_src_gpc] * GK20A_CLK_GPC_MDIV;
+		gdevfreq->pstate = 0;
+		return 0;
+	}
 	if (!gdevfreq || gdevfreq->pstate != pstates[i].pstate) {
 		ret = nvkm_clk_ustate(base, pstates[i].pstate, 0);
 		ret |= nvkm_clk_ustate(base, pstates[i].pstate, 1);
@@ -257,8 +274,10 @@ static int gk20a_devfreq_target(struct device *dev, unsigned long *freq,
 
 	*freq = pstates[i].base.domain[nv_clk_src_gpc] * GK20A_CLK_GPC_MDIV;
 
-	if (gdevfreq)
+	if (gdevfreq) {
+		gdevfreq->cur_freq = *freq;
 		gk20a_devfreq_set_bw(gdevfreq, *freq);
+	}
 
 	return 0;
 }
@@ -268,6 +287,12 @@ static int gk20a_devfreq_get_cur_freq(struct device *dev, unsigned long *freq)
 	struct nouveau_drm *drm = dev_get_drvdata(dev);
 	struct nvkm_subdev *subdev = nvkm_device_subdev(drm->nvkm, NVKM_SUBDEV_CLK, 0);
 	struct nvkm_clk *base = nvkm_clk(subdev);
+	struct gk20a_devfreq *gdevfreq = dev_to_gk20a_devfreq(dev);
+
+	if (gdevfreq && READ_ONCE(gdevfreq->gated)) {
+		*freq = gdevfreq->cur_freq;
+		return 0;
+	}
 
 	*freq = nvkm_clk_read(base, nv_clk_src_gpc) * GK20A_CLK_GPC_MDIV;
 
@@ -292,6 +317,13 @@ static int gk20a_devfreq_get_dev_status(struct device *dev,
 	struct gk20a_devfreq *gdevfreq = dev_to_gk20a_devfreq(dev);
 
 	gk20a_devfreq_get_cur_freq(dev, &status->current_frequency);
+
+	if (READ_ONCE(gdevfreq->gated)) {
+		/* powered down: idle, and the PMU counters must not be read */
+		status->busy_time = 0;
+		status->total_time = 1;
+		return 0;
+	}
 
 	gk20a_devfreq_update_utilization(gdevfreq);
 
@@ -418,6 +450,7 @@ int gk20a_devfreq_resume(struct device *dev)
 		return 0;
 
 	gdevfreq->pstate = 0;	/* the clock was re-initialised: request it again */
+	WRITE_ONCE(gdevfreq->gated, false);
 	return devfreq_resume_device(gdevfreq->devfreq);
 }
 
@@ -431,6 +464,7 @@ int gk20a_devfreq_suspend(struct device *dev)
 		return 0;
 
 	ret = devfreq_suspend_device(gdevfreq->devfreq);
+	WRITE_ONCE(gdevfreq->gated, true);
 
 	/* the GPU is powered down: drop its memory bandwidth request until devfreq polls again */
 	icc_set_bw(gdevfreq->icc_read, 0, 0);
