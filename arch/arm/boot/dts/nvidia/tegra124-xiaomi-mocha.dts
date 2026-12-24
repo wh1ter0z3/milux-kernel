@@ -59,12 +59,20 @@
 		#size-cells = <2>;
 		ranges;
 
-		/* crash log kept across warm resets (the vendor kernel's persistent_ram range) */
+		/*
+		 * Crash log kept across warm resets (the vendor kernel's persistent_ram range):
+		 * 8 oops/panic records, the console, a userspace log (/dev/pmsg0) and the
+		 * function trace when it is switched on; ECC because the DRAM goes unrefreshed
+		 * for a moment during a watchdog or PMIC reset.
+		 */
 		ramoops@fd400000 {
 			compatible = "ramoops";
 			reg = <0x0 0xfd400000 0x0 0x200000>;
 			record-size = <0x20000>;
 			console-size = <0x80000>;
+			pmsg-size = <0x20000>;
+			ftrace-size = <0x20000>;
+			ecc-size = <16>;
 		};
 
 		/*
