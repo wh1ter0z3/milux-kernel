@@ -4191,7 +4191,9 @@ static s32 brcmf_cfg80211_resume(struct wiphy *wiphy)
 
 	if (cfg->wowl.active) {
 		brcmf_report_wowl_wakeind(wiphy, ifp);
-		brcmf_fil_iovar_int_set(ifp, "wowl_clear", 0);
+		if (brcmf_fil_iovar_int_set(ifp, "wowl_clear", 0))
+			brcmf_bus_recover(cfg->pub->bus_if->dev,
+					  "firmware did not leave WoWLAN");
 		brcmf_config_wowl_pattern(ifp, "clr", NULL, 0, NULL, 0);
 		if (!brcmf_feat_is_enabled(ifp, BRCMF_FEAT_WOWL_ARP_ND))
 			brcmf_configure_arp_nd_offload(ifp, true);

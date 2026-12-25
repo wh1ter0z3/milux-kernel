@@ -1182,6 +1182,22 @@ static void brcmf_bus_schedule_reset(struct brcmf_bus *bus_if)
 	mutex_unlock(&bus_if->bus_reset_lock);
 }
 
+/*
+ * Reset the bus and reload the firmware because its state cannot be trusted
+ * any more (e.g. it did not come out of WoWLAN after a suspend). Unlike
+ * brcmf_fw_crashed() no memory dump is taken: the firmware has not crashed.
+ */
+void brcmf_bus_recover(struct device *dev, const char *why)
+{
+	struct brcmf_bus *bus_if = dev_get_drvdata(dev);
+
+	if (!bus_if || !bus_if->drvr)
+		return;
+
+	bphy_err(bus_if->drvr, "%s, resetting the bus\n", why);
+	brcmf_bus_schedule_reset(bus_if);
+}
+
 void brcmf_bus_cancel_reset_work(struct brcmf_bus *bus_if)
 {
 	mutex_lock(&bus_if->bus_reset_lock);

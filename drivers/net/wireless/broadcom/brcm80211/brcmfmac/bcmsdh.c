@@ -830,13 +830,30 @@ static int brcmf_sdiod_freezer_on(struct brcmf_sdio_dev *sdiodev)
 	return res;
 }
 
-static void brcmf_sdiod_freezer_off(struct brcmf_sdio_dev *sdiodev)
+static int brcmf_sdiod_freezer_off(struct brcmf_sdio_dev *sdiodev)
 {
+	int err;
+
 	sdio_claim_host(sdiodev->func1);
-	brcmf_sdio_sleep(sdiodev->bus, false);
+	err = brcmf_sdio_sleep(sdiodev->bus, false);
 	sdio_release_host(sdiodev->func1);
+
+	/*
+	 * The data worker parked in brcmf_sdiod_try_freeze() with the device
+	 * state set to DOWN and sets it back to DATA only when it runs again,
+	 * some time after the threads are released. The wiphy resume that
+	 * follows this one (WoWLAN wake reason, wowl_clear, power save mode)
+	 * then finds the bus down ("bus is down. we have nothing to do"), and
+	 * the firmware stays in its WoWLAN state: associations still work,
+	 * but every 4-way handshake times out. Mark the bus up first.
+	 */
+	if (!err && sdiodev->state == BRCMF_SDIOD_DOWN)
+		brcmf_sdiod_change_state(sdiodev, BRCMF_SDIOD_DATA);
+
 	atomic_set(&sdiodev->freezer->freezing, 0);
 	complete_all(&sdiodev->freezer->resumed);
+
+	return err;
 }
 
 bool brcmf_sdiod_freezing(struct brcmf_sdio_dev *sdiodev)
@@ -1247,7 +1264,9 @@ static int brcmf_ops_sdio_resume(struct device *dev)
 		if (sdiodev->wowl_enabled && sdiodev->settings->bus.sdio.oob_irq_supported)
 			disable_irq_wake(sdiodev->settings->bus.sdio.oob_irq_nr);
 
-		brcmf_sdiod_freezer_off(sdiodev);
+		if (brcmf_sdiod_freezer_off(sdiodev) && sdiodev->wowl_enabled)
+			brcmf_bus_recover(&sdiodev->func1->dev,
+					  "chip did not wake after suspend");
 	}
 
 	return ret;
