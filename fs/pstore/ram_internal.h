@@ -73,6 +73,7 @@ struct persistent_ram_zone {
 	struct rs_control *rs_decoder;
 	int corrected_bytes;
 	int bad_blocks;
+	bool bad_header;
 	struct persistent_ram_ecc_info ecc_info;
 
 	char *old_log;

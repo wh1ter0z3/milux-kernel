@@ -237,6 +237,7 @@ static int persistent_ram_init_ecc(struct persistent_ram_zone *prz,
 
 	prz->corrected_bytes = 0;
 	prz->bad_blocks = 0;
+	prz->bad_header = false;
 
 	numerr = persistent_ram_decode_rs8(prz, buffer, sizeof(*buffer),
 					   prz->par_header);
@@ -244,7 +245,8 @@ static int persistent_ram_init_ecc(struct persistent_ram_zone *prz,
 		pr_info("error in header, %d\n", numerr);
 		prz->corrected_bytes += numerr;
 	} else if (numerr < 0) {
-		pr_info_ratelimited("uncorrectable error in header\n");
+		/* reported by persistent_ram_post_init() if it matters */
+		prz->bad_header = true;
 		prz->bad_blocks++;
 	}
 
@@ -540,8 +542,22 @@ static int persistent_ram_post_init(struct persistent_ram_zone *prz, u32 sig,
 	if (prz->buffer->sig == sig) {
 		if (buffer_size(prz) == 0 && buffer_start(prz) == 0) {
 			pr_debug("found existing empty buffer\n");
+			/*
+			 * An empty record whose header parity does not match,
+			 * e.g. one left by a layout without ECC: nothing to
+			 * lose, write the parity instead of complaining about
+			 * it on every boot (an empty record is never zapped).
+			 */
+			if (prz->bad_header) {
+				prz->bad_header = false;
+				prz->bad_blocks = 0;
+				persistent_ram_update_header_ecc(prz);
+			}
 			return 0;
 		}
+
+		if (prz->bad_header)
+			pr_info_ratelimited("uncorrectable error in header\n");
 
 		if (buffer_size(prz) > prz->buffer_size ||
 		    buffer_start(prz) > buffer_size(prz)) {
