@@ -1732,8 +1732,16 @@
 						regulator-name = "vdd_gpu";
 						regulator-min-microvolt = <700000>;
 						regulator-max-microvolt = <1400000>;
-						/* nouveau hangs on its first register access if the rail drops (seen on Shield Tablet) */
-						regulator-always-on;
+						/*
+						 * Not always-on, so GPU rail gating can switch it off (stock does). soctherm
+						 * (vdd-gpu-supply) and nouveau each hold it enabled, so it stays on unless
+						 * nouveau.tegra_railgate_vdd asks for it to go off while the GPU is gated;
+						 * nouveau hangs on a register access if the rail drops under a running GPU.
+						 * boot-on: it is on from the bootloader and enabled at registration.
+						 */
+						regulator-boot-on;
+						/* SMPS45 slew at worst 2.5 mV/us: 0 -> 1.4 V in 560 us (VERIFY on a scope) */
+						regulator-enable-ramp-delay = <1000>;
 					};
 
 					vddio_ddr: smps6 {
@@ -3204,6 +3212,9 @@
 	};
 
 	thermal-sensor@700e2000 {
+		/* the GPU tsensor sits in vdd_gpu: soctherm keeps the rail on and holds it for rail gating */
+		vdd-gpu-supply = <&vdd_gpu>;
+
 		throttle-cfgs {
 			/*
 			 * U903 (NCS2202 comparator) pulls DROOP_ALERT (KB_ROW15, SOC_THERM_OC1) low as soon as VDD_SYS
