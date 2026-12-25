@@ -446,6 +446,41 @@ static int tegra_gpio_populate_parent_fwspec(struct gpio_chip *chip,
 }
 
 #ifdef CONFIG_PM_SLEEP
+/*
+ * Drop the interrupt enables of pins that the IRQ core holds masked now.
+ *
+ * Suspend saves GPIO_INT_ENB and replaces it with the wake enables. A wake
+ * interrupt that fires while the system is suspended or still resuming is
+ * masked by the IRQ core (handle_level_irq() masks it, irq_pm_check_wakeup()
+ * marks it disabled and pending), which clears the bit in the hardware but not
+ * in the saved copy. Writing the saved copy back would unmask the pin behind
+ * the IRQ core: for a level interrupt that is still asserted (e.g. a Wi-Fi
+ * host-wake line after a wake packet) the bank interrupt then fires again and
+ * again while mask_irq() is a no-op because the descriptor is already masked,
+ * an interrupt storm on the CPU that handles the bank. The IRQ core unmasks
+ * the pin itself when it re-enables the interrupt (resume_device_irqs()).
+ */
+static u32 tegra_gpio_resume_int_enb(struct tegra_gpio_info *tgi,
+				     unsigned int gpio, u32 int_enb)
+{
+	struct irq_domain *domain = tgi->gc.irq.domain;
+	unsigned long pins = int_enb & 0xff;
+	unsigned int pin;
+
+	if (!domain)
+		return int_enb;
+
+	for_each_set_bit(pin, &pins, 8) {
+		unsigned int irq = irq_find_mapping(domain, gpio + pin);
+		struct irq_data *d = irq ? irq_get_irq_data(irq) : NULL;
+
+		if (d && irqd_irq_masked(d))
+			int_enb &= ~BIT(pin);
+	}
+
+	return int_enb;
+}
+
 static int tegra_gpio_resume(struct device *dev)
 {
 	struct tegra_gpio_info *tgi = dev_get_drvdata(dev);
@@ -473,7 +508,9 @@ static int tegra_gpio_resume(struct device *dev)
 					  GPIO_OE(tgi, gpio));
 			tegra_gpio_writel(tgi, bank->int_lvl[p],
 					  GPIO_INT_LVL(tgi, gpio));
-			tegra_gpio_writel(tgi, bank->int_enb[p],
+			tegra_gpio_writel(tgi,
+					  tegra_gpio_resume_int_enb(tgi, gpio,
+								    bank->int_enb[p]),
 					  GPIO_INT_ENB(tgi, gpio));
 		}
 	}
