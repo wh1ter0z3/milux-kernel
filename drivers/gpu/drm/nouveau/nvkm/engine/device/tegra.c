@@ -44,6 +44,23 @@ nvkm_device_tegra_power_up(struct nvkm_device_tegra *tdev)
 	 * the rail's enable ramp (regulator-enable-ramp-delay) before returning.
 	 */
 	if (tdev->vdd && !tdev->vdd_on) {
+		if (!tdev->vdd_boot_uv) {
+			/* probe: the voltage the GPU first powered up at (1.1 V on the Mi Pad 1) */
+			int uv = regulator_get_voltage(tdev->vdd);
+
+			tdev->vdd_boot_uv = uv > 0 ? clamp(uv, 900000, 1200000) : 1000000;
+		} else if (tdev->rail_off) {
+			/*
+			 * The rail keeps the voltage of the last pstate (0.7 V at idle). The GPC does
+			 * not come up from a cold power-on there (r212: GPC0 priv registers fault
+			 * after every rail cycle); power up at the boot voltage, devfreq lowers it
+			 * again from the first pstate change on.
+			 */
+			ret = regulator_set_voltage(tdev->vdd, tdev->vdd_boot_uv, 1200000);
+			if (ret)
+				dev_warn(&tdev->pdev->dev, "vdd_gpu %d uV for power-up: %d\n",
+					 tdev->vdd_boot_uv, ret);
+		}
 		ret = regulator_enable(tdev->vdd);
 		if (ret)
 			goto err_power;
@@ -511,9 +528,41 @@ nvkm_device_tegra_power_off(struct nvkm_device *device)
 	nvkm_device_tegra_clocks_off(tdev);
 
 	ret = nvkm_device_tegra_rail_off(device);
-	if (ret == 0)
+	if (ret == 0) {
 		tdev->ring_cold = true;
+		tdev->gr_cold = true;
+	}
 	return ret > 0 ? -EBUSY : ret;
+}
+
+/* GR init after a rail power-up: check the GPC answers first (gk20a_gr_init) */
+bool
+nvkm_device_tegra_take_gr_cold(struct nvkm_device *device)
+{
+	struct nvkm_device_tegra *tdev;
+	bool cold;
+
+	if (!device->func->tegra)
+		return false;
+	tdev = device->func->tegra(device);
+	cold = tdev->gr_cold;
+	tdev->gr_cold = false;
+	return cold;
+}
+
+/* fail-safe recovery with the rail on: back to the boot voltage first */
+int
+nvkm_device_tegra_boot_voltage(struct nvkm_device *device)
+{
+	struct nvkm_device_tegra *tdev;
+
+	if (!device->func->tegra)
+		return -ENODEV;
+	tdev = device->func->tegra(device);
+	if (!tdev->vdd || !tdev->vdd_boot_uv)
+		return -ENODEV;
+	tdev->gr_cold = true;
+	return regulator_set_voltage(tdev->vdd, tdev->vdd_boot_uv, 1200000);
 }
 
 int
@@ -696,6 +745,18 @@ nvkm_device_tegra_power_off(struct nvkm_device *device)
 void
 nvkm_device_tegra_ring_reinit(struct nvkm_device *device)
 {
+}
+
+bool
+nvkm_device_tegra_take_gr_cold(struct nvkm_device *device)
+{
+	return false;
+}
+
+int
+nvkm_device_tegra_boot_voltage(struct nvkm_device *device)
+{
+	return -ENOSYS;
 }
 
 int

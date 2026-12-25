@@ -145,6 +145,11 @@ MODULE_PARM_DESC(tegra_railgate_vdd, "Tegra GPU: vdd_gpu off while rail-gated (0
 static unsigned int nouveau_tegra_rail_cycles;
 /* set when a resume after a rail power-off failed: vdd_gpu stays on for the rest of the boot */
 static bool nouveau_tegra_railgate_vdd_failed;
+/*
+ * Set when the GPU could not be brought back at all: it stays in reset, clamped, clocks off,
+ * and every GPU ioctl and runtime resume fails at once without touching it.
+ */
+static bool nouveau_tegra_gpu_dead;
 module_param_named(tegra_rail_cycles, nouveau_tegra_rail_cycles, uint, 0444);
 MODULE_PARM_DESC(tegra_rail_cycles, "Tegra GPU: times vdd_gpu was switched off by rail gating");
 
@@ -1381,6 +1386,8 @@ nouveau_platform_runtime_resume(struct nouveau_drm *drm)
 {
 	if (!nouveau_platform_runpm(drm->dev->dev))
 		return 0;
+	if (READ_ONCE(nouveau_tegra_gpu_dead))
+		return -ENODEV;
 
 	return nouveau_platform_railgate_resume(drm);
 }
@@ -1411,7 +1418,18 @@ nouveau_platform_railgate_resume(struct nouveau_drm *drm)
 	WRITE_ONCE(nouveau_tegra_railgate_vdd_failed, true);
 	NV_ERROR(drm, "rail gating: GPU did not come back after vdd_gpu off (%d); vdd_gpu stays on until reboot\n",
 		 ret);
+	/*
+	 * Full re-init with the rail on, as close to probe as possible in place: GPU in reset,
+	 * clamped, stopped; vdd_gpu back at the boot voltage; power-up with the priv ring brought
+	 * up again; the first GR init checks the GPC and does the nvgpu GR reset; nouveau
+	 * re-initialised. (Unbinding and probing nouveau again is not done: with sway's open
+	 * DRM file that teardown is not safe.)
+	 */
 	nvkm_device_tegra_railgate(drm->nvkm, true);
+	ret = nvkm_device_tegra_boot_voltage(drm->nvkm);
+	if (ret)
+		NV_WARN(drm, "rail gating: boot voltage for recovery: %d\n", ret);
+	usleep_range(1000, 2000);
 	nvkm_device_tegra_ring_reinit(drm->nvkm);
 	ret = nvkm_device_tegra_railgate(drm->nvkm, false);
 	if (!ret)
@@ -1427,7 +1445,9 @@ nouveau_platform_railgate_resume(struct nouveau_drm *drm)
 	 * attempt away; GPU clients get errors until a reboot.
 	 */
 	nvkm_device_tegra_railgate(drm->nvkm, true);
-	NV_ERROR(drm, "rail gating: GPU recovery failed (%d), GPU left powered down until reboot\n", ret);
+	WRITE_ONCE(nouveau_tegra_gpu_dead, true);
+	NV_ERROR(drm, "rail gating: GPU recovery failed (%d), GPU left powered down until reboot; GPU ioctls fail from now on\n",
+		 ret);
 	return ret;
 }
 
@@ -1551,10 +1571,17 @@ nouveau_drm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	struct drm_device *dev = filp->minor->dev;
 	long ret;
 
+	if (READ_ONCE(nouveau_tegra_gpu_dead))
+		return -ENODEV;
+
 	ret = pm_runtime_get_sync(dev->dev);
 	if (ret < 0 && ret != -EACCES) {
 		pm_runtime_put_autosuspend(dev->dev);
 		return ret;
+	}
+	if (READ_ONCE(nouveau_tegra_gpu_dead)) {
+		pm_runtime_put_autosuspend(dev->dev);
+		return -ENODEV;
 	}
 
 	switch (_IOC_NR(cmd) - DRM_COMMAND_BASE) {

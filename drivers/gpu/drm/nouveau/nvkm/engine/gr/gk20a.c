@@ -20,6 +20,7 @@
  * DEALINGS IN THE SOFTWARE.
  */
 #include "gf100.h"
+#include <core/tegra.h>
 #include "ctxgf100.h"
 
 #include <core/firmware.h>
@@ -185,11 +186,98 @@ gk20a_gr_set_hww_esr_report_mask(struct gf100_gr *gr)
 	nvkm_wr32(device, 0x419e4c, 0x7f);
 }
 
+static bool
+gk20a_gr_gpc_bad(u32 v)
+{
+	return (v >> 16) == 0xbadf || (v >> 20) == 0xbad;
+}
+
+/*
+ * After a cold power-up of the GPU (rail gating stage B), the GR reset of nvgpu's
+ * gk20a_init_gr_prepare() and gr_gk20a_ctx_reset(): PGRAPH, BLG and PERFMON held in reset
+ * (50 ms, as nouveau's NvGrResetWar for GR not answering priv accesses after a cold
+ * boot), the priv ring enumerated again so the GPC stations join, the FE power mode
+ * forced on, the SYS/GPC/BE contexts reset, the FE power mode back to auto.
+ * Reference: nvgpu (L4T 3.10) gr_gk20a.c.
+ */
+static void
+gk20a_gr_cold_reset(struct gf100_gr *gr)
+{
+	struct nvkm_device *device = gr->base.engine.subdev.device;
+
+	nvkm_mask(device, 0x000200, 0x18001000, 0x00000000);
+	nvkm_rd32(device, 0x000200);
+	msleep(50);
+	nvkm_mask(device, 0x000200, 0x18001000, 0x18001000);
+	nvkm_rd32(device, 0x000200);
+
+	nvkm_wr32(device, 0x12004c, 0x4);
+	nvkm_wr32(device, 0x122204, 0x2);
+	nvkm_rd32(device, 0x122204);
+	nvkm_usec(device, 10000,
+		if (!(nvkm_rd32(device, 0x12004c) & 0x3f))
+			break;
+		NVKM_DELAY
+	);
+
+	nvkm_wr32(device, 0x404170, 0x00000012);
+	nvkm_usec(device, 2000,
+		if (!(nvkm_rd32(device, 0x404170) & 0x10))
+			break;
+		NVKM_DELAY
+	);
+	nvkm_wr32(device, 0x409614, 0x00000070);
+	nvkm_rd32(device, 0x409614);
+	udelay(20);
+	nvkm_wr32(device, 0x409614, 0x00000770);
+	nvkm_rd32(device, 0x409614);
+	udelay(20);
+	nvkm_wr32(device, 0x404170, 0x00000010);
+	nvkm_usec(device, 2000,
+		if (!(nvkm_rd32(device, 0x404170) & 0x10))
+			break;
+		NVKM_DELAY
+	);
+}
+
+/*
+ * First GR init after a rail power-up: GPC0 must answer (its TPC count as read at probe)
+ * before anything else; else one nvgpu-style GR reset, and if the GPC still does not
+ * answer fail at once instead of running into the 2-5 s FECS/ctxsw timeouts.
+ */
+static int
+gk20a_gr_cold_check(struct gf100_gr *gr)
+{
+	struct nvkm_subdev *subdev = &gr->base.engine.subdev;
+	struct nvkm_device *device = subdev->device;
+	u32 tpc = nvkm_rd32(device, 0x502608);
+
+	if (!gk20a_gr_gpc_bad(tpc) && tpc == gr->tpc_nr[0])
+		return 0;
+
+	nvkm_warn(subdev, "GPC0 after power-up: tpc %08x (want %u), ring gpcs %08x, fecs %08x, pmc %08x\n",
+		  tpc, gr->tpc_nr[0], nvkm_rd32(device, 0x120078),
+		  nvkm_rd32(device, 0x409604), nvkm_rd32(device, 0x000200));
+	gk20a_gr_cold_reset(gr);
+	tpc = nvkm_rd32(device, 0x502608);
+	nvkm_warn(subdev, "GPC0 after GR reset: tpc %08x, ring gpcs %08x\n",
+		  tpc, nvkm_rd32(device, 0x120078));
+	if (gk20a_gr_gpc_bad(tpc) || tpc != gr->tpc_nr[0])
+		return -ENODEV;
+	return 0;
+}
+
 int
 gk20a_gr_init(struct gf100_gr *gr)
 {
 	struct nvkm_device *device = gr->base.engine.subdev.device;
 	int ret;
+
+	if (nvkm_device_tegra_take_gr_cold(device)) {
+		ret = gk20a_gr_cold_check(gr);
+		if (ret)
+			return ret;
+	}
 
 	/* Clear SCC RAM */
 	nvkm_wr32(device, 0x40802c, 0x1);

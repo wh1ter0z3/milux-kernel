@@ -24,6 +24,8 @@ struct nvkm_device_tegra {
 	bool mc_blocked;	/* GPU memory client flushed and blocked (MC hot reset) */
 	struct reset_control *mc_rst;	/* optional "mc": MC_CLIENT_HOTRESET_CTRL_1.GPU */
 	u32 boot0;		/* PMC_BOOT_0 of the running GPU, for the power-up self-test */
+	int vdd_boot_uv;	/* vdd_gpu as the bootloader left it: the cold power-up voltage */
+	bool gr_cold;		/* first GR init after a rail power-up still pending */
 
 	struct tegra_pmc *pmc;
 
@@ -64,6 +66,8 @@ int nvkm_device_tegra_rail_off(struct nvkm_device *);
 bool nvkm_device_tegra_rail_is_off(struct nvkm_device *);
 int nvkm_device_tegra_power_off(struct nvkm_device *);
 void nvkm_device_tegra_ring_reinit(struct nvkm_device *);
+bool nvkm_device_tegra_take_gr_cold(struct nvkm_device *);
+int nvkm_device_tegra_boot_voltage(struct nvkm_device *);
 int nvkm_device_tegra_new(const struct nvkm_device_tegra_func *,
 			  struct platform_device *,
 			  const char *cfg, const char *dbg,
