@@ -536,10 +536,12 @@ static int palmas_smps_set_ramp_delay(struct regulator_dev *rdev,
 	return ret;
 }
 
+static int palmas_smps_disable(struct regulator_dev *rdev);
+
 static const struct regulator_ops palmas_ops_smps = {
 	.is_enabled		= regulator_is_enabled_regmap,
 	.enable			= regulator_enable_regmap,
-	.disable		= regulator_disable_regmap,
+	.disable		= palmas_smps_disable,
 	.set_mode		= palmas_set_mode_smps,
 	.get_mode		= palmas_get_mode_smps,
 	.get_voltage_sel	= regulator_get_voltage_sel_regmap,
@@ -869,17 +871,13 @@ static struct palmas *palmas_ldo8_palmas;
 static unsigned int palmas_ldo8_track_vsel;
 static DEFINE_MUTEX(palmas_ldo8_lock);
 
-static int palmas_ldo8_tracking_set(const char *arg, const struct kernel_param *kp)
+static int palmas_ldo8_set_tracking(bool track)
 {
 	struct palmas *palmas = palmas_ldo8_palmas;
 	struct palmas_regs_info *rinfo;
 	unsigned int ctrl, vsel, smps45, fixed, uv;
-	bool track;
 	int ret;
 
-	ret = kstrtobool(arg, &track);
-	if (ret)
-		return ret;
 	if (!palmas)
 		return -ENODEV;
 
@@ -945,6 +943,50 @@ static int palmas_ldo8_tracking_set(const char *arg, const struct kernel_param *
 out:
 	mutex_unlock(&palmas_ldo8_lock);
 	return ret;
+}
+
+static int palmas_ldo8_tracking_set(const char *arg, const struct kernel_param *kp)
+{
+	bool track;
+	int ret;
+
+	ret = kstrtobool(arg, &track);
+	if (ret)
+		return ret;
+	return palmas_ldo8_set_tracking(track);
+}
+
+/*
+ * SMPS45 off with LDO8 tracking it (Mi Pad 1: vdd_gpu off for GPU rail gating) would
+ * step vdd_rtc, the supply of the Tegra always-on domain, from the vdd_gpu voltage to
+ * LDO8_VOLTAGE.VSEL / 2 under the running PMC, and back at every GPU wake. Switch LDO8
+ * to fixed mode at that same SMPS45-off voltage first (the ldo8_tracking=0 path, done
+ * while SMPS45 is still on), so it stays put from then on; if that is refused, keep
+ * SMPS45 on. Without tracking this is a plain disable.
+ */
+static int palmas_smps_disable(struct regulator_dev *rdev)
+{
+	struct palmas_pmic *pmic = rdev_get_drvdata(rdev);
+	unsigned int ctrl;
+	int ret;
+
+	if (rdev_get_id(rdev) == PALMAS_REG_SMPS45 && palmas_ldo8_palmas == pmic->palmas) {
+		struct palmas_regs_info *rinfo =
+			&pmic->palmas->pmic_ddata->palmas_regs_info[PALMAS_REG_LDO8];
+
+		ret = palmas_ldo_read(pmic->palmas, rinfo->ctrl_addr, &ctrl);
+		if (ret)
+			return ret;
+		if (ctrl & PALMAS_LDO8_CTRL_LDO_TRACKING_EN) {
+			ret = palmas_ldo8_set_tracking(false);
+			if (ret) {
+				dev_warn(pmic->dev, "SMPS45 kept on: LDO8 still tracks it (%d)\n", ret);
+				return -EBUSY;
+			}
+		}
+	}
+
+	return regulator_disable_regmap(rdev);
 }
 
 static int palmas_ldo8_tracking_get(char *buf, const struct kernel_param *kp)
