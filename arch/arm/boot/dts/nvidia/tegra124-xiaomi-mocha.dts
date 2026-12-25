@@ -2823,7 +2823,16 @@
 		bus-width = <4>;
 		non-removable;
 
-		sd-uhs-sdr104;
+		/*
+		 * SDR50 at the same 82 MHz, not SDR104: mainline has no SDR104
+		 * enable, tap or pad calibration for the Tegra124 SDMMC, and
+		 * SDR104 tuning fails here (CMD19 -110), with ~500 command
+		 * timeouts and ~30 CRC errors an hour on the BCM4354. SDR50
+		 * needs no tuning and gives the same throughput.
+		 */
+		sd-uhs-sdr12;
+		sd-uhs-sdr25;
+		sd-uhs-sdr50;
 		mmc-ddr-1_8v;
 
 		mmc-pwrseq = <&brcm_wifi_pwrseq>;
