@@ -28,9 +28,11 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/regulator/consumer.h>
 #include <linux/reset.h>
 #include <linux/thermal.h>
 #include <soc/tegra/pmc.h>
+#include <soc/tegra/soctherm.h>
 
 #include <dt-bindings/thermal/tegra114-soctherm.h>
 #include <dt-bindings/thermal/tegra124-soctherm.h>
@@ -348,6 +350,22 @@ struct tegra_soctherm {
 	struct dentry *debugfs_dir;
 
 	struct mutex thermctl_lock;
+
+	/*
+	 * GPU sensor hold (tegra_soctherm_gpu_hold()), only with a vdd-gpu-supply: the GPU
+	 * tsensor sits in the GPU rail and reads garbage while that rail is off.
+	 */
+	struct regulator *vdd_gpu;
+	bool vdd_gpu_on;		/* our enable of vdd_gpu (keeps the rail on by default) */
+	const struct tegra_tsensor *gpu_tsensor;
+	const struct tegra_tsensor_group *gpu_sg;
+	bool gpu_held;			/* get_temp reports gpu_held_temp */
+	bool gpu_stopped;		/* SENSOR_CONFIG0_STOP set on the GPU tsensor */
+	bool gpu_masked;		/* GPU thermtrip and throttle levels disabled */
+	u32 gpu_saved_en;		/* BIT(0) thermtrip, BIT(1)/BIT(2) throttle level 1/2 */
+	int gpu_held_temp;
+	struct delayed_work gpu_unhold_work;
+	struct mutex gpu_lock;
 };
 
 struct soctherm_oc_irq_chip_data {
@@ -433,6 +451,12 @@ static int tegra_thermctl_get_temp(struct thermal_zone_device *tz, int *out_temp
 {
 	struct tegra_thermctl_zone *zone = thermal_zone_device_priv(tz);
 	u32 val;
+
+	if (zone->sg == zone->ts->gpu_sg && READ_ONCE(zone->ts->gpu_held)) {
+		/* GPU rail off: the last reading taken with the rail on */
+		*out_temp = READ_ONCE(zone->ts->gpu_held_temp);
+		return 0;
+	}
 
 	val = readl(zone->reg);
 	val = REG_GET_MASK(val, zone->sg->sensor_temp_mask);
@@ -601,6 +625,10 @@ static int tegra_thermctl_set_trip_temp(struct thermal_zone_device *tz,
 	if (!tz)
 		return -EINVAL;
 
+	/* the GPU group's HW trips are disabled while its sensor is held */
+	if (sg == ts->gpu_sg && READ_ONCE(ts->gpu_held))
+		return -EBUSY;
+
 	if (trip->type == THERMAL_TRIP_CRITICAL) {
 		/*
 		 * If thermtrips property is set in DT,
@@ -682,6 +710,160 @@ static int tegra_thermctl_set_trips(struct thermal_zone_device *tz, int lo, int 
 	thermal_irq_enable(zone);
 
 	return 0;
+}
+
+/*
+ * GPU sensor hold for GPU rail gating (Tegra124 GK20A, nouveau).
+ *
+ * The GPU tsensor is supplied by vdd_gpu. With the rail off it reads garbage, and the
+ * GPU group drives the hardware THERMTRIP (a chip reset through the PMC, TRM 37.2) and
+ * the heavy throttle, so a garbage value could shut the tablet down or throttle the CPU.
+ * NVIDIA's later kernels stop the GPU tsensor while the GPU is rail-gated (Reference:
+ * L4T tegra_soctherm_gpu_tsens_invalidate(), done there for Tegra132/Tegra210).
+ *
+ * Hold: remember the GPU temperature, stop the GPU tsensor (SENSOR_CONFIG0_STOP),
+ * disable the GPU group's THERMTRIP enable and throttle levels 1/2, report the
+ * remembered value to the thermal core, then drop soctherm's own enable of vdd_gpu.
+ * The CPU, MEM and PLLX groups (same die, MEM shares the GPU_N_MEM threshold with its
+ * own enable) keep protecting the chip. Release: enable vdd_gpu again, restart the
+ * sensor, and only after GPU_UNHOLD_MS of fresh samples restore the trips and report
+ * live readings again.
+ *
+ * soctherm holds vdd_gpu enabled from probe, so the rail stays on (as with
+ * regulator-always-on) unless the GPU driver also releases it after a hold.
+ */
+#define GPU_UNHOLD_MS	100
+
+static struct tegra_soctherm *soctherm_gpu_ts;
+
+/* stop the GPU tsensor and disable the GPU group's HW trips; gpu_lock held */
+static void soctherm_gpu_hw_hold(struct tegra_soctherm *ts)
+{
+	const struct tegra_tsensor_group *sg = ts->gpu_sg;
+	void __iomem *cfg0 = ts->regs + ts->gpu_tsensor->base + SENSOR_CONFIG0;
+	u32 r, reg;
+	int l;
+
+	writel(readl(cfg0) | SENSOR_CONFIG0_STOP, cfg0);
+	ts->gpu_stopped = true;
+
+	if (ts->gpu_masked)
+		return;
+	ts->gpu_saved_en = 0;
+	r = readl(ts->regs + THERMCTL_THERMTRIP_CTL);
+	if (r & sg->thermtrip_enable_mask) {
+		ts->gpu_saved_en |= BIT(0);
+		writel(r & ~sg->thermtrip_enable_mask, ts->regs + THERMCTL_THERMTRIP_CTL);
+	}
+	for (l = 1; l <= 2; l++) {
+		reg = THERMCTL_LVL_REG(sg->thermctl_lvl0_offset, l);
+		r = readl(ts->regs + reg);
+		if (r & THERMCTL_LVL0_CPU0_EN_MASK) {
+			ts->gpu_saved_en |= BIT(l);
+			writel(r & ~THERMCTL_LVL0_CPU0_EN_MASK, ts->regs + reg);
+		}
+	}
+	ts->gpu_masked = true;
+}
+
+/* restore what soctherm_gpu_hw_hold() disabled; gpu_lock held */
+static void soctherm_gpu_hw_unmask(struct tegra_soctherm *ts)
+{
+	const struct tegra_tsensor_group *sg = ts->gpu_sg;
+	u32 reg;
+	int l;
+
+	if (!ts->gpu_masked)
+		return;
+	if (ts->gpu_saved_en & BIT(0))
+		writel(readl(ts->regs + THERMCTL_THERMTRIP_CTL) | sg->thermtrip_enable_mask,
+		       ts->regs + THERMCTL_THERMTRIP_CTL);
+	for (l = 1; l <= 2; l++) {
+		if (!(ts->gpu_saved_en & BIT(l)))
+			continue;
+		reg = THERMCTL_LVL_REG(sg->thermctl_lvl0_offset, l);
+		writel(readl(ts->regs + reg) | THERMCTL_LVL0_CPU0_EN_MASK, ts->regs + reg);
+	}
+	ts->gpu_masked = false;
+}
+
+static void soctherm_gpu_unhold_work(struct work_struct *work)
+{
+	struct tegra_soctherm *ts = container_of(to_delayed_work(work),
+						 struct tegra_soctherm, gpu_unhold_work);
+
+	mutex_lock(&ts->gpu_lock);
+	if (ts->gpu_held && !ts->gpu_stopped) {
+		soctherm_gpu_hw_unmask(ts);
+		WRITE_ONCE(ts->gpu_held, false);
+	}
+	mutex_unlock(&ts->gpu_lock);
+}
+
+/**
+ * tegra_soctherm_gpu_hold() - hold the GPU sensor around a GPU rail power-off
+ * @hold: true before the GPU driver switches vdd_gpu off, false after it is back on
+ *
+ * Return: 0, -ENODEV without a soctherm that supervises vdd_gpu (the GPU driver must
+ * then keep the rail on), or the regulator error of the release.
+ */
+int tegra_soctherm_gpu_hold(bool hold)
+{
+	struct tegra_soctherm *ts = READ_ONCE(soctherm_gpu_ts);
+	int ret = 0;
+
+	if (!ts)
+		return -ENODEV;
+
+	mutex_lock(&ts->gpu_lock);
+	if (hold) {
+		cancel_delayed_work(&ts->gpu_unhold_work);
+		if (!ts->gpu_held) {
+			u32 val = readl(ts->regs + ts->gpu_sg->sensor_temp_offset);
+
+			WRITE_ONCE(ts->gpu_held_temp,
+				   translate_temp(REG_GET_MASK(val, ts->gpu_sg->sensor_temp_mask)));
+			WRITE_ONCE(ts->gpu_held, true);
+		}
+		soctherm_gpu_hw_hold(ts);
+		if (ts->vdd_gpu_on) {
+			ret = regulator_disable(ts->vdd_gpu);
+			if (!ret)
+				ts->vdd_gpu_on = false;
+		}
+	} else {
+		if (!ts->vdd_gpu_on) {
+			ret = regulator_enable(ts->vdd_gpu);
+			if (ret)
+				goto out;
+			ts->vdd_gpu_on = true;
+		}
+		if (ts->gpu_stopped) {
+			void __iomem *cfg0 = ts->regs + ts->gpu_tsensor->base + SENSOR_CONFIG0;
+
+			writel(readl(cfg0) & ~SENSOR_CONFIG0_STOP, cfg0);
+			ts->gpu_stopped = false;
+		}
+		if (ts->gpu_held)
+			schedule_delayed_work(&ts->gpu_unhold_work,
+					      msecs_to_jiffies(GPU_UNHOLD_MS));
+	}
+out:
+	mutex_unlock(&ts->gpu_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(tegra_soctherm_gpu_hold);
+
+static void soctherm_vdd_gpu_release(void *data)
+{
+	struct tegra_soctherm *ts = data;
+
+	if (READ_ONCE(soctherm_gpu_ts) == ts)
+		WRITE_ONCE(soctherm_gpu_ts, NULL);
+	cancel_delayed_work_sync(&ts->gpu_unhold_work);
+	if (ts->vdd_gpu_on)
+		regulator_disable(ts->vdd_gpu);
+	ts->vdd_gpu_on = false;
 }
 
 static const struct thermal_zone_device_ops tegra_of_thermal_ops = {
@@ -2108,9 +2290,29 @@ static int tegra_soctherm_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	mutex_init(&tegra->thermctl_lock);
+	mutex_init(&tegra->gpu_lock);
+	INIT_DELAYED_WORK(&tegra->gpu_unhold_work, soctherm_gpu_unhold_work);
 	dev_set_drvdata(&pdev->dev, tegra);
 
 	tegra->soc = soc;
+
+	/* optional: the GPU rail, kept on unless the GPU driver rail-gates the GPU */
+	tegra->vdd_gpu = devm_regulator_get_optional(&pdev->dev, "vdd-gpu");
+	if (IS_ERR(tegra->vdd_gpu)) {
+		err = PTR_ERR(tegra->vdd_gpu);
+		if (err != -ENODEV)
+			return dev_err_probe(&pdev->dev, err, "can't get vdd-gpu supply\n");
+		tegra->vdd_gpu = NULL;
+	}
+	if (tegra->vdd_gpu) {
+		err = regulator_enable(tegra->vdd_gpu);
+		if (err)
+			return dev_err_probe(&pdev->dev, err, "can't enable vdd-gpu\n");
+		tegra->vdd_gpu_on = true;
+		err = devm_add_action_or_reset(&pdev->dev, soctherm_vdd_gpu_release, tegra);
+		if (err)
+			return err;
+	}
 
 	tegra->regs = devm_platform_ioremap_resource_byname(pdev, "soctherm-reg");
 	if (IS_ERR(tegra->regs)) {
@@ -2224,6 +2426,20 @@ static int tegra_soctherm_probe(struct platform_device *pdev)
 
 	soctherm_debug_init(pdev);
 
+	if (tegra->vdd_gpu) {
+		for (i = 0; i < soc->num_tsensors; i++) {
+			if (soc->tsensors[i].group->id != TEGRA124_SOCTHERM_SENSOR_GPU)
+				continue;
+			tegra->gpu_tsensor = &soc->tsensors[i];
+			tegra->gpu_sg = soc->tsensors[i].group;
+			break;
+		}
+		if (tegra->gpu_tsensor)
+			WRITE_ONCE(soctherm_gpu_ts, tegra);
+		dev_info(&pdev->dev, "vdd_gpu kept on%s\n",
+			 tegra->gpu_tsensor ? ", GPU sensor hold available for rail gating" : "");
+	}
+
 	return 0;
 }
 
@@ -2266,6 +2482,9 @@ static int __maybe_unused soctherm_suspend(struct device *dev)
 		}
 	}
 
+	if (ts->gpu_sg)
+		cancel_delayed_work_sync(&ts->gpu_unhold_work);
+
 	soctherm_clk_enable(pdev, false);
 
 	return 0;
@@ -2287,6 +2506,18 @@ static int __maybe_unused soctherm_resume(struct device *dev)
 
 	soctherm_init(pdev);
 
+	/* soctherm_init() restarted every tsensor; a held GPU sensor (rail off) stops again */
+	if (tegra->gpu_sg) {
+		mutex_lock(&tegra->gpu_lock);
+		tegra->gpu_masked = false;	/* re-programmed below */
+		if (tegra->gpu_stopped) {
+			void __iomem *cfg0 = tegra->regs + tegra->gpu_tsensor->base + SENSOR_CONFIG0;
+
+			writel(readl(cfg0) | SENSOR_CONFIG0_STOP, cfg0);
+		}
+		mutex_unlock(&tegra->gpu_lock);
+	}
+
 	for (i = 0; i < soc->num_ttgs; ++i) {
 		struct thermal_zone_device *tz;
 
@@ -2297,6 +2528,15 @@ static int __maybe_unused soctherm_resume(struct device *dev)
 				"Resume failed: set hwtrips failed\n");
 			return err;
 		}
+	}
+
+	if (tegra->gpu_sg) {
+		mutex_lock(&tegra->gpu_lock);
+		if (tegra->gpu_stopped)
+			soctherm_gpu_hw_hold(tegra);	/* trips off again */
+		else if (tegra->gpu_held)
+			WRITE_ONCE(tegra->gpu_held, false);	/* released before suspend */
+		mutex_unlock(&tegra->gpu_lock);
 	}
 
 	return 0;
