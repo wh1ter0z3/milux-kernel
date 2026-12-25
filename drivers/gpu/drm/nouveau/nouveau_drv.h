@@ -336,6 +336,7 @@ bool nouveau_pmops_runtime(void);
 #include <nvkm/core/tegra.h>
 
 int nouveau_platform_runtime_suspend(struct nouveau_drm *);
+int nouveau_platform_railgate_vdd(void);
 int nouveau_platform_runtime_resume(struct nouveau_drm *);
 int nouveau_platform_railgate_suspend(struct nouveau_drm *);
 int nouveau_platform_lp0_suspend(struct nouveau_drm *);

@@ -130,6 +130,28 @@ static int nouveau_tegra_railgate_ms = 2000;
 module_param_named(tegra_railgate_ms, nouveau_tegra_railgate_ms, int, 0400);
 MODULE_PARM_DESC(tegra_railgate_ms, "Tegra GPU: idle time before rail gating (ms, default 2000)");
 
+/*
+ * Stage B: also switch vdd_gpu off while the GPU is gated (runtime, read at each gating;
+ * needs tegra_railgate >= 1 and a DT where only nouveau and soctherm hold vdd_gpu).
+ *
+ * 0 (default): vdd_gpu stays on while gated (stage A).
+ * 1: vdd_gpu off while gated; a system suspend first powers the GPU up again (runtime
+ *    resume in .prepare), so suspend/LP0 runs exactly the path it runs with 0.
+ * 2: vdd_gpu off while gated, and kept off through suspend/LP0 (stock behaviour).
+ */
+static int nouveau_tegra_railgate_vdd;
+module_param_named(tegra_railgate_vdd, nouveau_tegra_railgate_vdd, int, 0644);
+MODULE_PARM_DESC(tegra_railgate_vdd, "Tegra GPU: vdd_gpu off while rail-gated (0 no, 1 yes but on for suspend, 2 also through suspend)");
+static unsigned int nouveau_tegra_rail_cycles;
+module_param_named(tegra_rail_cycles, nouveau_tegra_rail_cycles, uint, 0444);
+MODULE_PARM_DESC(tegra_rail_cycles, "Tegra GPU: times vdd_gpu was switched off by rail gating");
+
+int
+nouveau_platform_railgate_vdd(void)
+{
+	return READ_ONCE(nouveau_tegra_railgate_vdd);
+}
+
 static bool
 nouveau_platform_runpm(struct device *dev)
 {
@@ -1303,10 +1325,29 @@ nouveau_platform_lp0_resume(struct nouveau_drm *drm)
 int
 nouveau_platform_runtime_suspend(struct nouveau_drm *drm)
 {
+	static bool told_off, told_on;
+	int ret;
+
 	if (!nouveau_platform_runpm(drm->dev->dev))
 		return -EBUSY;
 
-	return nouveau_platform_railgate_suspend(drm);
+	ret = nouveau_platform_railgate_suspend(drm);
+	if (ret || nouveau_platform_railgate_vdd() <= 0)
+		return ret;
+
+	/* stage B: the GPU is gated (reset, clamped, clocks off); now the rail */
+	ret = nvkm_device_tegra_rail_off(drm->nvkm);
+	if (ret == 0) {
+		nouveau_tegra_rail_cycles++;
+		if (!told_off) {
+			told_off = true;
+			NV_INFO(drm, "rail gating: vdd_gpu off while gated\n");
+		}
+	} else if (!told_on) {
+		told_on = true;
+		NV_WARN(drm, "rail gating: vdd_gpu stays on while gated (%d)\n", ret);
+	}
+	return 0;
 }
 
 /* save the GPU state and rail-gate it, with or without nouveau.tegra_railgate (LP0 uses it too) */

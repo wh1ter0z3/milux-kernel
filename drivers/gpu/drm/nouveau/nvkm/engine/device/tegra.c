@@ -23,6 +23,8 @@
 #ifdef CONFIG_NOUVEAU_PLATFORM_DRIVER
 #include "priv.h"
 
+#include <soc/tegra/soctherm.h>
+
 #if IS_ENABLED(CONFIG_ARM_DMA_USE_IOMMU)
 #include <asm/dma-iommu.h>
 #endif
@@ -30,12 +32,20 @@
 static int
 nvkm_device_tegra_power_up(struct nvkm_device_tegra *tdev)
 {
+	bool vdd_enabled = false;
 	int ret;
 
-	if (tdev->vdd) {
+	/*
+	 * vdd_gpu is only enabled here at probe and after a rail power-off: rail gating
+	 * without it (stage A, LP0 state save) keeps our enable. The regulator core waits
+	 * the rail's enable ramp (regulator-enable-ramp-delay) before returning.
+	 */
+	if (tdev->vdd && !tdev->vdd_on) {
 		ret = regulator_enable(tdev->vdd);
 		if (ret)
 			goto err_power;
+		tdev->vdd_on = true;
+		vdd_enabled = true;
 	}
 
 	ret = clk_prepare_enable(tdev->clk);
@@ -63,6 +73,15 @@ nvkm_device_tegra_power_up(struct nvkm_device_tegra *tdev)
 		reset_control_deassert(tdev->rst);
 		udelay(10);
 	}
+	tdev->clks_on = true;
+
+	if (tdev->rail_off) {
+		/* rail back and the partition running: let soctherm read the GPU sensor again */
+		tdev->rail_off = false;
+		ret = tegra_soctherm_gpu_hold(false);
+		if (ret)
+			dev_warn(&tdev->pdev->dev, "GPU sensor release: %d\n", ret);
+	}
 
 	return 0;
 
@@ -73,26 +92,43 @@ err_clk_pwr:
 err_clk_ref:
 	clk_disable_unprepare(tdev->clk);
 err_clk:
-	if (tdev->vdd)
+	if (vdd_enabled) {
 		regulator_disable(tdev->vdd);
+		tdev->vdd_on = false;
+	}
 err_power:
 	return ret;
 }
 
+static void
+nvkm_device_tegra_clocks_off(struct nvkm_device_tegra *tdev)
+{
+	if (!tdev->clks_on)
+		return;
+	clk_disable_unprepare(tdev->clk_pwr);
+	clk_disable_unprepare(tdev->clk_ref);
+	clk_disable_unprepare(tdev->clk);
+	udelay(10);
+	tdev->clks_on = false;
+}
+
+/* teardown: clocks off, our vdd_gpu enable released (soctherm keeps the rail on) */
 static int
 nvkm_device_tegra_power_down(struct nvkm_device_tegra *tdev)
 {
 	int ret;
 
-	clk_disable_unprepare(tdev->clk_pwr);
-	clk_disable_unprepare(tdev->clk_ref);
-	clk_disable_unprepare(tdev->clk);
-	udelay(10);
+	nvkm_device_tegra_clocks_off(tdev);
 
-	if (tdev->vdd) {
+	if (tdev->vdd && tdev->vdd_on) {
 		ret = regulator_disable(tdev->vdd);
 		if (ret)
 			return ret;
+		tdev->vdd_on = false;
+	}
+	if (tdev->rail_off) {
+		tdev->rail_off = false;
+		tegra_soctherm_gpu_hold(false);
 	}
 
 	return 0;
@@ -227,23 +263,75 @@ nvkm_device_tegra_irq(struct nvkm_device *device)
 
 /*
  * Rail gating (nouveau.tegra_railgate): with the GPU idle and its state saved by
- * nouveau, hold it in reset, clamp its outputs, stop its clocks and release vdd_gpu
- * (the rail only goes off if the regulator is not always-on); power_up undoes it.
+ * nouveau, nvkm_device_tegra_railgate(true) holds it in reset, clamps its outputs
+ * (PMC GPU_RG_CNTRL) and stops its clocks; vdd_gpu stays on. power_up undoes it.
+ *
+ * nvkm_device_tegra_rail_off() then also releases vdd_gpu (stage B, rail really off):
+ * soctherm first holds the GPU tsensor (it sits in the GPU rail) and drops its own
+ * enable of the rail, then ours goes. The next power_up enables the rail (the
+ * regulator core waits its enable ramp), runs the clocks, removes the clamps with
+ * the reset held, releases the reset, and lets soctherm read the sensor again;
+ * nouveau then re-initialises every engine as after the reset of stage A (FECS/GPCCS
+ * firmware reloaded by gr init, MMU and instmem set up again; nothing of GK20A's
+ * state survives a GPU reset either).
+ *
+ * Reference: NVIDIA nvgpu gk20a_tegra_railgate()/gk20a_tegra_unrailgate() (L4T 3.10)
+ * for the order: clamp the partition, assert the reset, stop the clocks, then the
+ * rail; on the way up rail, clocks, reset asserted, clamps removed, reset released.
+ * nvgpu also flushes the GPU memory client first; the GPU is idle here (nouveau
+ * suspended every engine), as for stage A, which runs without that flush.
+ *
+ * Return: 0 with the rail off; 1 if our enable was released but the rail stays on
+ * (another vote, e.g. regulator-always-on in an old DTB); negative if refused (no
+ * soctherm sensor hold, regulator error): the rail and our enable stay as they were.
  */
-/*
- * After nvkm_device_tegra_railgate(gate): switch vdd_gpu off even if it is always-on (LP0 only);
- * the next power-up enables it again.
- */
-void
+int
 nvkm_device_tegra_rail_off(struct nvkm_device *device)
 {
 	struct nvkm_device_tegra *tdev;
+	int ret;
 
 	if (!device->func->tegra)
-		return;
+		return -ENODEV;
 	tdev = device->func->tegra(device);
-	if (tdev->vdd && regulator_is_enabled(tdev->vdd) > 0)
-		regulator_force_disable(tdev->vdd);
+	if (!tdev->vdd)
+		return -ENODEV;
+	if (!tdev->vdd_on)
+		return 0;		/* already released */
+	if (tdev->clks_on)
+		return -EBUSY;		/* not gated */
+
+	ret = tegra_soctherm_gpu_hold(true);
+	if (ret) {
+		if (ret != -ENODEV)
+			tegra_soctherm_gpu_hold(false);
+		return ret;
+	}
+
+	ret = regulator_disable(tdev->vdd);
+	if (ret) {
+		tegra_soctherm_gpu_hold(false);
+		return ret;
+	}
+	tdev->vdd_on = false;
+	tdev->rail_off = true;
+
+	if (regulator_is_enabled(tdev->vdd) > 0) {
+		/* still powered by someone else: the sensor is valid, no hold needed */
+		tdev->rail_off = false;
+		tegra_soctherm_gpu_hold(false);
+		return 1;
+	}
+
+	return 0;
+}
+
+bool
+nvkm_device_tegra_rail_is_off(struct nvkm_device *device)
+{
+	if (!device->func->tegra)
+		return false;
+	return device->func->tegra(device)->rail_off;
 }
 
 int
@@ -265,7 +353,8 @@ nvkm_device_tegra_railgate(struct nvkm_device *device, bool gate)
 		udelay(10);
 	}
 
-	return nvkm_device_tegra_power_down(tdev);
+	nvkm_device_tegra_clocks_off(tdev);
+	return 0;
 }
 
 static void *
@@ -397,9 +486,16 @@ nvkm_device_tegra_railgate(struct nvkm_device *device, bool gate)
 	return -ENOSYS;
 }
 
-void
+int
 nvkm_device_tegra_rail_off(struct nvkm_device *device)
 {
+	return -ENOSYS;
+}
+
+bool
+nvkm_device_tegra_rail_is_off(struct nvkm_device *device)
+{
+	return false;
 }
 
 int

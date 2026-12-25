@@ -110,9 +110,26 @@ static int __maybe_unused nouveau_platform_suspend(struct device *dev)
 		gk20a_devfreq_resume(dev);
 		return 0;
 	}
-	nvkm_device_tegra_rail_off(drm->nvkm);
+	ret = nvkm_device_tegra_rail_off(drm->nvkm);
 	nouveau_platform_lp0_gated = true;
-	dev_info(dev, "LP0: GPU rail-gated and clamped\n");
+	dev_info(dev, "LP0: GPU rail-gated and clamped, vdd_gpu %s (%d)\n",
+		 ret ? "on" : "off", ret);
+	return 0;
+}
+
+/*
+ * nouveau.tegra_railgate_vdd=1: a GPU gated with vdd_gpu off is powered up again before a
+ * system suspend, so suspend and LP0 take the same path as with the rail on (the runtime PM
+ * core holds a reference from here to complete, so it is not gated again meanwhile).
+ */
+static int nouveau_platform_prepare(struct device *dev)
+{
+	struct nouveau_drm *drm = dev_get_drvdata(dev);
+
+	if (drm && nouveau_platform_rail_gated(dev) &&
+	    nvkm_device_tegra_rail_is_off(drm->nvkm) &&
+	    nouveau_platform_railgate_vdd() < 2)
+		pm_runtime_resume(dev);
 	return 0;
 }
 
@@ -171,6 +188,7 @@ static int nouveau_platform_rpm_resume(struct device *dev)
 }
 
 static const struct dev_pm_ops nouveau_pm_ops = {
+	.prepare = nouveau_platform_prepare,
 	SET_SYSTEM_SLEEP_PM_OPS(nouveau_platform_suspend, nouveau_platform_resume)
 	SET_RUNTIME_PM_OPS(nouveau_platform_rpm_suspend, nouveau_platform_rpm_resume, NULL)
 };
