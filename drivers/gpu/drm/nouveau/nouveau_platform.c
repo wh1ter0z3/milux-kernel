@@ -183,7 +183,9 @@ static int nouveau_platform_rpm_resume(struct device *dev)
 	if (!drm)
 		return 0;
 	ret = nouveau_platform_runtime_resume(drm);
-	gk20a_devfreq_resume(dev);
+	/* devfreq reads the GPCPLL: keep it away from a GPU that did not come back */
+	if (!ret)
+		gk20a_devfreq_resume(dev);
 	return ret;
 }
 

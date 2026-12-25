@@ -143,12 +143,16 @@ static int nouveau_tegra_railgate_vdd;
 module_param_named(tegra_railgate_vdd, nouveau_tegra_railgate_vdd, int, 0644);
 MODULE_PARM_DESC(tegra_railgate_vdd, "Tegra GPU: vdd_gpu off while rail-gated (0 no, 1 yes but on for suspend, 2 also through suspend)");
 static unsigned int nouveau_tegra_rail_cycles;
+/* set when a resume after a rail power-off failed: vdd_gpu stays on for the rest of the boot */
+static bool nouveau_tegra_railgate_vdd_failed;
 module_param_named(tegra_rail_cycles, nouveau_tegra_rail_cycles, uint, 0444);
 MODULE_PARM_DESC(tegra_rail_cycles, "Tegra GPU: times vdd_gpu was switched off by rail gating");
 
 int
 nouveau_platform_railgate_vdd(void)
 {
+	if (READ_ONCE(nouveau_tegra_railgate_vdd_failed))
+		return 0;
 	return READ_ONCE(nouveau_tegra_railgate_vdd);
 }
 
@@ -1331,12 +1335,14 @@ nouveau_platform_runtime_suspend(struct nouveau_drm *drm)
 	if (!nouveau_platform_runpm(drm->dev->dev))
 		return -EBUSY;
 
-	ret = nouveau_platform_railgate_suspend(drm);
-	if (ret || nouveau_platform_railgate_vdd() <= 0)
-		return ret;
+	if (nouveau_platform_railgate_vdd() <= 0)
+		return nouveau_platform_railgate_suspend(drm);
 
-	/* stage B: the GPU is gated (reset, clamped, clocks off); now the rail */
-	ret = nvkm_device_tegra_rail_off(drm->nvkm);
+	/* stage B: state saved, then L2, MC flush, clamp, reset, clocks, rail (tegra.c) */
+	ret = nouveau_do_suspend(drm, true);
+	if (ret)
+		return ret;
+	ret = nvkm_device_tegra_power_off(drm->nvkm);
 	if (ret == 0) {
 		nouveau_tegra_rail_cycles++;
 		if (!told_off) {
@@ -1382,18 +1388,46 @@ nouveau_platform_runtime_resume(struct nouveau_drm *drm)
 int
 nouveau_platform_railgate_resume(struct nouveau_drm *drm)
 {
+	bool was_off = nvkm_device_tegra_rail_is_off(drm->nvkm);
 	int ret;
 
 	ret = nvkm_device_tegra_railgate(drm->nvkm, false);
-	if (ret) {
+	if (ret)
 		NV_ERROR(drm, "rail ungate: %d\n", ret);
+	else {
+		ret = nouveau_do_resume(drm, true);
+		if (ret)
+			NV_ERROR(drm, "resume after rail gating: %d\n", ret);
+	}
+	if (!ret || !was_off)
 		return ret;
+
+	/*
+	 * The GPU did not come back after vdd_gpu was off. Fail safe: vdd_gpu stays on for the
+	 * rest of this boot (stage A only), and one recovery with the rail on: GPU held in reset,
+	 * clamped and stopped, then powered up again with a CAR reset cycle and the priv ring
+	 * brought up again, and nouveau re-initialised.
+	 */
+	WRITE_ONCE(nouveau_tegra_railgate_vdd_failed, true);
+	NV_ERROR(drm, "rail gating: GPU did not come back after vdd_gpu off (%d); vdd_gpu stays on until reboot\n",
+		 ret);
+	nvkm_device_tegra_railgate(drm->nvkm, true);
+	nvkm_device_tegra_ring_reinit(drm->nvkm);
+	ret = nvkm_device_tegra_railgate(drm->nvkm, false);
+	if (!ret)
+		ret = nouveau_do_resume(drm, true);
+	if (!ret) {
+		NV_WARN(drm, "rail gating: GPU recovered with the rail on\n");
+		return 0;
 	}
 
-	ret = nouveau_do_resume(drm, true);
-	if (ret)
-		NV_ERROR(drm, "resume after rail gating: %d\n", ret);
-
+	/*
+	 * Give up: leave the GPU in reset, clamped, clocks off (rail on), so no access can hang
+	 * the bus and it raises no interrupts. The runtime PM error keeps every later resume
+	 * attempt away; GPU clients get errors until a reboot.
+	 */
+	nvkm_device_tegra_railgate(drm->nvkm, true);
+	NV_ERROR(drm, "rail gating: GPU recovery failed (%d), GPU left powered down until reboot\n", ret);
 	return ret;
 }
 
