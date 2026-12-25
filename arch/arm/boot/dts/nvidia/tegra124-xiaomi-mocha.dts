@@ -315,6 +315,11 @@
 		/* the MC client hot reset flushes and blocks the GPU around a rail power-off (TRM 5.6.6.1) */
 		resets = <&tegra_car 184>, <&mc TEGRA124_MC_RESET_GPU>;
 		reset-names = "gpu", "mc";
+		/* the fuse clock must run while the GPU powers up: it reads its GPC/TPC config from the fuses */
+		clocks = <&tegra_car TEGRA124_CLK_GPU>,
+			 <&tegra_car TEGRA124_CLK_PLL_P_OUT5>,
+			 <&tegra_car TEGRA124_CLK_FUSE>;
+		clock-names = "gpu", "pwr", "fuse";
 	};
 
 	clock@60006000 {

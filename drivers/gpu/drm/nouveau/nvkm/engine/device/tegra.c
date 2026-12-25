@@ -678,6 +678,19 @@ nvkm_device_tegra_new(const struct nvkm_device_tegra_func *func,
 		goto free;
 	}
 
+	/*
+	 * The GPU reads its floorsweeping/TPC configuration from the fuse block
+	 * when it comes out of reset after a power-up. With the fuse clock gated
+	 * those reads return garbage (GPC0 TPC count 0x00030000 instead of 1 after
+	 * a vdd_gpu cycle) and GR init times out. Keep it running for as long as
+	 * the driver is bound. Optional: old device trees have no "fuse" clock.
+	 */
+	tdev->clk_fuse = devm_clk_get_optional_enabled(&pdev->dev, "fuse");
+	if (IS_ERR(tdev->clk_fuse)) {
+		ret = PTR_ERR(tdev->clk_fuse);
+		goto free;
+	}
+
 	tdev->pmc = devm_tegra_pmc_get(&pdev->dev);
 	if (IS_ERR(tdev->pmc)) {
 		ret = PTR_ERR(tdev->pmc);
