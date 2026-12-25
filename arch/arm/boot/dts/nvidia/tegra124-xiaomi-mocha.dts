@@ -312,6 +312,9 @@
 		status = "okay";
 		vdd-supply = <&vdd_gpu>;
 		#cooling-cells = <2>;
+		/* the MC client hot reset flushes and blocks the GPU around a rail power-off (TRM 5.6.6.1) */
+		resets = <&tegra_car 184>, <&mc TEGRA124_MC_RESET_GPU>;
+		reset-names = "gpu", "mc";
 	};
 
 	clock@60006000 {
