@@ -241,7 +241,8 @@ gk20a_gr_cold_reset(struct gf100_gr *gr)
 }
 
 /*
- * First GR init after a rail power-up: GPC0 must answer (its TPC count as read at probe)
+ * First GR init after a rail power-up: GPC0 must answer (its TPC count as read at probe;
+ * only bits 4:0 of GPC0_FS_GPC are the TPC count, bits 20:16 (ZCULLs) differ after a cold start)
  * before anything else; else one nvgpu-style GR reset, and if the GPC still does not
  * answer fail at once instead of running into the 2-5 s FECS/ctxsw timeouts.
  */
@@ -252,7 +253,7 @@ gk20a_gr_cold_check(struct gf100_gr *gr)
 	struct nvkm_device *device = subdev->device;
 	u32 tpc = nvkm_rd32(device, 0x502608);
 
-	if (!gk20a_gr_gpc_bad(tpc) && tpc == gr->tpc_nr[0])
+	if (!gk20a_gr_gpc_bad(tpc) && (tpc & 0x1f) == (gr->tpc_nr[0] & 0x1f))
 		return 0;
 
 	nvkm_warn(subdev, "GPC0 after power-up: tpc %08x (want %u), ring gpcs %08x, fecs %08x, pmc %08x\n",
@@ -262,7 +263,7 @@ gk20a_gr_cold_check(struct gf100_gr *gr)
 	tpc = nvkm_rd32(device, 0x502608);
 	nvkm_warn(subdev, "GPC0 after GR reset: tpc %08x, ring gpcs %08x\n",
 		  tpc, nvkm_rd32(device, 0x120078));
-	if (gk20a_gr_gpc_bad(tpc) || tpc != gr->tpc_nr[0])
+	if (gk20a_gr_gpc_bad(tpc) || (tpc & 0x1f) != (gr->tpc_nr[0] & 0x1f))
 		return -ENODEV;
 	return 0;
 }
