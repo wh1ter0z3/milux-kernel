@@ -119,10 +119,46 @@ static const struct drm_display_mode default_mode = {
 	.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
 };
 
+/*
+ * Half rate (30 Hz) for static content such as reading: the pixel clock,
+ * the line and the active area stay those of the 60 Hz mode; only the
+ * vertical front porch grows by one frame's worth of lines (14 + 2072),
+ * so every frame lasts two. The DSI link rate does not change, the
+ * display controller fetches the framebuffer half as often.
+ * Reference: Artem Bambalov's (arttttt) mocha kernel (stretched front
+ * porch for an idle refresh rate).
+ */
+static const struct drm_display_mode half_rate_mode = {
+	.clock = (1536 + 136 + 28 + 28) * (2048 + 14 + 8 + 2) * 60 / 1000,
+	.hdisplay = 1536,
+	.hsync_start = 1536 + 136,
+	.hsync_end = 1536 + 136 + 28,
+	.htotal = 1536 + 136 + 28 + 28,
+	.vdisplay = 2048,
+	.vsync_start = 2048 + 14 + 2072,
+	.vsync_end = 2048 + 14 + 2072 + 8,
+	.vtotal = 2048 + 14 + 2072 + 8 + 2,
+	.width_mm = 120,
+	.height_mm = 160,
+	.type = DRM_MODE_TYPE_DRIVER,
+};
+
 static int sharp_panel_get_modes(struct drm_panel *panel,
 				 struct drm_connector *connector)
 {
-	return drm_connector_helper_get_modes_fixed(connector, &default_mode);
+	struct drm_display_mode *mode;
+	int count;
+
+	count = drm_connector_helper_get_modes_fixed(connector, &default_mode);
+
+	mode = drm_mode_duplicate(connector->dev, &half_rate_mode);
+	if (!mode)
+		return count;
+
+	drm_mode_set_name(mode);
+	drm_mode_probed_add(connector, mode);
+
+	return count + 1;
 }
 
 static const struct drm_panel_funcs sharp_panel_funcs = {
