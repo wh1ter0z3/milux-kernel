@@ -2342,7 +2342,7 @@ static void tegra_pmc_init_tsense_reset(struct tegra_pmc *pmc)
 	u32 pmu_addr, ctrl_id, reg_addr, reg_data, pinmux;
 	struct device *dev = pmc->dev;
 	struct device_node *np;
-	u32 value, checksum;
+	u32 value, checksum, s54, s55, ctrl;
 
 	if (!pmc->soc->has_tsense_reset)
 		return;
@@ -2376,6 +2376,11 @@ static void tegra_pmc_init_tsense_reset(struct tegra_pmc *pmc)
 	if (of_property_read_u32(np, "nvidia,pinmux-id", &pinmux))
 		pinmux = 0;
 
+	/*
+	 * BLOCK_SCRATCH_WRITE (bit 2) is set by the PMC on a sensor reset and must be reset by
+	 * software before the scratch registers take writes (TRM 9.2.109). Writing it as 1
+	 * resets it: on Tegra124 it reads back 0 afterwards.
+	 */
 	value = tegra_pmc_readl(pmc, PMC_SENSOR_CTRL);
 	value |= PMC_SENSOR_CTRL_SCRATCH_WRITE;
 	tegra_pmc_writel(pmc, value, PMC_SENSOR_CTRL);
@@ -2383,6 +2388,7 @@ static void tegra_pmc_init_tsense_reset(struct tegra_pmc *pmc)
 	value = (reg_data << PMC_SCRATCH54_DATA_SHIFT) |
 		(reg_addr << PMC_SCRATCH54_ADDR_SHIFT);
 	tegra_pmc_writel(pmc, value, PMC_SCRATCH54);
+	s54 = value;
 
 	value = PMC_SCRATCH55_RESET_TEGRA;
 	value |= ctrl_id << PMC_SCRATCH55_CNTRL_ID_SHIFT;
@@ -2395,18 +2401,36 @@ static void tegra_pmc_init_tsense_reset(struct tegra_pmc *pmc)
 	 */
 	checksum = reg_addr + reg_data + (value & 0xff) + ((value >> 8) & 0xff)
 		+ ((value >> 24) & 0xff);
-	checksum &= 0xff;
-	checksum = 0x100 - checksum;
+	/* the bytes must add up to 0 mod 256; a sum of 0 needs a checksum of 0, not 0x100 */
+	checksum = (0x100 - (checksum & 0xff)) & 0xff;
 
 	value |= checksum << PMC_SCRATCH55_CHECKSUM_SHIFT;
 
 	tegra_pmc_writel(pmc, value, PMC_SCRATCH55);
+	s55 = value;
+
+	/*
+	 * The boot ROM sends this command to the PMIC after a THERMTRIP (TRM 9.2.149/150):
+	 * check that it landed before arming the reset, so a blocked write is reported
+	 * instead of silently leaving a stale or empty command.
+	 */
+	if (tegra_pmc_readl(pmc, PMC_SCRATCH54) != s54 ||
+	    tegra_pmc_readl(pmc, PMC_SCRATCH55) != s55)
+		dev_err(dev, "thermal reset command did not stick: SCRATCH54 %#x (want %#x), SCRATCH55 %#x (want %#x), SENSOR_CTRL %#x\n",
+			tegra_pmc_readl(pmc, PMC_SCRATCH54), s54,
+			tegra_pmc_readl(pmc, PMC_SCRATCH55), s55,
+			tegra_pmc_readl(pmc, PMC_SENSOR_CTRL));
 
 	value = tegra_pmc_readl(pmc, PMC_SENSOR_CTRL);
 	value |= PMC_SENSOR_CTRL_ENABLE_RST;
 	tegra_pmc_writel(pmc, value, PMC_SENSOR_CTRL);
+	ctrl = tegra_pmc_readl(pmc, PMC_SENSOR_CTRL);
 
-	dev_info(pmc->dev, "emergency thermal reset enabled\n");
+	if (ctrl & PMC_SENSOR_CTRL_ENABLE_RST)
+		dev_info(pmc->dev, "emergency thermal reset enabled (I2C%u dev %#x reg %#x <- %#x, SENSOR_CTRL %#x)\n",
+			 ctrl_id + 1, pmu_addr, reg_addr, reg_data, ctrl);
+	else
+		dev_err(pmc->dev, "emergency thermal reset not armed: SENSOR_CTRL %#x\n", ctrl);
 
 out:
 	of_node_put(np);
