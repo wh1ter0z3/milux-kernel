@@ -847,9 +847,17 @@ static void ci_power_lost_work(struct work_struct *work)
 		if (ci->role != role) {
 			ci_handle_id_switch(ci);
 		} else if (role == CI_ROLE_GADGET) {
-			if (ci->is_otg && hw_read_otgsc(ci, OTGSC_BSV))
-				usb_gadget_vbus_connect(&ci->gadget);
+			/*
+			 * Connect only if nothing did it yet: a VBUS (extcon/role switch) event seen while
+			 * the controller was in LPM is replayed by ci_controller_resume(), and its
+			 * ci_otg_work may already have connected the gadget. ci_handle_vbus_change() also
+			 * covers CI_HDRC_FORCE_VBUS_ACTIVE_ALWAYS on a non-OTG controller.
+			 */
+			ci_handle_vbus_change(ci);
 		}
+		dev_info(ci->dev, "power lost in system sleep: role %s, vbus %s\n",
+			 ci->role != CI_ROLE_END ? ci_role(ci)->name : "none",
+			 ci->vbus_active ? "active" : "inactive");
 	}
 	pm_runtime_put_sync(ci->dev);
 	enable_irq(ci->irq);

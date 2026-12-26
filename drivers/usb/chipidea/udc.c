@@ -1901,6 +1901,15 @@ static int ci_udc_vbus_session(struct usb_gadget *_gadget, int is_active)
 	int ret = 0;
 
 	spin_lock_irqsave(&ci->lock, flags);
+	/*
+	 * A repeated VBUS state changes nothing. A second connect in particular would run
+	 * hw_device_reset() on a started controller (USBCMD.RS cleared), while the UDC core,
+	 * which already has the gadget connected, never calls ->pullup() again.
+	 */
+	if (!!ci->vbus_active == !!is_active) {
+		spin_unlock_irqrestore(&ci->lock, flags);
+		return 0;
+	}
 	ci->vbus_active = is_active;
 	spin_unlock_irqrestore(&ci->lock, flags);
 
