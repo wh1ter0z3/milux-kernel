@@ -2689,6 +2689,16 @@ static void tegra_crtc_atomic_enable(struct drm_crtc *crtc,
 		return;
 	}
 
+	/*
+	 * Reserve the scanout bandwidth before the DC starts fetching. The
+	 * RPM commit tail enables the CRTC and the encoders (DSI: panel init
+	 * and video start) before atomic_begin, so the request made there
+	 * came only after scanout had begun, with the EMC floor and the
+	 * display PTSA/latency allowance (programmed from the ICC votes) of
+	 * the screen-off state. atomic_begin skips this commit's CRTC.
+	 */
+	tegra_crtc_update_memory_bandwidth(crtc, state, true);
+
 	/* initialize display controller */
 	if (dc->syncpt) {
 		u32 syncpt = dc->syncpt->id, enable;
@@ -2811,7 +2821,10 @@ static void tegra_crtc_atomic_begin(struct drm_crtc *crtc,
 	struct tegra_dc *dc = to_tegra_dc(crtc);
 	unsigned long flags;
 
-	tegra_crtc_update_memory_bandwidth(crtc, state, true);
+	/* an enabling modeset reserved it in tegra_crtc_atomic_enable() */
+	if (!(crtc->state->active &&
+	      drm_atomic_crtc_needs_modeset(crtc->state)))
+		tegra_crtc_update_memory_bandwidth(crtc, state, true);
 
 	/*
 	 * Before the event is armed, as a reload may wait for one vblank. A
@@ -2967,7 +2980,11 @@ static int tegra_crtc_calculate_memory_bandwidth(struct drm_crtc *crtc,
 		mask = tegra_plane_overlap_mask(new_state, plane_state);
 		overlap_mask[tegra->index] = mask;
 
-		if (hweight_long(mask) != 3)
+		/*
+		 * Planes without window coverage (cursor, invisible) have an
+		 * empty mask; they must not hide three overlapping windows.
+		 */
+		if (mask && hweight_long(mask) != 3)
 			all_planes_overlap_simultaneously = false;
 	}
 
