@@ -22,6 +22,8 @@
 #include <linux/pm_opp.h>
 #include <linux/sort.h>
 #include <linux/string.h>
+#include <linux/thermal.h>
+#include <linux/workqueue.h>
 
 #include <soc/tegra/fuse.h>
 #include <soc/tegra/pmc.h>
@@ -113,7 +115,10 @@
 
 #define EMC_MRR					0xec
 #define EMC_MRR_MA_SHIFT			16
+#define EMC_MRR_DATA_MASK			0xffff
 #define LPDDR2_MR4_TEMP_SHIFT			0
+#define LPDDR3_MR4_REFRESH_MASK			0x7
+#define LPDDR3_MR4_TUF				BIT(7)
 
 #define EMC_XM2DQSPADCTRL3			0xf8
 #define EMC_FBIO_SPARE				0x100
@@ -135,6 +140,7 @@
 #define EMC_AUTO_CAL_STATUS_ACTIVE		BIT(31)
 #define EMC_STATUS				0x2b4
 #define EMC_STATUS_TIMING_UPDATE_STALLED	BIT(23)
+#define EMC_STATUS_MRR_DIVLD			BIT(20)
 
 #define EMC_CFG_2				0x2b8
 #define EMC_CFG_2_MODE_SHIFT			0
@@ -498,6 +504,23 @@ struct tegra_emc {
 
 	unsigned long lp0_rate;		/* rate the bootloader left, which LP0 exit restores */
 	bool lp0_pinned;
+
+	/*
+	 * Temperature-controlled refresh (LPDDR3). refresh_lock serialises the refresh
+	 * registers and MRR with timing changes: it is taken in prepare_timing_change() and
+	 * released in complete_timing_change().
+	 */
+	struct mutex refresh_lock;
+	struct thermal_cooling_device *cdev;
+	struct delayed_work refresh_work;
+	bool refresh_watch;		/* cooling state 1: memory zone is warm, poll MR4 */
+	unsigned int refresh_want;	/* refresh rate wanted: nominal << refresh_want */
+	int refresh_hw;			/* shift in the registers, -1 unknown (after LP0) */
+	u32 refresh_nominal;		/* EMC_REFRESH of the current timing, unscaled */
+	u32 pre_refresh_nominal;	/* EMC_PRE_REFRESH_REQ_CNT, unscaled */
+	u16 mr4[2];			/* last MR4 per device, 0xffff unread */
+	unsigned int mr4_errors;
+	bool mr4_logged;
 };
 
 /* Timing change sequence functions */
@@ -579,8 +602,10 @@ static struct emc_timing *tegra124_emc_find_timing(struct tegra_emc *emc,
 	return timing;
 }
 
-static int tegra124_emc_prepare_timing_change(struct tegra_emc *emc,
-					      unsigned long rate)
+static u32 emc_refresh_scale(u32 value, int shift);
+
+static int __tegra124_emc_prepare_timing_change(struct tegra_emc *emc,
+						unsigned long rate)
 {
 	struct emc_timing *timing = tegra124_emc_find_timing(emc, rate);
 	struct emc_timing *last = &emc->last_timing;
@@ -679,10 +704,22 @@ static int tegra124_emc_prepare_timing_change(struct tegra_emc *emc,
 		emc_seq_update_timing(emc);
 	}
 
-	/* Program burst shadow registers */
-	for (i = 0; i < ARRAY_SIZE(timing->emc_burst_data); ++i)
-		writel(timing->emc_burst_data[i],
-		       emc->regs + emc_burst_regs[i]);
+	/*
+	 * Program burst shadow registers. The refresh interval follows the DRAM temperature
+	 * (emc_refresh_work()): scale it here so the new timing starts with it.
+	 */
+	for (i = 0; i < ARRAY_SIZE(timing->emc_burst_data); ++i) {
+		val = timing->emc_burst_data[i];
+		if (emc_burst_regs[i] == EMC_REFRESH) {
+			emc->refresh_nominal = val;
+			val = emc_refresh_scale(val, emc->refresh_want);
+		} else if (emc_burst_regs[i] == EMC_PRE_REFRESH_REQ_CNT) {
+			emc->pre_refresh_nominal = val;
+			val = emc_refresh_scale(val, emc->refresh_want);
+		}
+		writel(val, emc->regs + emc_burst_regs[i]);
+	}
+	emc->refresh_hw = emc->refresh_want;
 
 	writel(timing->emc_xm2dqspadctrl2, emc->regs + EMC_XM2DQSPADCTRL2);
 	writel(timing->emc_zcal_interval, emc->regs + EMC_ZCAL_INTERVAL);
@@ -807,8 +844,8 @@ static int tegra124_emc_prepare_timing_change(struct tegra_emc *emc,
 	return 0;
 }
 
-static void tegra124_emc_complete_timing_change(struct tegra_emc *emc,
-						unsigned long rate)
+static void __tegra124_emc_complete_timing_change(struct tegra_emc *emc,
+						  unsigned long rate)
 {
 	struct emc_timing *timing = tegra124_emc_find_timing(emc, rate);
 	struct emc_timing *last = &emc->last_timing;
@@ -861,6 +898,262 @@ static void tegra124_emc_complete_timing_change(struct tegra_emc *emc,
 
 	emc->last_timing = *timing;
 }
+
+static int tegra124_emc_prepare_timing_change(struct tegra_emc *emc,
+					      unsigned long rate)
+{
+	int err;
+
+	mutex_lock(&emc->refresh_lock);
+	err = __tegra124_emc_prepare_timing_change(emc, rate);
+	if (err)
+		mutex_unlock(&emc->refresh_lock);
+
+	return err;
+}
+
+static void tegra124_emc_complete_timing_change(struct tegra_emc *emc,
+						unsigned long rate)
+{
+	__tegra124_emc_complete_timing_change(emc, rate);
+	mutex_unlock(&emc->refresh_lock);
+}
+
+/*
+ * Temperature-controlled refresh for LPDDR3.
+ *
+ * Above 85 C LPDDR3 needs its rows refreshed two or four times as often (JEDEC LPDDR3,
+ * MR4 "SDRAM refresh rate": 011b 1x tREFI, 100b 0.5x, 101b 0.25x, 110b 0.25x plus AC
+ * timing derating, 111b above the high temperature limit). The DRAM measures its own
+ * temperature and reports the rate it needs in MR4; the EMC reads it with an MRR command
+ * (TRM 16.4.8, 16.7.2.55). The refresh interval is EMC_REFRESH {REFRESH, REFRESH_LO},
+ * derived from tREF / rows (TRM 16.7.2.25), together with EMC_PRE_REFRESH_REQ_CNT
+ * (16.7.2.153); both are shadowed and take effect on a TIMING_UPDATE (16.7.2.7).
+ *
+ * The EMC is a cooling device of the memory thermal zone: from its warm trip (well
+ * below 85 C, as the SoC memory sensor is not the DRAM) MR4 is polled every
+ * MR4_POLL_MS and the interval is divided as the DRAM asks; polling stops once the zone
+ * has cooled and the DRAM is back at 1x. If MR4 cannot be read while warm, refresh twice
+ * as often. More refreshes only cost a little bandwidth and power.
+ */
+#define MR4_POLL_MS	500
+
+static bool hot_refresh = true;
+module_param(hot_refresh, bool, 0644);
+MODULE_PARM_DESC(hot_refresh, "Refresh LPDDR3 faster when its MR4 asks for it (default on)");
+
+static u32 emc_refresh_scale(u32 value, int shift)
+{
+	u32 interval = value & 0xffff;
+
+	if (shift <= 0)
+		return value;
+
+	interval >>= shift;
+	if (!interval)
+		interval = 1;
+
+	return (value & ~0xffffu) | interval;
+}
+
+/* MRR from one device (TRM 16.4.8); refresh_lock held */
+static int emc_read_mr(struct tegra_emc *emc, unsigned int dev, unsigned int ma)
+{
+	unsigned int i;
+	u32 cfg, val;
+	int ret = -ETIMEDOUT;
+
+	/* drop data of an earlier MRR still in the FIFO */
+	for (i = 0; i < 16 && (readl(emc->regs + EMC_STATUS) & EMC_STATUS_MRR_DIVLD); i++)
+		readl(emc->regs + EMC_MRR);
+	if (readl(emc->regs + EMC_STATUS) & EMC_STATUS_MRR_DIVLD)
+		return -EBUSY;
+
+	/* no active power-down while the command runs, as the vendor kernel does */
+	cfg = readl(emc->regs + EMC_CFG);
+	if (cfg & EMC_CFG_DRAM_ACPD) {
+		writel(cfg & ~EMC_CFG_DRAM_ACPD, emc->regs + EMC_CFG);
+		emc_seq_update_timing(emc);
+	}
+
+	writel((dev ? DRAM_DEV_SEL_1 : DRAM_DEV_SEL_0) | (ma << EMC_MRR_MA_SHIFT),
+	       emc->regs + EMC_MRR);
+
+	for (i = 0; i < EMC_STATUS_UPDATE_TIMEOUT; i++) {
+		if (readl(emc->regs + EMC_STATUS) & EMC_STATUS_MRR_DIVLD) {
+			val = readl(emc->regs + EMC_MRR);
+			ret = val & EMC_MRR_DATA_MASK;
+			break;
+		}
+		udelay(1);
+	}
+
+	if (cfg & EMC_CFG_DRAM_ACPD) {
+		writel(cfg, emc->regs + EMC_CFG);
+		emc_seq_update_timing(emc);
+	}
+
+	return ret;
+}
+
+/* write the refresh interval for @shift outside a timing change; refresh_lock held */
+static void emc_refresh_apply(struct tegra_emc *emc, int shift)
+{
+	writel(emc_refresh_scale(emc->refresh_nominal, shift), emc->regs + EMC_REFRESH);
+	writel(emc_refresh_scale(emc->pre_refresh_nominal, shift),
+	       emc->regs + EMC_PRE_REFRESH_REQ_CNT);
+	emc_seq_update_timing(emc);
+	emc->refresh_hw = shift;
+}
+
+static void emc_refresh_work(struct work_struct *work)
+{
+	struct tegra_emc *emc = container_of(to_delayed_work(work), struct tegra_emc,
+					     refresh_work);
+	bool watch = READ_ONCE(emc->refresh_watch) && READ_ONCE(hot_refresh);
+	int want = 0, worst = -1, code;
+	unsigned int dev;
+	bool again;
+
+	mutex_lock(&emc->refresh_lock);
+
+	if (watch || emc->refresh_want || emc->refresh_hw) {
+		for (dev = 0; dev < min(emc->dram_num, 2u); dev++) {
+			int mr4 = emc_read_mr(emc, dev, 4);
+
+			if (mr4 < 0) {
+				emc->mr4[dev] = 0xffff;
+				emc->mr4_errors++;
+				worst = 8;	/* unknown */
+				continue;
+			}
+			emc->mr4[dev] = mr4;
+			code = mr4 & LPDDR3_MR4_REFRESH_MASK;
+			worst = max(worst, code);
+		}
+
+		if (!emc->mr4_logged && worst >= 0) {
+			dev_info(emc->dev, "DRAM MR4: %#06x %#06x (refresh code %d)\n",
+				 emc->mr4[0], emc->dram_num > 1 ? emc->mr4[1] : 0xffff, worst);
+			emc->mr4_logged = true;
+		}
+
+		if (worst == 8)
+			want = watch ? 1 : 0;	/* unreadable: 2x while warm, nominal once cool */
+		else if (worst >= 5)
+			want = 2;
+		else if (worst == 4)
+			want = 1;
+
+		if (worst == 6 && emc->refresh_want != 2)
+			dev_warn(emc->dev, "DRAM asks for derated AC timings, refreshing 4x only\n");
+		if (worst == 7)
+			dev_crit_ratelimited(emc->dev, "DRAM above its high temperature limit (MR4 %#x)\n",
+					     emc->mr4[0]);
+	}
+
+	if (!READ_ONCE(hot_refresh))
+		want = 0;
+
+	if (want != emc->refresh_want)
+		dev_info(emc->dev, "DRAM refresh %ux (MR4 %#06x %#06x)\n", 1u << want,
+			 emc->mr4[0], emc->dram_num > 1 ? emc->mr4[1] : 0xffff);
+	emc->refresh_want = want;
+
+	if (emc->refresh_hw != want && emc->refresh_nominal)
+		emc_refresh_apply(emc, want);
+
+	again = watch || want;
+	mutex_unlock(&emc->refresh_lock);
+
+	if (again)
+		queue_delayed_work(system_freezable_wq, &emc->refresh_work,
+				   msecs_to_jiffies(MR4_POLL_MS));
+}
+
+static int emc_cdev_get_max_state(struct thermal_cooling_device *cdev,
+				  unsigned long *state)
+{
+	*state = 1;
+	return 0;
+}
+
+static int emc_cdev_get_cur_state(struct thermal_cooling_device *cdev,
+				  unsigned long *state)
+{
+	struct tegra_emc *emc = cdev->devdata;
+
+	*state = READ_ONCE(emc->refresh_watch);
+	return 0;
+}
+
+static int emc_cdev_set_cur_state(struct thermal_cooling_device *cdev,
+				  unsigned long state)
+{
+	struct tegra_emc *emc = cdev->devdata;
+
+	if (state > 1)
+		return -EINVAL;
+
+	if (READ_ONCE(emc->refresh_watch) != !!state) {
+		WRITE_ONCE(emc->refresh_watch, !!state);
+		mod_delayed_work(system_freezable_wq, &emc->refresh_work, 0);
+	}
+
+	return 0;
+}
+
+static const struct thermal_cooling_device_ops emc_cdev_ops = {
+	.get_max_state = emc_cdev_get_max_state,
+	.get_cur_state = emc_cdev_get_cur_state,
+	.set_cur_state = emc_cdev_set_cur_state,
+};
+
+static void emc_refresh_stop(void *data)
+{
+	struct tegra_emc *emc = data;
+
+	cancel_delayed_work_sync(&emc->refresh_work);
+}
+
+static void tegra124_emc_refresh_init(struct tegra_emc *emc)
+{
+	struct device *dev = emc->dev;
+
+	/* the boot timing runs at the nominal interval */
+	emc->refresh_nominal = readl(emc->regs + EMC_REFRESH);
+	emc->pre_refresh_nominal = readl(emc->regs + EMC_PRE_REFRESH_REQ_CNT);
+	emc->mr4[0] = emc->mr4[1] = 0xffff;
+
+	if (emc->dram_type != DRAM_TYPE_LPDDR3 ||
+	    !of_property_present(dev->of_node, "#cooling-cells"))
+		return;
+
+	if (devm_add_action_or_reset(dev, emc_refresh_stop, emc))
+		return;
+
+	emc->cdev = devm_thermal_of_cooling_device_register(dev, 0, "emc",
+							    emc, &emc_cdev_ops);
+	if (IS_ERR(emc->cdev)) {
+		dev_warn(dev, "no DRAM refresh cooling device: %ld\n", PTR_ERR(emc->cdev));
+		emc->cdev = NULL;
+		return;
+	}
+
+	dev_info(dev, "LPDDR3 temperature-controlled refresh (MR4) armed by the memory zone\n");
+}
+
+static int tegra124_emc_debug_refresh_show(struct seq_file *s, void *unused)
+{
+	struct tegra_emc *emc = s->private;
+
+	seq_printf(s, "enabled %d watch %d want %ux hw %d mr4 %#06x %#06x errors %u refresh %#x pre %#x\n",
+		   READ_ONCE(hot_refresh), READ_ONCE(emc->refresh_watch), 1u << emc->refresh_want,
+		   emc->refresh_hw, emc->mr4[0], emc->mr4[1], emc->mr4_errors,
+		   emc->refresh_nominal, emc->pre_refresh_nominal);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(tegra124_emc_debug_refresh);
 
 /* Initialization and deinitialization */
 
@@ -1181,6 +1474,8 @@ static void emc_debugfs_init(struct device *dev, struct tegra_emc *emc)
 			    emc, &tegra124_emc_debug_min_rate_fops);
 	debugfs_create_file("max_rate", 0644, emc->debugfs.root,
 			    emc, &tegra124_emc_debug_max_rate_fops);
+	debugfs_create_file("dram_refresh", 0444, emc->debugfs.root,
+			    emc, &tegra124_emc_debug_refresh_fops);
 }
 
 static inline struct tegra_emc *
@@ -1352,6 +1647,8 @@ static int tegra124_emc_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	emc->dev = &pdev->dev;
+	mutex_init(&emc->refresh_lock);
+	INIT_DELAYED_WORK(&emc->refresh_work, emc_refresh_work);
 
 	emc->regs = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(emc->regs))
@@ -1378,6 +1675,9 @@ static int tegra124_emc_probe(struct platform_device *pdev)
 	emc_init(emc);
 
 	platform_set_drvdata(pdev, emc);
+
+	/* before the timing change callbacks, which use the refresh state */
+	tegra124_emc_refresh_init(emc);
 
 	tegra124_clk_set_emc_callbacks(tegra124_emc_prepare_timing_change,
 				       tegra124_emc_complete_timing_change);
@@ -1442,6 +1742,8 @@ static int tegra124_emc_suspend(struct device *dev)
 	struct tegra_emc *emc = dev_get_drvdata(dev);
 	int err;
 
+	cancel_delayed_work_sync(&emc->refresh_work);
+
 	if (!tegra_pmc_lp0_armed() || !emc->lp0_rate)
 		return 0;
 
@@ -1465,6 +1767,22 @@ static int tegra124_emc_resume(struct device *dev)
 	struct tegra_emc *emc = dev_get_drvdata(dev);
 
 	tegra_pmc_lp0_veto(false);
+
+	if (emc->lp0_pinned && tegra_pmc_lp0_entered()) {
+		/*
+		 * The boot ROM restored the refresh registers from its scratch copy (TRM
+		 * 16.7.2.25): rewrite them on the next poll, whatever they hold now.
+		 */
+		mutex_lock(&emc->refresh_lock);
+		emc->refresh_hw = -1;
+		if (!tegra_pmc_lp0_emc_ok()) {
+			emc->refresh_nominal = readl(emc->regs + EMC_REFRESH);
+			emc->pre_refresh_nominal = readl(emc->regs + EMC_PRE_REFRESH_REQ_CNT);
+		}
+		mutex_unlock(&emc->refresh_lock);
+	}
+	if (emc->cdev)
+		queue_delayed_work(system_freezable_wq, &emc->refresh_work, 0);
 
 	if (!emc->lp0_pinned)
 		return 0;
