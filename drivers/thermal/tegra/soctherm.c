@@ -696,51 +696,96 @@ static int tegra_thermctl_set_trip_temp(struct thermal_zone_device *tz,
 	return 0;
 }
 
-static void thermal_irq_enable(struct tegra_thermctl_zone *zn)
+/*
+ * Level 0 (software window) interrupt of one sensor group, TRM 37.4.26-28. INTR_EN reads
+ * back the interrupts in effect; INTR_DIS reads 0 and masks the interrupts written as 1.
+ * Writing 0 to INTR_DIS masked nothing, so the old disable was a no-op. Masking clears the
+ * group's bits in INTR_EN too, which is right whichever way the pair is implemented.
+ */
+static void thermal_irq_enable(struct tegra_soctherm *ts,
+			       const struct tegra_tsensor_group *sg)
 {
 	u32 r;
 
 	/* multiple zones could be handling and setting trips at once */
-	mutex_lock(&zn->ts->thermctl_lock);
-	r = readl(zn->ts->regs + THERMCTL_INTR_ENABLE);
-	r = REG_SET_MASK(r, zn->sg->thermctl_isr_mask, TH_INTR_UP_DN_EN);
-	writel(r, zn->ts->regs + THERMCTL_INTR_ENABLE);
-	mutex_unlock(&zn->ts->thermctl_lock);
+	mutex_lock(&ts->thermctl_lock);
+	r = readl(ts->regs + THERMCTL_INTR_ENABLE);
+	r = REG_SET_MASK(r, sg->thermctl_isr_mask, TH_INTR_UP_DN_EN);
+	writel(r, ts->regs + THERMCTL_INTR_ENABLE);
+	mutex_unlock(&ts->thermctl_lock);
 }
 
-static void thermal_irq_disable(struct tegra_thermctl_zone *zn)
+static void thermal_irq_disable(struct tegra_soctherm *ts,
+				const struct tegra_tsensor_group *sg)
 {
 	u32 r;
 
 	/* multiple zones could be handling and setting trips at once */
-	mutex_lock(&zn->ts->thermctl_lock);
-	r = readl(zn->ts->regs + THERMCTL_INTR_DISABLE);
-	r = REG_SET_MASK(r, zn->sg->thermctl_isr_mask, 0);
-	writel(r, zn->ts->regs + THERMCTL_INTR_DISABLE);
-	mutex_unlock(&zn->ts->thermctl_lock);
+	mutex_lock(&ts->thermctl_lock);
+	writel(sg->thermctl_isr_mask, ts->regs + THERMCTL_INTR_DISABLE);
+	r = readl(ts->regs + THERMCTL_INTR_ENABLE);
+	if (r & sg->thermctl_isr_mask)
+		writel(r & ~sg->thermctl_isr_mask, ts->regs + THERMCTL_INTR_ENABLE);
+	mutex_unlock(&ts->thermctl_lock);
+}
+
+/*
+ * Whole-degree level 0 bounds for the window [lo, hi] in millicelsius. The comparator
+ * reports a group as IN while DN_THRESH <= T <= UP_THRESH (TRM 37.4.1, signed degrees), so
+ * round the upper bound up and the lower bound down: an interrupt then always comes from a
+ * temperature that the thermal core also sees outside its window. An upper bound rounded
+ * down (43900 mC -> 43) interrupted at 43.5 C, the core kept its window, never called
+ * .set_trips() again, and the interrupt stayed masked by the primary handler. Readings
+ * exactly on a bound that the hardware cannot express are left to polling.
+ */
+static int soctherm_l0_bound(int temp, int grain, bool up)
+{
+	if (up)
+		return temp >= 0 ? DIV_ROUND_UP(temp, grain) : -(-temp / grain);
+
+	return temp >= 0 ? temp / grain : -DIV_ROUND_UP(-temp, grain);
 }
 
 static int tegra_thermctl_set_trips(struct thermal_zone_device *tz, int lo, int hi)
 {
 	struct tegra_thermctl_zone *zone = thermal_zone_device_priv(tz);
+	struct tegra_soctherm *ts = zone->ts;
+	const struct tegra_tsensor_group *sg = zone->sg;
+	void __iomem *lvl0 = ts->regs + sg->thermctl_lvl0_offset;
+	bool gpu = ts->gpu_sg && sg == ts->gpu_sg;
 	u32 r;
 
-	thermal_irq_disable(zone);
-
-	r = readl(zone->ts->regs + zone->sg->thermctl_lvl0_offset);
-	r = REG_SET_MASK(r, THERMCTL_LVL0_CPU0_EN_MASK, 0);
-	writel(r, zone->ts->regs + zone->sg->thermctl_lvl0_offset);
-
-	lo = enforce_temp_range(zone->dev, lo) / zone->ts->soc->thresh_grain;
-	hi = enforce_temp_range(zone->dev, hi) / zone->ts->soc->thresh_grain;
+	lo = soctherm_l0_bound(enforce_temp_range(zone->dev, lo), ts->soc->thresh_grain, false);
+	hi = soctherm_l0_bound(enforce_temp_range(zone->dev, hi), ts->soc->thresh_grain, true);
 	dev_dbg(zone->dev, "%s hi:%d, lo:%d\n", __func__, hi, lo);
 
-	r = REG_SET_MASK(r, zone->sg->thermctl_lvl0_up_thresh_mask, hi);
-	r = REG_SET_MASK(r, zone->sg->thermctl_lvl0_dn_thresh_mask, lo);
-	r = REG_SET_MASK(r, THERMCTL_LVL0_CPU0_EN_MASK, 1);
-	writel(r, zone->ts->regs + zone->sg->thermctl_lvl0_offset);
+	/* the GPU group's level 0 stays off while its sensor is held (rail off) */
+	if (gpu)
+		mutex_lock(&ts->gpu_lock);
 
-	thermal_irq_enable(zone);
+	thermal_irq_disable(ts, sg);
+
+	r = readl(lvl0);
+	r = REG_SET_MASK(r, THERMCTL_LVL0_CPU0_EN_MASK, 0);
+	writel(r, lvl0);
+
+	r = REG_SET_MASK(r, sg->thermctl_lvl0_up_thresh_mask, hi);
+	r = REG_SET_MASK(r, sg->thermctl_lvl0_dn_thresh_mask, lo);
+
+	if (gpu && ts->gpu_masked) {
+		writel(r, lvl0);
+		ts->gpu_saved_en |= BIT(3);
+		mutex_unlock(&ts->gpu_lock);
+		return 0;
+	}
+
+	r = REG_SET_MASK(r, THERMCTL_LVL0_CPU0_EN_MASK, 1);
+	writel(r, lvl0);
+
+	thermal_irq_enable(ts, sg);
+
+	if (gpu)
+		mutex_unlock(&ts->gpu_lock);
 
 	return 0;
 }
@@ -783,11 +828,26 @@ static void soctherm_gpu_hw_hold(struct tegra_soctherm *ts)
 	if (ts->gpu_masked)
 		return;
 	ts->gpu_saved_en = 0;
+	mutex_lock(&ts->thermctl_lock);
 	r = readl(ts->regs + THERMCTL_THERMTRIP_CTL);
 	if (r & sg->thermtrip_enable_mask) {
 		ts->gpu_saved_en |= BIT(0);
 		writel(r & ~sg->thermtrip_enable_mask, ts->regs + THERMCTL_THERMTRIP_CTL);
 	}
+	mutex_unlock(&ts->thermctl_lock);
+
+	/*
+	 * Level 0 too: with the sensor stopped the group follows PLLX plus the hotspot
+	 * offset (TRM 37.4.81), which is not the held value the window was set around.
+	 */
+	thermal_irq_disable(ts, sg);
+	reg = sg->thermctl_lvl0_offset;
+	r = readl(ts->regs + reg);
+	if (r & THERMCTL_LVL0_CPU0_EN_MASK) {
+		ts->gpu_saved_en |= BIT(3);
+		writel(r & ~THERMCTL_LVL0_CPU0_EN_MASK, ts->regs + reg);
+	}
+
 	for (l = 1; l <= 2; l++) {
 		reg = THERMCTL_LVL_REG(sg->thermctl_lvl0_offset, l);
 		r = readl(ts->regs + reg);
@@ -808,9 +868,12 @@ static void soctherm_gpu_hw_unmask(struct tegra_soctherm *ts)
 
 	if (!ts->gpu_masked)
 		return;
-	if (ts->gpu_saved_en & BIT(0))
+	if (ts->gpu_saved_en & BIT(0)) {
+		mutex_lock(&ts->thermctl_lock);
 		writel(readl(ts->regs + THERMCTL_THERMTRIP_CTL) | sg->thermtrip_enable_mask,
 		       ts->regs + THERMCTL_THERMTRIP_CTL);
+		mutex_unlock(&ts->thermctl_lock);
+	}
 	for (l = 1; l <= 2; l++) {
 		if (!(ts->gpu_saved_en & BIT(l)))
 			continue;
@@ -818,6 +881,15 @@ static void soctherm_gpu_hw_unmask(struct tegra_soctherm *ts)
 		writel(readl(ts->regs + reg) | THERMCTL_LVL0_CPU0_EN_MASK, ts->regs + reg);
 	}
 	ts->gpu_masked = false;
+
+	/* live readings from here on, then the software window (stale status acked first) */
+	WRITE_ONCE(ts->gpu_held, false);
+	if (ts->gpu_saved_en & BIT(3)) {
+		reg = sg->thermctl_lvl0_offset;
+		writel(sg->thermctl_isr_mask, ts->regs + THERMCTL_INTR_STATUS);
+		writel(readl(ts->regs + reg) | THERMCTL_LVL0_CPU0_EN_MASK, ts->regs + reg);
+		thermal_irq_enable(ts, sg);
+	}
 }
 
 static void soctherm_gpu_unhold_work(struct work_struct *work)
@@ -827,7 +899,7 @@ static void soctherm_gpu_unhold_work(struct work_struct *work)
 
 	mutex_lock(&ts->gpu_lock);
 	if (ts->gpu_held && !ts->gpu_stopped) {
-		soctherm_gpu_hw_unmask(ts);
+		soctherm_gpu_hw_unmask(ts);	/* clears gpu_held */
 		WRITE_ONCE(ts->gpu_held, false);
 	}
 	mutex_unlock(&ts->gpu_lock);
