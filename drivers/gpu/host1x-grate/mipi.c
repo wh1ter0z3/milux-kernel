@@ -41,6 +41,8 @@
 #define MIPI_CAL_STATUS_DONE		(1 << 16)
 #define MIPI_CAL_STATUS_ACTIVE		(1 <<  0)
 
+#define MIPI_CAL_STATUS_2		0x03
+
 #define MIPI_CAL_CONFIG_CSIA		0x05
 #define MIPI_CAL_CONFIG_CSIB		0x06
 #define MIPI_CAL_CONFIG_CSIC		0x07
@@ -227,6 +229,9 @@ static int tegra_mipi_power_down(struct tegra_mipi *mipi)
 
 	value |= MIPI_CAL_BIAS_PAD_PDVCLAMP;
 	tegra_mipi_writel(mipi, value, MIPI_CAL_BIAS_PAD_CFG0);
+
+	/* balance the clk_enable() above, as tegra_mipi_power_up() does */
+	clk_disable(mipi->clk);
 
 	return 0;
 }
@@ -426,6 +431,12 @@ int tegra_mipi_start_calibration(struct tegra_mipi_device *device)
 	/* clear any pending status bits */
 	value = tegra_mipi_readl(device->mipi, MIPI_CAL_STATUS);
 	tegra_mipi_writel(device->mipi, value, MIPI_CAL_STATUS);
+
+	/* and the clock-lane done bits (TRM 27.1.4, write 1 to clear) */
+	if (soc->has_clk_lane) {
+		value = tegra_mipi_readl(device->mipi, MIPI_CAL_STATUS_2);
+		tegra_mipi_writel(device->mipi, value, MIPI_CAL_STATUS_2);
+	}
 
 	value = tegra_mipi_readl(device->mipi, MIPI_CAL_CTRL);
 	value |= MIPI_CAL_CTRL_START;
