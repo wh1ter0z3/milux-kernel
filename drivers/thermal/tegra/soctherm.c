@@ -307,6 +307,13 @@ struct tegra_thermctl_zone {
 	struct tegra_soctherm *ts;
 	struct thermal_zone_device *tz;
 	const struct tegra_tsensor_group *sg;
+	/*
+	 * The HOT trip and the hardware throttle it is bound to, found once by
+	 * tegra_soctherm_set_hwtrips() (without the zone lock held). .set_trip_temp() runs
+	 * with the zone lock held and must not look the binding up again.
+	 */
+	const struct thermal_trip *hot_trip;
+	struct soctherm_throt_cfg *hot_stc;
 };
 
 struct soctherm_oc_cfg {
@@ -678,23 +685,12 @@ static int tegra_thermctl_set_trip_temp(struct thermal_zone_device *tz,
 		return 0;
 
 	} else if (trip->type == THERMAL_TRIP_HOT) {
-		int i;
-
-		for (i = 0; i < THROTTLE_SIZE; i++) {
-			struct thermal_cooling_device *cdev;
-			struct soctherm_throt_cfg *stc;
-
-			if (!ts->throt_cfgs[i].init)
-				continue;
-
-			cdev = ts->throt_cfgs[i].cdev;
-			if (thermal_trip_is_bound_to_cdev(tz, trip, cdev))
-				stc = find_throttle_cfg_by_name(ts, cdev->type);
-			else
-				continue;
-
-			return throttrip_program(dev, sg, stc, temp);
-		}
+		/*
+		 * The caller holds the zone lock: thermal_trip_is_bound_to_cdev() would take it
+		 * again and block forever. Use the binding found when the HW trips were set.
+		 */
+		if (trip == zone->hot_trip && zone->hot_stc)
+			return throttrip_program(dev, sg, zone->hot_stc, temp);
 	}
 
 	return 0;
@@ -959,6 +955,7 @@ static int tegra_soctherm_set_hwtrips(struct device *dev,
 				      struct thermal_zone_device *tz)
 {
 	struct tegra_soctherm *ts = dev_get_drvdata(dev);
+	struct tegra_thermctl_zone *zone = thermal_zone_device_priv(tz);
 	const struct thermal_trip *hot_trip;
 	struct soctherm_throt_cfg *stc;
 	int i, temperature, ret;
@@ -1008,6 +1005,9 @@ static int tegra_soctherm_set_hwtrips(struct device *dev,
 				sg->name);
 			return ret;
 		}
+
+		zone->hot_trip = hot_trip;
+		zone->hot_stc = stc;
 
 		dev_info(dev,
 			 "throttrip: will throttle when %s reaches %d mC\n",
