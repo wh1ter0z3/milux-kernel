@@ -51,7 +51,8 @@ static const struct tegra_tsensor_group tegra124_tsensor_group_cpu = {
 	.pdiv = 8,
 	.pdiv_ate = 8,
 	.pdiv_mask = SENSOR_PDIV_CPU_MASK,
-	.pllx_hotspot_diff = 10,
+	/* SENSOR_HOTSPOT_OFF counts in 0.5 C: 10 C (measured on the Mi Pad 1) */
+	.pllx_hotspot_diff = 20,
 	.pllx_hotspot_mask = SENSOR_HOTSPOT_CPU_MASK,
 	.thermtrip_any_en_mask = TEGRA124_THERMTRIP_ANY_EN_MASK,
 	.thermtrip_enable_mask = TEGRA124_THERMTRIP_CPU_EN_MASK,
@@ -70,7 +71,8 @@ static const struct tegra_tsensor_group tegra124_tsensor_group_gpu = {
 	.pdiv = 8,
 	.pdiv_ate = 8,
 	.pdiv_mask = SENSOR_PDIV_GPU_MASK,
-	.pllx_hotspot_diff = 5,
+	/* 5 C, in 0.5 C units */
+	.pllx_hotspot_diff = 10,
 	.pllx_hotspot_mask = SENSOR_HOTSPOT_GPU_MASK,
 	.thermtrip_any_en_mask = TEGRA124_THERMTRIP_ANY_EN_MASK,
 	.thermtrip_enable_mask = TEGRA124_THERMTRIP_GPU_EN_MASK,
