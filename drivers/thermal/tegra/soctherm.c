@@ -352,6 +352,13 @@ struct tegra_soctherm {
 	struct mutex thermctl_lock;
 
 	/*
+	 * Requested THERMTRIP temperature per sensor group (millicelsius). Groups that share a
+	 * threshold field (Tegra124: GPU and MEM, GPU_N_MEM in THERMTRIP_CTL, TRM 37.4.25) are
+	 * programmed with the lowest request of the groups sharing it. Under thermctl_lock.
+	 */
+	int thermtrip_req[TEGRA124_SOCTHERM_SENSOR_NUM];
+
+	/*
 	 * GPU sensor hold (tegra_soctherm_gpu_hold()), only with a vdd-gpu-supply: the GPU
 	 * tsensor sits in the GPU rail and reads garbage while that rail is off.
 	 */
@@ -487,6 +494,26 @@ static int enforce_temp_range(struct device *dev, int trip_temp)
 	return temp;
 }
 
+/*
+ * The THERMTRIP threshold that is in effect for @sg: its own request, or a lower one of a
+ * group sharing the same threshold field. thermctl_lock held.
+ */
+static int thermtrip_effective_temp(struct tegra_soctherm *ts,
+				    const struct tegra_tsensor_group *sg)
+{
+	int temp = ts->thermtrip_req[sg->id];
+	unsigned int i;
+
+	for (i = 0; i < ts->soc->num_ttgs; i++) {
+		const struct tegra_tsensor_group *o = ts->soc->ttgs[i];
+
+		if (o->thermtrip_threshold_mask == sg->thermtrip_threshold_mask)
+			temp = min(temp, ts->thermtrip_req[o->id]);
+	}
+
+	return temp;
+}
+
 /**
  * thermtrip_program() - Configures the hardware to shut down the
  * system if a given sensor group reaches a given temperature
@@ -501,7 +528,11 @@ static int enforce_temp_range(struct device *dev, int trip_temp)
  * Note that, although @trip_temp is specified in millicelsius, the
  * hardware is programmed in degrees Celsius.
  *
- * Return: 0 upon success, or %-EINVAL upon failure.
+ * Groups can share one threshold field (Tegra124: GPU and MEM). The field then gets the
+ * lowest temperature requested for any of them, so that programming one group never raises
+ * the shutdown temperature of another.
+ *
+ * Return: the threshold now in effect for @sg in millicelsius, or %-EINVAL upon failure.
  */
 static int thermtrip_program(struct device *dev,
 			     const struct tegra_tsensor_group *sg,
@@ -511,18 +542,21 @@ static int thermtrip_program(struct device *dev,
 	int temp;
 	u32 r;
 
-	if (!sg || !sg->thermtrip_threshold_mask)
+	if (!sg || !sg->thermtrip_threshold_mask || sg->id >= TEGRA124_SOCTHERM_SENSOR_NUM)
 		return -EINVAL;
 
-	temp = enforce_temp_range(dev, trip_temp) / ts->soc->thresh_grain;
+	mutex_lock(&ts->thermctl_lock);
+	ts->thermtrip_req[sg->id] = enforce_temp_range(dev, trip_temp);
+	temp = thermtrip_effective_temp(ts, sg);
 
 	r = readl(ts->regs + THERMCTL_THERMTRIP_CTL);
-	r = REG_SET_MASK(r, sg->thermtrip_threshold_mask, temp);
+	r = REG_SET_MASK(r, sg->thermtrip_threshold_mask, temp / ts->soc->thresh_grain);
 	r = REG_SET_MASK(r, sg->thermtrip_enable_mask, 1);
 	r = REG_SET_MASK(r, sg->thermtrip_any_en_mask, 0);
 	writel(r, ts->regs + THERMCTL_THERMTRIP_CTL);
+	mutex_unlock(&ts->thermctl_lock);
 
-	return 0;
+	return temp;
 }
 
 /**
@@ -635,10 +669,13 @@ static int tegra_thermctl_set_trip_temp(struct thermal_zone_device *tz,
 		 * doesn't need to program critical type trip to HW,
 		 * if not, program critical trip to HW.
 		 */
-		if (min_low_temp == tsensor_group_thermtrip_get(ts, sg->id))
-			return thermtrip_program(dev, sg, temp);
-		else
-			return 0;
+		if (min_low_temp == tsensor_group_thermtrip_get(ts, sg->id)) {
+			int ret = thermtrip_program(dev, sg, temp);
+
+			return ret < 0 ? ret : 0;
+		}
+
+		return 0;
 
 	} else if (trip->type == THERMAL_TRIP_HOT) {
 		int i;
@@ -933,13 +970,17 @@ static int tegra_soctherm_set_hwtrips(struct device *dev,
 			temperature = max_high_temp;
 
 	ret = thermtrip_program(dev, sg, temperature);
-	if (ret) {
+	if (ret < 0) {
 		dev_err(dev, "thermtrip: %s: error during enable\n", sg->name);
 		return ret;
 	}
 
-	dev_info(dev, "thermtrip: will shut down when %s reaches %d mC\n",
-		 sg->name, temperature);
+	if (ret != temperature)
+		dev_info(dev, "thermtrip: will shut down when %s reaches %d mC (%d mC requested, threshold shared with another group)\n",
+			 sg->name, ret, temperature);
+	else
+		dev_info(dev, "thermtrip: will shut down when %s reaches %d mC\n",
+			 sg->name, temperature);
 
 	hot_trip = get_hot_trip(tz);
 	if (!hot_trip) {
@@ -2291,6 +2332,8 @@ static int tegra_soctherm_probe(struct platform_device *pdev)
 
 	mutex_init(&tegra->thermctl_lock);
 	mutex_init(&tegra->gpu_lock);
+	for (i = 0; i < ARRAY_SIZE(tegra->thermtrip_req); i++)
+		tegra->thermtrip_req[i] = max_high_temp;
 	INIT_DELAYED_WORK(&tegra->gpu_unhold_work, soctherm_gpu_unhold_work);
 	dev_set_drvdata(&pdev->dev, tegra);
 
