@@ -22,11 +22,13 @@
 
 #include <linux/bitmap.h>
 #include <linux/clk.h>
+#include <linux/delay.h>
 #include <linux/host1x-grate.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/reset.h>
 #include <linux/slab.h>
 
 #define MIPI_CAL_CTRL			0x00
@@ -149,6 +151,9 @@ struct tegra_mipi {
 	void __iomem *regs;
 	struct mutex lock;
 	struct clk *clk;
+	struct reset_control *rst;
+	/* reset the logic before its first use after probe */
+	bool reset_pending;
 
 	unsigned long usage_count;
 };
@@ -172,6 +177,43 @@ static inline void tegra_mipi_writel(struct tegra_mipi *mipi, u32 value,
 	writel(value, mipi->regs + (offset << 2));
 }
 
+/*
+ * The bootloader (U-Boot on the Mi Pad 1) calibrates the pads of the
+ * ganged DSI panel itself and can hand over with a calibration still
+ * waiting for its pads to go idle (MIPI_CAL_ACTIVE, TRM 27.1.3). The
+ * first calibration of the kernel then never completed: the first DSI
+ * link timed out at every boot with the codes ready and ACTIVE set
+ * (status 0x00015b71), while every calibration after a DPMS cycle, which
+ * powers the bias regulators down and up again, passed. Start from the
+ * reset state once instead, as the TRM calibration sequence does (TRM
+ * 22.5.19: release SWR_MIPI_CAL_RST, then program the bias pads). The
+ * clock must be running.
+ */
+static void tegra_mipi_reset(struct tegra_mipi *mipi)
+{
+	u32 status = tegra_mipi_readl(mipi, MIPI_CAL_STATUS);
+	int err;
+
+	mipi->reset_pending = false;
+
+	err = reset_control_assert(mipi->rst);
+	if (err < 0) {
+		dev_warn(mipi->dev, "failed to assert reset: %d\n", err);
+		return;
+	}
+
+	usleep_range(1000, 2000);
+
+	err = reset_control_deassert(mipi->rst);
+	if (err < 0) {
+		dev_warn(mipi->dev, "failed to deassert reset: %d\n", err);
+		return;
+	}
+
+	dev_info(mipi->dev, "calibration logic reset, status at handover: %08x\n",
+		 status);
+}
+
 static int tegra_mipi_power_up(struct tegra_mipi *mipi)
 {
 	u32 value;
@@ -180,6 +222,9 @@ static int tegra_mipi_power_up(struct tegra_mipi *mipi)
 	err = clk_enable(mipi->clk);
 	if (err < 0)
 		return err;
+
+	if (mipi->reset_pending)
+		tegra_mipi_reset(mipi);
 
 	value = tegra_mipi_readl(mipi, MIPI_CAL_BIAS_PAD_CFG0);
 	value &= ~MIPI_CAL_BIAS_PAD_PDVCLAMP;
@@ -336,8 +381,9 @@ int tegra_mipi_finish_calibration(struct tegra_mipi_device *device)
 					  (value & MIPI_CAL_STATUS_DONE)), 50,
 					 250000);
 	if (err < 0)
-		dev_warn(mipi->dev, "calibration timed out, status: %08x\n",
-			value);
+		dev_warn(mipi->dev,
+			 "calibration timed out, status: %08x, status 2: %08x\n",
+			 value, tegra_mipi_readl(mipi, MIPI_CAL_STATUS_2));
 	mutex_unlock(&device->mipi->lock);
 	clk_disable(device->mipi->clk);
 
@@ -365,10 +411,16 @@ int tegra_mipi_start_calibration(struct tegra_mipi_device *device)
 		if ((device->pads & BIT(i)) && soc->pads[i].dsi)
 			dsi = true;
 
+	/*
+	 * DSI: the pull-down reference of TRM 22.5.19 (BIAS_PAD_CFG1 =
+	 * 0x00020000) with the pull-up reference raised to 3 as in the L4T
+	 * driver. Written in full: after the reset above the register is 0
+	 * (TRM 27.1.13), so a read-modify-write would no longer inherit the
+	 * pull-down reference from the bootloader.
+	 */
 	if (dsi && soc->dsi_drive_up_ref) {
-		value = tegra_mipi_readl(device->mipi, MIPI_CAL_BIAS_PAD_CFG1);
-		value &= ~MIPI_CAL_BIAS_PAD_DRV_UP_REF(0x7);
-		value |= MIPI_CAL_BIAS_PAD_DRV_UP_REF(soc->dsi_drive_up_ref);
+		value = MIPI_CAL_BIAS_PAD_DRV_DN_REF(soc->pad_drive_down_ref) |
+			MIPI_CAL_BIAS_PAD_DRV_UP_REF(soc->dsi_drive_up_ref);
 	} else {
 		value = MIPI_CAL_BIAS_PAD_DRV_DN_REF(soc->pad_drive_down_ref) |
 			MIPI_CAL_BIAS_PAD_DRV_UP_REF(soc->pad_drive_up_ref);
@@ -430,6 +482,13 @@ int tegra_mipi_start_calibration(struct tegra_mipi_device *device)
 
 	/* clear any pending status bits */
 	value = tegra_mipi_readl(device->mipi, MIPI_CAL_STATUS);
+
+	/* a run that never saw its pads idle would swallow this START */
+	if (value & MIPI_CAL_STATUS_ACTIVE)
+		dev_warn(device->mipi->dev,
+			 "previous calibration still active, status: %08x\n",
+			 value);
+
 	tegra_mipi_writel(device->mipi, value, MIPI_CAL_STATUS);
 
 	/* and the clock-lane done bits (TRM 27.1.4, write 1 to clear) */
@@ -598,6 +657,14 @@ static int tegra_mipi_probe(struct platform_device *pdev)
 		dev_err(&pdev->dev, "failed to get clock\n");
 		return PTR_ERR(mipi->clk);
 	}
+
+	mipi->rst = devm_reset_control_get_optional_exclusive(&pdev->dev,
+							      "mipi-cal");
+	if (IS_ERR(mipi->rst))
+		return dev_err_probe(&pdev->dev, PTR_ERR(mipi->rst),
+				     "failed to get reset\n");
+
+	mipi->reset_pending = !!mipi->rst;
 
 	platform_set_drvdata(pdev, mipi);
 
