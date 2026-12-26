@@ -2527,9 +2527,19 @@ tegra_crtc_update_memory_bandwidth(struct drm_crtc *crtc,
 		 * When CRTC is disabled on DPMS, the state of attached planes
 		 * is kept unchanged. Hence we need to enforce removal of the
 		 * bandwidths from the ICC paths.
+		 *
+		 * Walk all planes of this DC, not the CRTC's plane mask: when
+		 * the compositor switches the output off with a full modeset
+		 * (sway: enable=0) the planes are detached in the same commit,
+		 * the mask is empty and the scanout vote (~0.86 GB/s peak,
+		 * x4 ISO margin = a 300 MHz EMC floor) used to stay in place
+		 * for the whole screen-off time.
 		 */
-		drm_atomic_crtc_for_each_plane(plane, crtc) {
+		drm_for_each_plane(plane, crtc->dev) {
 			tegra = to_tegra_plane(plane);
+
+			if (tegra->dc != dc)
+				continue;
 
 			icc_set_bw(tegra->icc_mem, 0, 0);
 			icc_set_bw(tegra->icc_mem_vfilter, 0, 0);
