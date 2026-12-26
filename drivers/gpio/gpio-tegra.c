@@ -24,6 +24,7 @@
 #include <linux/pm.h>
 #include <linux/property.h>
 #include <linux/seq_file.h>
+#include <linux/suspend.h>
 
 #define GPIO_BANK(x)		((x) >> 5)
 #define GPIO_PORT(x)		(((x) >> 3) & 0x3)
@@ -518,6 +519,65 @@ static int tegra_gpio_resume(struct device *dev)
 	return 0;
 }
 
+/*
+ * Wake enables to arm at suspend, without the pins the IRQ core holds masked.
+ *
+ * The suspend side of the problem above: tegra_gpio_suspend() writes the wake
+ * enables into GPIO_INT_ENB, which unmasks a wake pin behind the IRQ core if
+ * its interrupt is masked at that point. That happens when the driver has
+ * disabled the interrupt with the source still asserted, e.g. brcmfmac's
+ * out-of-band handler disables the level interrupt until its data worker has
+ * read the chip's interrupt status, and the worker is already parked for
+ * suspend. The bank interrupt then fires again and again in the noirq phase
+ * (mask_irq() is a no-op for a descriptor marked masked): a hard lockup of the
+ * CPU that handles the bank, before the non-boot CPUs go down.
+ *
+ * Leave such pins disabled. A level-triggered one that is asserted has an
+ * event pending: abort the suspend so that the driver can handle it, rather
+ * than going to sleep with the wake condition already present. The IRQ core
+ * unmasks the pin itself when it re-enables the interrupt on resume.
+ */
+static u32 tegra_gpio_suspend_wake_enb(struct tegra_gpio_info *tgi,
+				       unsigned int gpio, u32 wake_enb)
+{
+	struct irq_domain *domain = tgi->gc.irq.domain;
+	unsigned long pins = wake_enb & 0xff;
+	unsigned int pin;
+	u32 in;
+
+	if (!domain || !pins)
+		return wake_enb;
+
+	in = tegra_gpio_readl(tgi, GPIO_IN(tgi, gpio));
+
+	for_each_set_bit(pin, &pins, 8) {
+		unsigned int irq = irq_find_mapping(domain, gpio + pin);
+		struct irq_data *d = irq ? irq_get_irq_data(irq) : NULL;
+		unsigned int type;
+		bool active;
+
+		if (!d || !irqd_irq_masked(d))
+			continue;
+
+		wake_enb &= ~BIT(pin);
+
+		type = irqd_get_trigger_type(d);
+		active = ((type & IRQ_TYPE_LEVEL_HIGH) && (in & BIT(pin))) ||
+			 ((type & IRQ_TYPE_LEVEL_LOW) && !(in & BIT(pin)));
+		if (active) {
+			dev_info(tgi->dev,
+				 "wake IRQ %u (GPIO %u) masked and asserted, aborting suspend\n",
+				 irq, gpio + pin);
+			pm_system_wakeup();
+		} else {
+			dev_dbg(tgi->dev, "wake IRQ %u (GPIO %u) masked, left disabled\n",
+				irq, gpio + pin);
+		}
+	}
+
+	return wake_enb;
+}
+
 static int tegra_gpio_suspend(struct device *dev)
 {
 	struct tegra_gpio_info *tgi = dev_get_drvdata(dev);
@@ -548,7 +608,9 @@ static int tegra_gpio_suspend(struct device *dev)
 						GPIO_INT_LVL(tgi, gpio));
 
 			/* Enable gpio irq for wake up source */
-			tegra_gpio_writel(tgi, bank->wake_enb[p],
+			tegra_gpio_writel(tgi,
+					  tegra_gpio_suspend_wake_enb(tgi, gpio,
+								      bank->wake_enb[p]),
 					  GPIO_INT_ENB(tgi, gpio));
 		}
 	}
