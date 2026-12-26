@@ -253,6 +253,8 @@ struct tegra_mc_soc {
 	unsigned int num_resets;
 
 	const struct tegra_mc_icc_ops *icc_ops;
+	/* Tegra124: scale MC_PTSA_GRANT_DECREMENT with the MC clock */
+	bool scale_ptsa_grant_dec;
 	const struct tegra_mc_ops *ops;
 	const struct tegra_mc_regs *regs;
 

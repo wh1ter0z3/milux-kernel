@@ -60,6 +60,7 @@
 #define MC_EMEM_ARB_DA_TURNS				0xd0
 #define MC_EMEM_ARB_DA_COVERS				0xd4
 #define MC_EMEM_ARB_MISC0				0xd8
+#define MC_EMEM_ARB_MISC0_EMC_SAME_FREQ			BIT(27)
 #define MC_EMEM_ARB_MISC1				0xdc
 #define MC_EMEM_ARB_RING1_THROTTLE			0xe0
 #define MC_EMEM_ARB_OVERRIDE				0xe8
@@ -67,6 +68,7 @@
 
 #define MC_TIMING_CONTROL_DBG				0xf8
 #define MC_TIMING_CONTROL				0xfc
+#define MC_PTSA_GRANT_DECREMENT				0x960
 #define MC_TIMING_UPDATE				BIT(0)
 
 #define MC_GLOBAL_INTSTATUS				0xf24

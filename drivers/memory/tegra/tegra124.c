@@ -6,6 +6,8 @@
 #include <linux/of.h>
 #include <linux/device.h>
 #include <linux/slab.h>
+#include <linux/math64.h>
+#include <linux/interconnect-provider.h>
 
 #include <dt-bindings/memory/tegra124-mc.h>
 
@@ -1211,23 +1213,237 @@ static const struct tegra_mc_reset tegra124_mc_resets[] = {
 	TEGRA124_MC_RESET(GPU,       0x970, 0x974,  2),
 };
 
+/*
+ * ISO clients reserve 4x their peak bandwidth at every ICC node: there could
+ * be high bandwidth pressure during the initial filling of the client's FIFO
+ * buffers, and the memory subsystem is not ideal.
+ */
+#define TEGRA124_ISO_PEAK_PERCENT	400
+
+/*
+ * Display arbitration: Priority Tier Snap Arbiter (PTSA) rates of the two
+ * display heads and of ring 1, and the display latency allowances.
+ *
+ * TRM 16.1 (Figure 29): the ISO clients (display, camera) and the ring-2
+ * winner meet in the ring-1 arbiter; each ring has a PTSA whose rate (DDA)
+ * sets the client's bandwidth guarantee. TRM 16.3.1.4: the PTSA of ISO
+ * clients is meant to be programmed dynamically from their bandwidth, and
+ * latency allowances (deadlines in MC ticks, TRM 16.7.1.18) may be adjusted
+ * at run time. Nothing programmed them on this board: the plain upstream
+ * bootloader leaves every PTSA rate at 0 (the display has no priority over
+ * the CPU/GPU traffic of ring 2) and the display LA at its reset value
+ * (DISPLAY0A 194 ticks = 5.8 us, longer than its 4 KiB request FIFO lasts at
+ * full-screen 1536x2048 scanout).
+ *
+ * The register offsets and the model below (rate normalised to 200 MB/s =
+ * 12.5 MHz LPDDR3 x64 with a 10 % margin, ring 1 = display + half of all
+ * ISO traffic, grant decrement scaled with the MC clock, LA = FIFO drain
+ * time minus the fixed arbiter latency) follow NVIDIA's GPL Tegra12x latency
+ * allowance code (tegra12x_la.c); the PTSA/LA registers are not in the
+ * public TRM. The stock MIUI kernel programs the same: front-camera MC
+ * snapshot GRANT_DEC 0xfd at 528 MHz EMC, ring-1/camera PTSA min -5 max 31.
+ */
+#define MC_DIS_PTSA_RATE		0x41c
+#define MC_DISB_PTSA_RATE		0x428
+#define MC_VE_PTSA_RATE			0x434
+#define MC_RING1_PTSA_RATE		0x47c
+#define MC_VE2_PTSA_RATE		0x494
+#define MC_ISP_PTSA_RATE		0x4a0
+#define MC_PTSA_MIN(rate_reg)		((rate_reg) + 4)
+#define MC_PTSA_MAX(rate_reg)		((rate_reg) + 8)
+#define MC_PTSA_RATE_MASK		0xff
+#define MC_PTSA_ISO_MIN			0x3b	/* -5, 6-bit two's complement */
+#define MC_PTSA_ISO_MAX			0x1f	/* +31 */
+
+#define MC_SCALED_LA_DISPLAY0A		0x690
+#define MC_SCALED_LA_DISPLAY0AB		0x694
+#define MC_SCALED_LA_DISPLAY0B		0x698
+#define MC_SCALED_LA_DISPLAY0BB		0x69c
+#define MC_SCALED_LA_DISPLAY0C		0x6a0
+#define MC_SCALED_LA_DISPLAY0CB		0x6a4
+
+/* snap arbiter to row sorter latency + request expiry, in EMC clocks */
+#define TEGRA124_LA_FIXED_EMC_CLKS	(70 + 88)
+#define TEGRA124_LA_MAX_NS		7650
+
+struct tegra124_disp_client {
+	u8 id;			/* MC client ID */
+	u16 fifo_bytes;		/* MCCIF request buffer */
+	u16 scaled_la;		/* MC_SCALED_LA_* register, 0 if none */
+};
+
+static const struct tegra124_disp_client tegra124_disp_clients[] = {
+	{ 0x01, 4096, MC_SCALED_LA_DISPLAY0A },		/* display0a */
+	{ 0x02, 4096, MC_SCALED_LA_DISPLAY0AB },	/* display0ab */
+	{ 0x03, 5760, MC_SCALED_LA_DISPLAY0B },		/* display0b */
+	{ 0x04, 4096, MC_SCALED_LA_DISPLAY0BB },	/* display0bb */
+	{ 0x05, 4096, MC_SCALED_LA_DISPLAY0C },		/* display0c */
+	{ 0x06, 4096, MC_SCALED_LA_DISPLAY0CB },	/* display0cb */
+	{ 0x10, 2048, 0 },				/* displayhc */
+	{ 0x11, 2048, 0 },				/* displayhcb */
+	{ 0x5a, 4096, 0 },				/* displayt */
+	{ 0x73, 4096, 0 },				/* displayd */
+};
+
+/*
+ * DDA rate for @mbps of ISO traffic times @percent, +10 % margin, relative
+ * to 200 MB/s and to the grant decrement at 12.5 MHz (@gd_low_ppm of
+ * 511/256), in 1/256 per 4 cycles, rounded up.
+ */
+static u32 tegra124_ptsa_dda(u32 mbps, u32 percent, u32 gd_low_ppm)
+{
+	u64 v = (u64)mbps * 110 * percent * gd_low_ppm * 256;
+
+	return min_t(u64, DIV64_U64_ROUND_UP(v, 100ULL * 100 * 1000000 * 200 * 4),
+		     MC_PTSA_RATE_MASK);
+}
+
+static void tegra124_mc_set_ptsa(struct tegra_mc *mc, u32 reg, u32 rate)
+{
+	if ((mc_readl(mc, reg) & MC_PTSA_RATE_MASK) == rate &&
+	    mc_readl(mc, MC_PTSA_MIN(reg)) == MC_PTSA_ISO_MIN &&
+	    mc_readl(mc, MC_PTSA_MAX(reg)) == MC_PTSA_ISO_MAX)
+		return;
+
+	mc_writel(mc, MC_PTSA_ISO_MIN, MC_PTSA_MIN(reg));
+	mc_writel(mc, MC_PTSA_ISO_MAX, MC_PTSA_MAX(reg));
+	mc_writel(mc, rate, reg);
+}
+
+static void tegra124_mc_set_disp_la(struct tegra_mc *mc,
+				    const struct tegra_mc_client *client,
+				    const struct tegra124_disp_client *dc,
+				    u32 mbps, u32 emc_mhz)
+{
+	unsigned int reg = client->regs.la.reg, shift = client->regs.la.shift;
+	unsigned int mask = client->regs.la.mask, def = client->regs.la.def;
+	unsigned long flags;
+	u32 value, ticks = def;
+	s64 ns;
+
+	if (mbps) {
+		/* request FIFO drain time with a 10 % catch-up margin */
+		ns = div_u64((u64)dc->fifo_bytes * 1000 * 1000, mbps * 1100);
+		ns -= TEGRA124_LA_FIXED_EMC_CLKS * 1000 / emc_mhz;
+		ns = clamp_t(s64, ns, mc->tick, TEGRA124_LA_MAX_NS);
+		/* only ever shorten the deadline below the default */
+		ticks = min_t(u32, div_u64(ns, mc->tick), def);
+		ticks = max_t(u32, ticks, 1);
+	}
+
+	spin_lock_irqsave(&mc->lock, flags);
+
+	value = mc_readl(mc, reg);
+	if (((value >> shift) & mask) != ticks) {
+		value &= ~(mask << shift);
+		value |= (ticks & mask) << shift;
+		mc_writel(mc, value, reg);
+	}
+
+	/* used by the DC's buffer-level LA scaling: same deadline */
+	if (dc->scaled_la)
+		mc_writel(mc, ticks << 16 | ticks, dc->scaled_la);
+
+	spin_unlock_irqrestore(&mc->lock, flags);
+}
+
+/* ICC set() calls are serialised by the ICC core */
+static void tegra124_mc_update_display_arb(struct tegra_mc *mc)
+{
+	u32 mbps[ARRAY_SIZE(tegra124_disp_clients)] = { };
+	u32 dc_mbps = 0, dcb_mbps = 0, emc_mhz, ring1, camera;
+	const struct tegra_mc_client *client;
+	struct icc_node *node;
+	unsigned int i;
+
+	if (!mc->tick)
+		return;
+
+	list_for_each_entry(node, &mc->provider.nodes, node_list) {
+		client = node->data;
+		if (!client)
+			continue;
+
+		for (i = 0; i < ARRAY_SIZE(tegra124_disp_clients); i++) {
+			if (tegra124_disp_clients[i].id != client->id)
+				continue;
+
+			/* DC requests are ISO: undo the aggregation margin */
+			mbps[i] = DIV_ROUND_UP((u64)node->peak_bw * 100 /
+					       TEGRA124_ISO_PEAK_PERCENT, 1000);
+
+			/*
+			 * tegra-drm's per-window vote already contains the
+			 * windows that overlap it, so a head needs the
+			 * largest one, not the sum. The ganged dual-DSI panel
+			 * is one scanout of one head.
+			 */
+			if (client->swgroup == TEGRA_SWGROUP_DC)
+				dc_mbps = max(dc_mbps, mbps[i]);
+			else
+				dcb_mbps = max(dcb_mbps, mbps[i]);
+		}
+	}
+
+	/*
+	 * Camera PTSA (VE/VE2/ISP) belongs to whoever programs it; ring 1
+	 * keeps 1.5x of it on top of the display share.
+	 */
+	camera = (mc_readl(mc, MC_VE_PTSA_RATE) & MC_PTSA_RATE_MASK) +
+		 (mc_readl(mc, MC_VE2_PTSA_RATE) & MC_PTSA_RATE_MASK) +
+		 (mc_readl(mc, MC_ISP_PTSA_RATE) & MC_PTSA_RATE_MASK);
+
+	ring1 = tegra124_ptsa_dda(dc_mbps + dcb_mbps, 150, 46000) + 1 +
+		camera * 3 / 2;
+	ring1 = min_t(u32, ring1, MC_PTSA_RATE_MASK);
+
+	/* raise ring 1 before the heads, lower it after them */
+	if (ring1 > (mc_readl(mc, MC_RING1_PTSA_RATE) & MC_PTSA_RATE_MASK))
+		tegra124_mc_set_ptsa(mc, MC_RING1_PTSA_RATE, ring1);
+
+	tegra124_mc_set_ptsa(mc, MC_DIS_PTSA_RATE,
+			     tegra124_ptsa_dda(dc_mbps, 100, 46700));
+	tegra124_mc_set_ptsa(mc, MC_DISB_PTSA_RATE,
+			     tegra124_ptsa_dda(dcb_mbps, 100, 46700));
+
+	tegra124_mc_set_ptsa(mc, MC_RING1_PTSA_RATE, ring1);
+
+	/*
+	 * The deadlines must hold at the lowest EMC rate the display votes
+	 * for (its ISO peak over the 16 bytes per EMC clock of LPDDR3 x64);
+	 * a faster EMC only shortens the fixed part.
+	 */
+	emc_mhz = max_t(u32, DIV_ROUND_UP((dc_mbps + dcb_mbps) *
+					  TEGRA124_ISO_PEAK_PERCENT / 100, 16),
+			12);
+
+	list_for_each_entry(node, &mc->provider.nodes, node_list) {
+		client = node->data;
+		if (!client)
+			continue;
+
+		for (i = 0; i < ARRAY_SIZE(tegra124_disp_clients); i++)
+			if (tegra124_disp_clients[i].id == client->id)
+				tegra124_mc_set_disp_la(mc, client,
+							&tegra124_disp_clients[i],
+							mbps[i], emc_mhz);
+	}
+}
+
 static int tegra124_mc_icc_set(struct icc_node *src, struct icc_node *dst)
 {
-	/* TODO: program PTSA */
+	tegra124_mc_update_display_arb(icc_provider_to_tegra_mc(dst->provider));
+
 	return 0;
 }
 
 static int tegra124_mc_icc_aggreate(struct icc_node *node, u32 tag, u32 avg_bw,
 				    u32 peak_bw, u32 *agg_avg, u32 *agg_peak)
 {
-	/*
-	 * ISO clients need to reserve extra bandwidth up-front because
-	 * there could be high bandwidth pressure during initial filling
-	 * of the client's FIFO buffers.  Secondly, we need to take into
-	 * account impurities of the memory subsystem.
-	 */
+	/* see TEGRA124_ISO_PEAK_PERCENT */
 	if (tag & TEGRA_MC_ICC_TAG_ISO)
-		peak_bw = tegra_mc_scale_percents(peak_bw, 400);
+		peak_bw = tegra_mc_scale_percents(peak_bw,
+						  TEGRA124_ISO_PEAK_PERCENT);
 
 	*agg_avg += avg_bw;
 	*agg_peak = max(*agg_peak, peak_bw);
@@ -1342,6 +1558,7 @@ const struct tegra_mc_soc tegra124_mc_soc = {
 	.smmu = &tegra124_smmu_soc,
 	.emem_regs = tegra124_mc_emem_regs,
 	.num_emem_regs = ARRAY_SIZE(tegra124_mc_emem_regs),
+	.scale_ptsa_grant_dec = true,
 	.intmasks = tegra124_mc_intmasks,
 	.num_intmasks = ARRAY_SIZE(tegra124_mc_intmasks),
 	.reset_ops = &tegra_mc_reset_ops_common,

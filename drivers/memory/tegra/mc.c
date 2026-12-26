@@ -375,6 +375,7 @@ int tegra_mc_write_emem_configuration(struct tegra_mc *mc, unsigned long rate)
 {
 	unsigned int i;
 	struct tegra_mc_timing *timing = NULL;
+	u32 misc0 = 0;
 
 	for (i = 0; i < mc->num_timings; i++) {
 		if (mc->timings[i].rate == rate) {
@@ -389,8 +390,30 @@ int tegra_mc_write_emem_configuration(struct tegra_mc *mc, unsigned long rate)
 		return -EINVAL;
 	}
 
-	for (i = 0; i < mc->soc->num_emem_regs; ++i)
+	for (i = 0; i < mc->soc->num_emem_regs; ++i) {
 		mc_writel(mc, timing->emem_data[i], mc->soc->emem_regs[i]);
+
+		if (mc->soc->emem_regs[i] == MC_EMEM_ARB_MISC0)
+			misc0 = timing->emem_data[i];
+	}
+
+	/*
+	 * Tegra124: every PTSA grant costs GRANT_DECREMENT credits, scaled
+	 * with the MC clock (511 at the 533 MHz maximum) so that a PTSA rate
+	 * means the same bandwidth at every EMC rate. The MC clock is the EMC
+	 * clock or half of it (EMEM_ARB_MISC0 bit 27). Written with the other
+	 * arbiter settings ahead of the clock change. Same formula as NVIDIA's
+	 * Tegra12x code; stock MIUI: 0xfd at 528 MHz.
+	 */
+	if (mc->soc->scale_ptsa_grant_dec) {
+		unsigned long mc_mhz = rate / 1000000;
+
+		if (!(misc0 & MC_EMEM_ARB_MISC0_EMC_SAME_FREQ))
+			mc_mhz /= 2;
+
+		mc_writel(mc, clamp_t(unsigned long, mc_mhz * 511 / 533, 1, 511),
+			  MC_PTSA_GRANT_DECREMENT);
+	}
 
 	return 0;
 }
@@ -1005,6 +1028,10 @@ static const u16 tegra_mc_lp0_arb_regs[] = {
 	0x90, 0x94, 0x98, 0x9c, 0xa0, 0xa4, 0xa8, 0xac,
 	0xb0, 0xb4, 0xb8, 0xbc, 0xc0, 0xc4, 0xc8, 0xd0,
 	0xd4, 0xd8, 0xdc, 0xe0, 0xe4, 0xe8,
+	/* Tegra124 display PTSA (DIS, DISB, RING1), scaled display LA */
+	0x41c, 0x420, 0x424, 0x428, 0x42c, 0x430,
+	0x47c, 0x480, 0x484, 0x960,
+	0x690, 0x694, 0x698, 0x69c, 0x6a0, 0x6a4,
 };
 
 static int tegra_mc_probe(struct platform_device *pdev)
