@@ -3473,6 +3473,33 @@
 	};
 };
 
+/*
+ * LPDDR3 needs 2x/4x refresh above 85 C (JEDEC MR4). The DRAM reports what it needs in MR4; from
+ * 60 C on the SoC memory sensor the EMC reads MR4 twice a second and shortens the refresh interval as
+ * asked (tegra124-emc hot_refresh). The SoC sensor is not the DRAM: a CPU+GPU load made the DRAM ask
+ * for 2x with this sensor at 76 C (reference measurement), hence the margin.
+ */
+&emc {
+	#cooling-cells = <2>;
+};
+
+&{/thermal-zones/mem-thermal} {
+	trips {
+		mem_warm_trip: mem-warm {
+			temperature = <60000>;
+			hysteresis = <5000>;
+			type = "active";
+		};
+	};
+
+	cooling-maps {
+		map-dram-refresh {
+			trip = <&mem_warm_trip>;
+			cooling-device = <&emc 1 1>;
+		};
+	};
+};
+
 &gpio {
 	/*
 	 * Audio lines the stock kernel drives at boot (Xiaomi gpio tables, P2B schematic): the TFA9890 amplifiers'
