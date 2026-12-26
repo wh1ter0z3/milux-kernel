@@ -48,7 +48,7 @@ static const unsigned int sharp_supply_off_ms[] = { 0, 10, 10, 10 };
  * them some time to bleed off before the next power-up so that every
  * screen-on starts from a powered-down panel, as the sequence assumes.
  */
-#define SHARP_MIN_OFF_MS	200
+#define SHARP_MIN_OFF_MS	100
 
 struct sharp_panel {
 	struct drm_panel panel;
