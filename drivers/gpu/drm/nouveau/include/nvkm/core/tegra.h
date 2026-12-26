@@ -69,6 +69,8 @@ int nvkm_device_tegra_power_off(struct nvkm_device *);
 void nvkm_device_tegra_ring_reinit(struct nvkm_device *);
 bool nvkm_device_tegra_take_gr_cold(struct nvkm_device *);
 int nvkm_device_tegra_boot_voltage(struct nvkm_device *);
+int nvkm_device_tegra_cold_cycle(struct nvkm_device *);
+void nvkm_device_tegra_give_up(struct nvkm_device *);
 int nvkm_device_tegra_new(const struct nvkm_device_tegra_func *,
 			  struct platform_device *,
 			  const char *cfg, const char *dbg,

@@ -8,6 +8,9 @@ struct nvif_device;
 
 struct nouveau_channel {
 	struct nvif_chan chan;
+	/* the push hooks behind the killed/dead-GPU guard (nouveau_channel_guard_*) */
+	int (*hw_wait)(struct nvif_push *, u32 size);
+	void (*hw_kick)(struct nvif_push *);
 
 	struct nouveau_cli *cli;
 	struct nouveau_vmm *vmm;

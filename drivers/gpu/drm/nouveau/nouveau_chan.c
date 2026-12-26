@@ -145,6 +145,39 @@ nouveau_channel_wait(struct nvif_push *push, u32 size)
 	return ret;
 }
 
+/*
+ * A killed channel, or any channel once the GPU was given up (Tegra fail path), pushes nothing:
+ * the kick writes GP_PUT and the wait polls GP_GET through the GPU's BAR1 USERD, which must not
+ * be accessed then. A wait fails with -ENODEV, a kick drops the commands.
+ */
+static bool
+nouveau_channel_gone(struct nouveau_channel *chan)
+{
+	return unlikely(atomic_read(&chan->killed)) || nouveau_platform_gpu_dead();
+}
+
+static int
+nouveau_channel_guard_wait(struct nvif_push *push, u32 size)
+{
+	struct nouveau_channel *chan = container_of(push, typeof(*chan), chan.push);
+
+	if (nouveau_channel_gone(chan))
+		return -ENODEV;
+	return chan->hw_wait(push, size);
+}
+
+static void
+nouveau_channel_guard_kick(struct nvif_push *push)
+{
+	struct nouveau_channel *chan = container_of(push, typeof(*chan), chan.push);
+
+	if (nouveau_channel_gone(chan)) {
+		push->cur = push->bgn;
+		return;
+	}
+	chan->hw_kick(push);
+}
+
 static int
 nouveau_channel_prep(struct nouveau_cli *cli,
 		     u32 size, struct nouveau_channel **pchan)
@@ -471,6 +504,11 @@ nouveau_channel_init(struct nouveau_channel *chan, u32 vram, u32 gart)
 		if (ret)
 			return ret;
 	}
+
+	chan->hw_wait = chan->chan.push.wait;
+	chan->hw_kick = chan->chan.push.kick;
+	chan->chan.push.wait = nouveau_channel_guard_wait;
+	chan->chan.push.kick = nouveau_channel_guard_kick;
 
 	chan->dma.put = 0;
 	chan->dma.cur = chan->dma.put;

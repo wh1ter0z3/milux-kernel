@@ -30,6 +30,7 @@ static int nvkm_device_tegra_ring_up(struct nvkm_device_tegra *tdev);
 
 #if IS_ENABLED(CONFIG_ARM_DMA_USE_IOMMU)
 #include <asm/dma-iommu.h>
+#include <linux/interrupt.h>
 #endif
 
 static int
@@ -565,6 +566,108 @@ nvkm_device_tegra_boot_voltage(struct nvkm_device *device)
 	return regulator_set_voltage(tdev->vdd, tdev->vdd_boot_uv, 1200000);
 }
 
+/*
+ * Last recovery attempt before giving up: a full rail cycle as at a cold boot. With the GPU
+ * gated (reset, clamped, clocks off), vdd_gpu is released (soctherm holds the GPU sensor) and
+ * stays off long enough for the partition to lose all state; the next power_up brings it back at
+ * the boot voltage with the priv ring enumerated from reset and the first GR init doing the cold
+ * GPC check, exactly the path a rail-gating wake takes. Return: 0 if the rail went off (or was
+ * already off), 1 if another vote keeps it on (then it is a CAR reset cycle only), else an error.
+ */
+int
+nvkm_device_tegra_cold_cycle(struct nvkm_device *device)
+{
+	struct nvkm_device_tegra *tdev;
+	int ret;
+
+	if (!device->func->tegra)
+		return -ENODEV;
+	tdev = device->func->tegra(device);
+	if (tdev->clks_on)
+		nvkm_device_tegra_railgate(device, true);
+
+	ret = nvkm_device_tegra_rail_off(device);
+	if (ret < 0)
+		return ret;
+	/* TRM 5.5.1.1: rail off after clamp/reset/clocks; let it discharge fully */
+	msleep(20);
+	tdev->ring_cold = true;
+	tdev->gr_cold = true;
+	return ret;
+}
+
+/*
+ * The GPU could not be brought back: stop every access to it for the rest of the boot.
+ *
+ * nvkm_device.gone first (all nvkm register accessors and polls become no-ops), its interrupt
+ * masked at the GIC, then the partition is left powered, clocked and out of reset with the
+ * clamps removed. That last part is deliberate: on Tegra a CPU access to the GPU aperture
+ * (BAR0 registers, BAR1 USERD) while the GPU is in reset or unclocked never completes and
+ * hangs the bus until the watchdog resets the SoC (r213/r214: a client's teardown after the
+ * give-up, ~25 s, hard hang). A powered GPU answers every access, at worst with a priv ring
+ * error value, so an access that slips past the software guards cannot hang the SoC.
+ * vdd_gpu stays on (it is needed for that) until the reboot. Called again after LP0 (which
+ * resets the GPU's CAR clock and reset behind our back) to put it back into that state.
+ */
+void
+nvkm_device_tegra_give_up(struct nvkm_device *device)
+{
+	struct nvkm_device_tegra *tdev;
+	bool first = !device->gone;
+
+	WRITE_ONCE(device->gone, true);
+	if (!device->func->tegra)
+		return;
+	tdev = device->func->tegra(device);
+
+	if (first && device->intr.alloc && device->intr.irq >= 0)
+		disable_irq(device->intr.irq);
+
+	if (tdev->vdd && !tdev->vdd_on) {
+		if (tdev->vdd_boot_uv)
+			regulator_set_voltage(tdev->vdd, tdev->vdd_boot_uv, 1200000);
+		if (!regulator_enable(tdev->vdd)) {
+			tdev->vdd_on = true;
+			usleep_range(2000, 3000);
+		}
+	}
+	if (tdev->rail_off) {
+		tdev->rail_off = false;
+		tegra_soctherm_gpu_hold(false);
+	}
+	if (!tdev->clks_on && tdev->vdd_on) {
+		if (clk_prepare_enable(tdev->clk))
+			return;
+		if (clk_prepare_enable(tdev->clk_ref)) {
+			clk_disable_unprepare(tdev->clk);
+			return;
+		}
+		if (clk_prepare_enable(tdev->clk_pwr)) {
+			clk_disable_unprepare(tdev->clk_ref);
+			clk_disable_unprepare(tdev->clk);
+			return;
+		}
+		udelay(10);
+		if (!tdev->pdev->dev.pm_domain) {
+			reset_control_assert(tdev->rst);
+			udelay(10);
+			tegra_pmc_powergate_remove_clamping(tdev->pmc, TEGRA_POWERGATE_3D);
+			udelay(10);
+			reset_control_deassert(tdev->rst);
+			udelay(10);
+		}
+		tdev->clks_on = true;
+	}
+	if (tdev->mc_blocked) {
+		reset_control_deassert(tdev->mc_rst);
+		tdev->mc_blocked = false;
+	}
+	if (first)
+		dev_err(&tdev->pdev->dev,
+		"GPU given up: no further register access, left powered (%s) until reboot\n",
+		tdev->clks_on ? "clocked, out of reset" : "clocks could not be enabled");
+}
+
 int
 nvkm_device_tegra_railgate(struct nvkm_device *device, bool gate)
 {
@@ -735,6 +838,18 @@ int
 nvkm_device_tegra_railgate(struct nvkm_device *device, bool gate)
 {
 	return -ENOSYS;
+}
+
+int
+nvkm_device_tegra_cold_cycle(struct nvkm_device *device)
+{
+	return -ENOSYS;
+}
+
+void
+nvkm_device_tegra_give_up(struct nvkm_device *device)
+{
+	WRITE_ONCE(device->gone, true);
 }
 
 int

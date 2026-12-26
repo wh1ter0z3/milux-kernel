@@ -95,6 +95,13 @@ nouveau_gem_object_del(struct drm_gem_object *gem)
 	struct device *dev = drm->dev->dev;
 	int ret;
 
+	/*
+	 * GPU given up (Tegra fail path): freeing the buffer unmaps it from the GPU (MMU flush) and
+	 * may wait on it; leave it allocated until the reboot instead.
+	 */
+	if (nouveau_platform_gpu_dead())
+		return;
+
 	ret = pm_runtime_get_sync(dev);
 	if (WARN_ON(ret < 0 && ret != -EACCES)) {
 		pm_runtime_put_autosuspend(dev);
@@ -208,6 +215,10 @@ nouveau_gem_object_close(struct drm_gem_object *gem, struct drm_file *file_priv)
 		return;
 
 	if (nouveau_cli_uvmm(cli))
+		return;
+
+	/* GPU given up: no unmap (MMU flush, fence wait), the mapping stays until the reboot */
+	if (nouveau_platform_gpu_dead())
 		return;
 
 	ret = ttm_bo_reserve(&nvbo->bo, false, false, NULL);

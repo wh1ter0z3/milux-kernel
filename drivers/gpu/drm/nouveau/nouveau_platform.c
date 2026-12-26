@@ -86,6 +86,14 @@ static int __maybe_unused nouveau_platform_suspend(struct device *dev)
 	struct nouveau_drm *drm = dev_get_drvdata(dev);
 	int ret;
 
+	/*
+	 * GPU given up: gate it through the clock framework for LP0, which resets its CAR clock
+	 * and reset; resume parks it powered again (nvkm_device_tegra_give_up()).
+	 */
+	if (drm && nouveau_platform_gpu_dead()) {
+		nvkm_device_tegra_railgate(drm->nvkm, true);
+		return 0;
+	}
 	if (nouveau_platform_rail_gated(dev))
 		return 0;
 	ret = gk20a_devfreq_suspend(dev);
@@ -136,6 +144,13 @@ static int nouveau_platform_prepare(struct device *dev)
 static int __maybe_unused nouveau_platform_resume(struct device *dev)
 {
 	struct nouveau_drm *drm = dev_get_drvdata(dev);
+
+	if (drm && nouveau_platform_gpu_dead()) {
+		nouveau_platform_lp0_saved = false;
+		nouveau_platform_lp0_gated = false;
+		nvkm_device_tegra_give_up(drm->nvkm);
+		return 0;
+	}
 
 	if (nouveau_platform_lp0_saved) {
 		int ret;

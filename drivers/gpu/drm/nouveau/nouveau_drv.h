@@ -219,6 +219,9 @@ struct nouveau_drm {
 
 	struct list_head clients;
 
+	/* Tegra: GPU given up after a failed power-up; kills client channels, unplugs the DRM device */
+	struct work_struct tegra_dead_work;
+
 	/**
 	 * @clients_lock: Protects access to the @clients list of &struct nouveau_cli.
 	 */
@@ -342,6 +345,7 @@ int nouveau_platform_railgate_suspend(struct nouveau_drm *);
 int nouveau_platform_lp0_suspend(struct nouveau_drm *);
 int nouveau_platform_lp0_resume(struct nouveau_drm *);
 int nouveau_platform_railgate_resume(struct nouveau_drm *);
+bool nouveau_platform_gpu_dead(void);
 struct drm_device *
 nouveau_platform_device_create(const struct nvkm_device_tegra_func *,
 			       struct platform_device *, struct nvkm_device **);
