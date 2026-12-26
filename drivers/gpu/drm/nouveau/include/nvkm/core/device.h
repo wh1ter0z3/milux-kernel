@@ -28,6 +28,12 @@ struct nvkm_device {
 	int refcount;
 
 	void __iomem *pri;
+	/*
+	 * Set when the GPU must not be accessed any more (Tegra: it could not be brought back
+	 * after a power-up and was given up): register reads return 0, writes are dropped and
+	 * register polls end at once with -ENODEV, so no teardown path can reach the hardware.
+	 */
+	bool gone;
 
 	u32 debug;
 
@@ -122,12 +128,39 @@ struct nvkm_device_chip {
 struct nvkm_device *nvkm_device_find(u64 name);
 
 /* privileged register interface accessor macros */
-#define nvkm_rd08(d,a) ioread8((d)->pri + (a))
-#define nvkm_rd16(d,a) ioread16_native((d)->pri + (a))
-#define nvkm_rd32(d,a) ioread32_native((d)->pri + (a))
-#define nvkm_wr08(d,a,v) iowrite8((v), (d)->pri + (a))
-#define nvkm_wr16(d,a,v) iowrite16_native((v), (d)->pri + (a))
-#define nvkm_wr32(d,a,v) iowrite32_native((v), (d)->pri + (a))
+static inline bool
+nvkm_device_gone(const struct nvkm_device *device)
+{
+	return unlikely(READ_ONCE(device->gone));
+}
+
+#define nvkm_rd08(d,a) ({                                                      \
+	const struct nvkm_device *_gdev = (d);                                 \
+	nvkm_device_gone(_gdev) ? 0 : ioread8(_gdev->pri + (a));               \
+})
+#define nvkm_rd16(d,a) ({                                                      \
+	const struct nvkm_device *_gdev = (d);                                 \
+	nvkm_device_gone(_gdev) ? 0 : ioread16_native(_gdev->pri + (a));       \
+})
+#define nvkm_rd32(d,a) ({                                                      \
+	const struct nvkm_device *_gdev = (d);                                 \
+	nvkm_device_gone(_gdev) ? 0 : ioread32_native(_gdev->pri + (a));       \
+})
+#define nvkm_wr08(d,a,v) ({                                                    \
+	const struct nvkm_device *_gdev = (d);                                 \
+	if (!nvkm_device_gone(_gdev))                                          \
+		iowrite8((v), _gdev->pri + (a));                               \
+})
+#define nvkm_wr16(d,a,v) ({                                                    \
+	const struct nvkm_device *_gdev = (d);                                 \
+	if (!nvkm_device_gone(_gdev))                                          \
+		iowrite16_native((v), _gdev->pri + (a));                       \
+})
+#define nvkm_wr32(d,a,v) ({                                                    \
+	const struct nvkm_device *_gdev = (d);                                 \
+	if (!nvkm_device_gone(_gdev))                                          \
+		iowrite32_native((v), _gdev->pri + (a));                       \
+})
 #define nvkm_mask(d,a,m,v) ({                                                  \
 	struct nvkm_device *_device = (d);                                     \
 	u32 _addr = (a), _temp = nvkm_rd32(_device, _addr);                    \

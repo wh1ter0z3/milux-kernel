@@ -27,7 +27,12 @@ s64
 nvkm_timer_wait_test(struct nvkm_timer_wait *wait)
 {
 	struct nvkm_subdev *subdev = &wait->tmr->subdev;
-	u64 time = nvkm_timer_read(wait->tmr);
+	u64 time;
+
+	/* a GPU given up (nvkm_device.gone) reads 0: end every poll at once */
+	if (nvkm_device_gone(subdev->device))
+		return -ENODEV;
+	time = nvkm_timer_read(wait->tmr);
 
 	if (wait->reads == 0) {
 		wait->time0 = time;

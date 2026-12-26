@@ -59,7 +59,7 @@ s64 nvkm_timer_wait_test(struct nvkm_timer_wait *);
 		cond                                                           \
 	} while ((_taken = nvkm_timer_wait_test(&_wait)) >= 0);                \
                                                                                \
-	if (_warn && _taken < 0)                                               \
+	if (_warn && _taken < 0 && _taken != -ENODEV)                          \
 		dev_WARN(_wait.tmr->subdev.device->dev, "timeout\n");          \
 	_taken;                                                                \
 })
