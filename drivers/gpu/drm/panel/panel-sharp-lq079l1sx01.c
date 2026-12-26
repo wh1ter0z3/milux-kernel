@@ -6,6 +6,7 @@
 
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_graph.h>
@@ -21,10 +22,33 @@
 #include <drm/drm_panel.h>
 #include <drm/drm_probe_helper.h>
 
+/*
+ * Power-up order of the Sharp LCY-W13Z51 specification (LQ079L1SX01),
+ * table 15: logic supply (IOVCC; avdd and vddio on this board), 10 ms,
+ * VSP, 10 ms, VSN, 20 ms, then reset. Power-down (table 17) runs the
+ * same list backwards with 10 ms between the bias rails and the logic
+ * supply. The order matters: the driver ICs must run their logic,
+ * including the polarity alternation, before the LCD bias appears, or
+ * the liquid crystal sees a DC charge (specification, "Other Notice"
+ * 4). regulator_bulk_enable() switches the rails on in parallel, in no
+ * particular order.
+ */
 static const struct regulator_bulk_data sharp_supplies[] = {
 	{ .supply = "avdd" }, { .supply = "vddio" },
 	{ .supply = "vsp" }, { .supply = "vsn" },
 };
+
+/* wait after switching supply i on */
+static const unsigned int sharp_supply_on_ms[] = { 0, 10, 10, 20 };
+/* wait before switching supply i off */
+static const unsigned int sharp_supply_off_ms[] = { 0, 10, 10, 10 };
+
+/*
+ * The bias rails are plain GPIO switches without active discharge. Give
+ * them some time to bleed off before the next power-up so that every
+ * screen-on starts from a powered-down panel, as the sequence assumes.
+ */
+#define SHARP_MIN_OFF_MS	200
 
 struct sharp_panel {
 	struct drm_panel panel;
@@ -34,6 +58,8 @@ struct sharp_panel {
 	struct regulator_bulk_data *supplies;
 
 	const struct drm_display_mode *mode;
+
+	ktime_t off_time;
 };
 
 static inline struct sharp_panel *to_sharp_panel(struct drm_panel *panel)
@@ -41,12 +67,65 @@ static inline struct sharp_panel *to_sharp_panel(struct drm_panel *panel)
 	return container_of(panel, struct sharp_panel, panel);
 }
 
-static void sharp_panel_reset(struct sharp_panel *sharp)
+/* Switch off the first @count supplies, last one first; reset stays asserted. */
+static int sharp_panel_power_off(struct sharp_panel *sharp, unsigned int count)
 {
+	int err, ret = 0;
+
 	gpiod_set_value_cansleep(sharp->reset_gpio, 1);
-	usleep_range(2000, 3000);
-	gpiod_set_value_cansleep(sharp->reset_gpio, 0);
-	usleep_range(2000, 3000);
+
+	while (count--) {
+		if (sharp_supply_off_ms[count])
+			msleep(sharp_supply_off_ms[count]);
+
+		err = regulator_disable(sharp->supplies[count].consumer);
+		if (err && !ret)
+			ret = err;
+	}
+
+	sharp->off_time = ktime_get();
+
+	return ret;
+}
+
+static int sharp_panel_power_on(struct sharp_panel *sharp)
+{
+	s64 off_ms;
+	unsigned int i;
+	int ret;
+
+	if (sharp->off_time) {
+		off_ms = ktime_ms_delta(ktime_get(), sharp->off_time);
+		if (off_ms >= 0 && off_ms < SHARP_MIN_OFF_MS)
+			msleep(SHARP_MIN_OFF_MS - off_ms);
+	}
+
+	/* reset low while the supplies come up (tRW1 >= 15 ms, table 14) */
+	gpiod_set_value_cansleep(sharp->reset_gpio, 1);
+
+	for (i = 0; i < ARRAY_SIZE(sharp_supplies); i++) {
+		ret = regulator_enable(sharp->supplies[i].consumer);
+		if (ret) {
+			sharp_panel_power_off(sharp, i);
+			return ret;
+		}
+
+		if (sharp_supply_on_ms[i])
+			msleep(sharp_supply_on_ms[i]);
+	}
+
+	/* table 15: release, 10 ms, reset, 10 ms, release, 30 ms */
+	if (sharp->reset_gpio) {
+		gpiod_set_value_cansleep(sharp->reset_gpio, 0);
+		usleep_range(10000, 11000);
+		gpiod_set_value_cansleep(sharp->reset_gpio, 1);
+		usleep_range(10000, 11000);
+		gpiod_set_value_cansleep(sharp->reset_gpio, 0);
+	}
+
+	msleep(30);
+
+	return 0;
 }
 
 static int sharp_panel_prepare(struct drm_panel *panel)
@@ -58,18 +137,11 @@ static int sharp_panel_prepare(struct drm_panel *panel)
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = NULL };
 	int ret;
 
-	ret = regulator_bulk_enable(ARRAY_SIZE(sharp_supplies), sharp->supplies);
+	ret = sharp_panel_power_on(sharp);
 	if (ret) {
 		dev_err(dev, "error enabling regulators (%d)\n", ret);
 		return ret;
 	}
-
-	msleep(24);
-
-	if (sharp->reset_gpio)
-		sharp_panel_reset(sharp);
-
-	msleep(32);
 
 	mipi_dsi_dual_dcs_write_seq_multi(&dsi_ctx, dsi0, dsi1, MIPI_DCS_EXIT_SLEEP_MODE);
 	mipi_dsi_msleep(&dsi_ctx, 120);
@@ -82,6 +154,11 @@ static int sharp_panel_prepare(struct drm_panel *panel)
 					  MIPI_DCS_WRITE_CONTROL_DISPLAY, 0x2c);
 
 	mipi_dsi_dual_dcs_write_seq_multi(&dsi_ctx, dsi0, dsi1, MIPI_DCS_SET_DISPLAY_ON);
+	if (dsi_ctx.accum_err)
+		dev_warn(dev, "panel initialization failed: %d\n", dsi_ctx.accum_err);
+
+	/* table 15: at least 120 ms after DISPLAY_ON before the first image */
+	msleep(120);
 
 	return 0;
 }
@@ -93,15 +170,19 @@ static int sharp_panel_unprepare(struct drm_panel *panel)
 	struct mipi_dsi_device *dsi1 = sharp->dsi[1];
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = NULL };
 
+	/* table 17: backlight control off, display off, sleep in */
+	mipi_dsi_dual_dcs_write_seq_multi(&dsi_ctx, dsi0, dsi1,
+					  MIPI_DCS_WRITE_CONTROL_DISPLAY, 0x00);
 	mipi_dsi_dual_dcs_write_seq_multi(&dsi_ctx, dsi0, dsi1, MIPI_DCS_SET_DISPLAY_OFF);
 	mipi_dsi_msleep(&dsi_ctx, 100);
 	mipi_dsi_dual_dcs_write_seq_multi(&dsi_ctx, dsi0, dsi1, MIPI_DCS_ENTER_SLEEP_MODE);
 	mipi_dsi_msleep(&dsi_ctx, 150);
 
-	if (sharp->reset_gpio)
-		gpiod_set_value_cansleep(sharp->reset_gpio, 1);
-
-	return regulator_bulk_disable(ARRAY_SIZE(sharp_supplies), sharp->supplies);
+	/*
+	 * Remove the supplies even if a command failed: the next prepare
+	 * starts the panel from scratch anyway.
+	 */
+	return sharp_panel_power_off(sharp, ARRAY_SIZE(sharp_supplies));
 }
 
 static const struct drm_display_mode default_mode = {
