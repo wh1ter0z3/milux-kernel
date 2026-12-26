@@ -30,6 +30,7 @@
 #include <linux/platform_device.h>
 #include <linux/regulator/consumer.h>
 #include <linux/reset.h>
+#include <linux/suspend.h>
 #include <linux/thermal.h>
 #include <soc/tegra/pmc.h>
 #include <soc/tegra/soctherm.h>
@@ -347,6 +348,17 @@ struct tegra_soctherm {
 
 	int thermal_irq;
 	int edp_irq;
+	bool thermal_irq_on;		/* requested, so suspend may disable/enable it */
+	bool edp_irq_on;
+
+	/*
+	 * System suspend: the block is in reset with its clocks off between soctherm_suspend()
+	 * and the end of soctherm_resume(); no register access then. Set under gpu_lock and
+	 * thermctl_lock. kept_running: suspend-to-idle, where the block keeps its sensors,
+	 * thermtrip and throttling running because the CPUs still execute code.
+	 */
+	bool suspended;
+	bool kept_running;
 
 	u32 *calib;
 	struct thermal_zone_device **thermctl_tzs;
@@ -378,6 +390,7 @@ struct tegra_soctherm {
 	bool gpu_masked;		/* GPU thermtrip and throttle levels disabled */
 	u32 gpu_saved_en;		/* BIT(0) thermtrip, BIT(1)/BIT(2) throttle level 1/2 */
 	int gpu_held_temp;
+	int gpu_last_temp;		/* last live GPU reading, for a hold during suspend */
 	struct delayed_work gpu_unhold_work;
 	struct mutex gpu_lock;
 };
@@ -431,13 +444,18 @@ static void enable_tsensor(struct tegra_soctherm *tegra, unsigned int i)
 	val = sensor->config->tall << SENSOR_CONFIG0_TALL_SHIFT;
 	writel(val, base + SENSOR_CONFIG0);
 
+	/*
+	 * Calibration (CONFIG2) before TEMP_ENABLE: a conversion that starts with the reset
+	 * calibration gives a meaningless temperature, and the reset THERMTRIP_CTL (ANY_EN,
+	 * 105 C, TRM 37.4.25) is live until the trips are programmed.
+	 */
+	writel(tegra->calib[i], base + SENSOR_CONFIG2);
+
 	val  = (sensor->config->tsample - 1) << SENSOR_CONFIG1_TSAMPLE_SHIFT;
 	val |= sensor->config->tiddq_en << SENSOR_CONFIG1_TIDDQ_EN_SHIFT;
 	val |= sensor->config->ten_count << SENSOR_CONFIG1_TEN_COUNT_SHIFT;
 	val |= SENSOR_CONFIG1_TEMP_ENABLE;
 	writel(val, base + SENSOR_CONFIG1);
-
-	writel(tegra->calib[i], base + SENSOR_CONFIG2);
 }
 
 /*
@@ -464,17 +482,28 @@ static int translate_temp(u16 val)
 static int tegra_thermctl_get_temp(struct thermal_zone_device *tz, int *out_temp)
 {
 	struct tegra_thermctl_zone *zone = thermal_zone_device_priv(tz);
+	struct tegra_soctherm *ts = zone->ts;
+	bool gpu = ts->gpu_sg && zone->sg == ts->gpu_sg;
 	u32 val;
 
-	if (zone->sg == zone->ts->gpu_sg && READ_ONCE(zone->ts->gpu_held)) {
+	if (gpu && READ_ONCE(ts->gpu_held)) {
 		/* GPU rail off: the last reading taken with the rail on */
-		*out_temp = READ_ONCE(zone->ts->gpu_held_temp);
+		*out_temp = READ_ONCE(ts->gpu_held_temp);
 		return 0;
 	}
 
+	mutex_lock(&ts->thermctl_lock);
+	if (ts->suspended) {
+		mutex_unlock(&ts->thermctl_lock);
+		return -EAGAIN;
+	}
 	val = readl(zone->reg);
+	mutex_unlock(&ts->thermctl_lock);
+
 	val = REG_GET_MASK(val, zone->sg->sensor_temp_mask);
 	*out_temp = translate_temp(val);
+	if (gpu)
+		WRITE_ONCE(ts->gpu_last_temp, *out_temp);
 
 	return 0;
 }
@@ -898,7 +927,8 @@ static void soctherm_gpu_unhold_work(struct work_struct *work)
 						 struct tegra_soctherm, gpu_unhold_work);
 
 	mutex_lock(&ts->gpu_lock);
-	if (ts->gpu_held && !ts->gpu_stopped) {
+	/* while suspended, soctherm_resume() finishes the release */
+	if (ts->gpu_held && !ts->gpu_stopped && !ts->suspended) {
 		soctherm_gpu_hw_unmask(ts);	/* clears gpu_held */
 		WRITE_ONCE(ts->gpu_held, false);
 	}
@@ -924,13 +954,20 @@ int tegra_soctherm_gpu_hold(bool hold)
 	if (hold) {
 		cancel_delayed_work(&ts->gpu_unhold_work);
 		if (!ts->gpu_held) {
-			u32 val = readl(ts->regs + ts->gpu_sg->sensor_temp_offset);
+			int temp = READ_ONCE(ts->gpu_last_temp);
 
-			WRITE_ONCE(ts->gpu_held_temp,
-				   translate_temp(REG_GET_MASK(val, ts->gpu_sg->sensor_temp_mask)));
+			if (!ts->suspended) {
+				u32 val = readl(ts->regs + ts->gpu_sg->sensor_temp_offset);
+
+				temp = translate_temp(REG_GET_MASK(val, ts->gpu_sg->sensor_temp_mask));
+			}
+			WRITE_ONCE(ts->gpu_held_temp, temp);
 			WRITE_ONCE(ts->gpu_held, true);
 		}
-		soctherm_gpu_hw_hold(ts);
+		if (ts->suspended)
+			ts->gpu_stopped = true;	/* soctherm_resume() stops it and masks the trips */
+		else
+			soctherm_gpu_hw_hold(ts);
 		if (ts->vdd_gpu_on) {
 			ret = regulator_disable(ts->vdd_gpu);
 			if (!ret)
@@ -946,7 +983,9 @@ int tegra_soctherm_gpu_hold(bool hold)
 		if (ts->gpu_stopped) {
 			void __iomem *cfg0 = ts->regs + ts->gpu_tsensor->base + SENSOR_CONFIG0;
 
-			writel(readl(cfg0) & ~SENSOR_CONFIG0_STOP, cfg0);
+			/* while suspended the reset of soctherm_resume() restarts the sensor */
+			if (!ts->suspended)
+				writel(readl(cfg0) & ~SENSOR_CONFIG0_STOP, cfg0);
 			ts->gpu_stopped = false;
 		}
 		if (ts->gpu_held)
@@ -2306,6 +2345,7 @@ static int soctherm_interrupts_init(struct platform_device *pdev,
 					tegra);
 	if (ret < 0)
 		return ret;
+	tegra->thermal_irq_on = true;
 
 	ret = devm_request_threaded_irq(&pdev->dev,
 					tegra->edp_irq,
@@ -2316,6 +2356,7 @@ static int soctherm_interrupts_init(struct platform_device *pdev,
 					tegra);
 	if (ret < 0)
 		return ret;
+	tegra->edp_irq_on = true;
 
 	return 0;
 }
@@ -2580,7 +2621,26 @@ static int __maybe_unused soctherm_suspend(struct device *dev)
 	struct platform_device *pdev = to_platform_device(dev);
 	struct tegra_soctherm *ts = platform_get_drvdata(pdev);
 
-	if (lp0_throttle_off && tegra_pmc_lp0_armed()) {
+	/*
+	 * Suspend-to-idle: the CPUs keep running (and heating) while the thermal core is
+	 * stopped. Keep sensors, THERMTRIP and HW throttling as they are.
+	 */
+	ts->kept_running = pm_suspend_target_state == PM_SUSPEND_TO_IDLE;
+	if (ts->kept_running)
+		return 0;
+
+	/* no handler may touch the block once its clocks are off */
+	if (ts->thermal_irq_on)
+		disable_irq(ts->thermal_irq);
+	if (ts->edp_irq_on)
+		disable_irq(ts->edp_irq);
+
+	/*
+	 * TRM 37.3.3 (LP0) and 37.3.2 (LP1, no active HW throttling at entry): HW throttling
+	 * off and the CPU pulse skipper back to CAR before the block stops. soctherm_init()
+	 * restores both on resume.
+	 */
+	if (lp0_throttle_off) {
 		if (ts->soc->use_ccroc) {
 			ccroc_writel(ts, ccroc_readl(ts, CCROC_GLOBAL_CFG) &
 				     ~THROT_GLOBAL_ENB_MASK, CCROC_GLOBAL_CFG);
@@ -2600,6 +2660,12 @@ static int __maybe_unused soctherm_suspend(struct device *dev)
 	if (ts->gpu_sg)
 		cancel_delayed_work_sync(&ts->gpu_unhold_work);
 
+	mutex_lock(&ts->gpu_lock);
+	mutex_lock(&ts->thermctl_lock);
+	ts->suspended = true;
+	mutex_unlock(&ts->thermctl_lock);
+	mutex_unlock(&ts->gpu_lock);
+
 	soctherm_clk_enable(pdev, false);
 
 	return 0;
@@ -2611,6 +2677,11 @@ static int __maybe_unused soctherm_resume(struct device *dev)
 	struct tegra_soctherm *tegra = platform_get_drvdata(pdev);
 	struct tegra_soctherm_soc *soc = tegra->soc;
 	int err, i;
+
+	if (tegra->kept_running) {
+		tegra->kept_running = false;
+		return 0;
+	}
 
 	err = soctherm_clk_enable(pdev, true);
 	if (err) {
@@ -2645,14 +2716,22 @@ static int __maybe_unused soctherm_resume(struct device *dev)
 		}
 	}
 
+	mutex_lock(&tegra->gpu_lock);
 	if (tegra->gpu_sg) {
-		mutex_lock(&tegra->gpu_lock);
 		if (tegra->gpu_stopped)
 			soctherm_gpu_hw_hold(tegra);	/* trips off again */
 		else if (tegra->gpu_held)
-			WRITE_ONCE(tegra->gpu_held, false);	/* released before suspend */
-		mutex_unlock(&tegra->gpu_lock);
+			WRITE_ONCE(tegra->gpu_held, false);	/* released before or during suspend */
 	}
+	mutex_lock(&tegra->thermctl_lock);
+	tegra->suspended = false;
+	mutex_unlock(&tegra->thermctl_lock);
+	mutex_unlock(&tegra->gpu_lock);
+
+	if (tegra->edp_irq_on)
+		enable_irq(tegra->edp_irq);
+	if (tegra->thermal_irq_on)
+		enable_irq(tegra->thermal_irq);
 
 	return 0;
 }
