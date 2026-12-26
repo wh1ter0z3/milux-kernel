@@ -5528,6 +5528,77 @@ static unsigned int tegra_pm_lp0_pmc;
  */
 static unsigned int tegra_pm_lp0_wake_extra;
 static unsigned int tegra_pm_lp0_wake_level_extra;
+
+/*
+ * LP0 wake events that follow a GPIO's wake setting (tegra_pm.lp0_wake_auto, default on): when
+ * the GPIO's interrupt is armed for wake (enable_irq_wake(), e.g. by brcmfmac when WoWLAN is
+ * set), its PMC wake event is armed too, with the level taken from the interrupt's trigger type
+ * (TRM 9.2.4 WAKE_MASK, 9.2.5 WAKE_LVL). In LP1 the GPIO controller wakes the CPU by itself; in
+ * LP0 VDD_CORE is off and only the PMC sees the pad (TRM 8.8.3.2: wake pads are sampled from the
+ * pad's ZI pin, the pad's rail must stay powered: LP0 marks only SDMMC3 and MIPI unpowered,
+ * NO_IOPOWER 0x2200, TRM 9.2.18). Wake pads work in deep power down (TRM 8.8.3.2).
+ * Only the Wi-Fi host-wake is listed, so nothing else changes. GPIO numbers are the Tegra
+ * GPIO controller's (port * 8 + pin; port U = 20).
+ */
+static bool tegra_pm_lp0_wake_auto = true;
+
+static const struct {
+	u8 wake;
+	u16 gpio;
+	const char *name;
+} tegra124_lp0_gpio_wakes[] = {
+	{ 6, 20 * 8 + 5, "GPIO PU5 (BCM4354 host-wake)" },	/* TRM WAKE_STATUS[6] = gp3_pu[5] */
+};
+
+static unsigned int tegra_pmc_lp0_gpio_wake_irq[ARRAY_SIZE(tegra124_lp0_gpio_wakes)];
+static u32 tegra_pmc_lp0_wake_armed;
+
+/* PM_SUSPEND_PREPARE (may sleep): find the Linux IRQs of the GPIO wake pins, if mapped */
+static void tegra_pmc_lp0_find_gpio_wakes(void)
+{
+	struct device_node *np;
+	struct irq_domain *domain;
+	unsigned int i;
+
+	np = of_find_compatible_node(NULL, NULL, "nvidia,tegra124-gpio");
+	if (!np)
+		return;
+
+	domain = irq_find_host(np);
+	of_node_put(np);
+	if (!domain)
+		return;
+
+	for (i = 0; i < ARRAY_SIZE(tegra124_lp0_gpio_wakes); i++)
+		WRITE_ONCE(tegra_pmc_lp0_gpio_wake_irq[i],
+			   irq_find_mapping(domain, tegra124_lp0_gpio_wakes[i].gpio));
+}
+
+/* LP0 entry (atomic): wake events of the GPIOs armed for wake, and which of them are active high */
+static u32 tegra_pmc_lp0_gpio_wake_mask(u32 *level)
+{
+	u32 mask = 0;
+	unsigned int i;
+
+	*level = 0;
+	if (!READ_ONCE(tegra_pm_lp0_wake_auto))
+		return 0;
+
+	for (i = 0; i < ARRAY_SIZE(tegra124_lp0_gpio_wakes); i++) {
+		unsigned int irq = READ_ONCE(tegra_pmc_lp0_gpio_wake_irq[i]);
+		struct irq_data *d = irq ? irq_get_irq_data(irq) : NULL;
+		u32 bit = BIT(tegra124_lp0_gpio_wakes[i].wake);
+
+		if (!d || !irqd_is_wakeup_set(d))
+			continue;
+
+		mask |= bit;
+		if (irqd_get_trigger_type(d) & (IRQ_TYPE_LEVEL_HIGH | IRQ_TYPE_EDGE_RISING))
+			*level |= bit;
+	}
+
+	return mask;
+}
 static u32 tegra_pmc_lp0_saved[12];
 
 static bool tegra_pm_lp0;
@@ -5564,6 +5635,8 @@ static int tegra_pmc_lp0_notify(struct notifier_block *nb, unsigned long event, 
 
 	if (event != PM_SUSPEND_PREPARE || !tegra_pmc_lp0_armed())
 		return NOTIFY_OK;
+
+	tegra_pmc_lp0_find_gpio_wakes();
 
 	tegra_pmc_lp0_wb_phys = 0;
 
@@ -5732,7 +5805,7 @@ void tegra_pmc_lp0_prepare(u32 resume)
 {
 	struct tegra_pmc *pmc = early_pmc;
 	u64 status;
-	u32 value;
+	u32 value, wake, wake_level;
 
 	/* wake events: latch and clear, then arm */
 	tegra_pmc_writel(pmc, 0, PMC_SW_WAKE_STATUS);
@@ -5748,11 +5821,16 @@ void tegra_pmc_lp0_prepare(u32 resume)
 	if (status >> 32)
 		tegra_pmc_32k_writel(upper_32_bits(status), PMC_WAKE2_STATUS);
 
-	tegra_pmc_writel(pmc, lower_32_bits(TEGRA124_LP0_WAKE_LEVEL) |
-			 (tegra_pm_lp0_wake_level_extra & tegra_pm_lp0_wake_extra), PMC_WAKE_LEVEL);
+	/* fixed events, GPIOs armed for wake (lp0_wake_auto), then the manual extras on top */
+	wake = tegra_pmc_lp0_gpio_wake_mask(&wake_level);
+	wake_level &= ~tegra_pm_lp0_wake_extra;
+	wake_level |= tegra_pm_lp0_wake_level_extra & tegra_pm_lp0_wake_extra;
+	wake |= tegra_pm_lp0_wake_extra;
+	tegra_pmc_lp0_wake_armed = wake;
+
+	tegra_pmc_writel(pmc, lower_32_bits(TEGRA124_LP0_WAKE_LEVEL) | wake_level, PMC_WAKE_LEVEL);
 	tegra_pmc_writel(pmc, upper_32_bits(TEGRA124_LP0_WAKE_LEVEL), PMC_WAKE2_LEVEL);
-	tegra_pmc_writel(pmc, lower_32_bits(TEGRA124_LP0_WAKE_MASK) | tegra_pm_lp0_wake_extra,
-			 PMC_WAKE_MASK);
+	tegra_pmc_writel(pmc, lower_32_bits(TEGRA124_LP0_WAKE_MASK) | wake, PMC_WAKE_MASK);
 	tegra_pmc_writel(pmc, upper_32_bits(TEGRA124_LP0_WAKE_MASK), PMC_WAKE2_MASK);
 	tegra_lp0_trace_step(0x07);
 
@@ -5931,9 +6009,9 @@ void tegra_pmc_lp0_finish(bool entered)
 	tegra_pmc_writel(pmc, 0, PMC_WAKE_MASK);
 	tegra_pmc_writel(pmc, 0, PMC_WAKE2_MASK);
 
-	pr_info("LP0: %s, wake status %#x %#x, reset status %#x, TSC_MULT %#x\n",
+	pr_info("LP0: %s, wake status %#x %#x, reset status %#x, TSC_MULT %#x, extra wakes %#x\n",
 		entered ? "resumed" : "not entered", wake, wake2, rst,
-		tegra_pmc_readl(pmc, PMC_TSC_MULT));
+		tegra_pmc_readl(pmc, PMC_TSC_MULT), tegra_pmc_lp0_wake_armed);
 }
 #endif /* CONFIG_PM_SLEEP */
 
@@ -6025,6 +6103,8 @@ module_param_named(lp0_pmc, tegra_pm_lp0_pmc, uint, 0644);
 module_param_named(lp0_dpd_late, tegra_pm_lp0_dpd_late, bool, 0644);
 module_param_named(lp0_wake_extra, tegra_pm_lp0_wake_extra, uint, 0644);
 module_param_named(lp0_wake_level_extra, tegra_pm_lp0_wake_level_extra, uint, 0644);
+module_param_named(lp0_wake_auto, tegra_pm_lp0_wake_auto, bool, 0644);
+MODULE_PARM_DESC(lp0_wake_auto, "arm the LP0 wake event of a GPIO whose IRQ is armed for wake (wake6 = Wi-Fi host-wake with WoWLAN); default Y");
 MODULE_PARM_DESC(lp0_wake_extra, "extra LP0 wake events 0-31 as a mask (0x40 = wake6, Wi-Fi host-wake GPIO PU5)");
 MODULE_PARM_DESC(lp0_wake_level_extra, "of lp0_wake_extra, the events that wake on a high level (others low)");
 MODULE_PARM_DESC(lp0_pmc, "Mi Pad LP0 debug (PMC): bit0 no IO DPD, bit1 USB pads out of DPD, bit2 vendor core timers, bit3 ignored (was: no SYSCLK_OE), bit4 clear SCRATCH43, bit5 stock CPU timers");
