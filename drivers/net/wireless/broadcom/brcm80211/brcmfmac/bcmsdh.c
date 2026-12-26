@@ -1250,24 +1250,37 @@ static int brcmf_ops_sdio_resume(struct device *dev)
 	bool cap_power_off = !!(func->card->host->caps & MMC_CAP_POWER_OFF_CARD);
 
 	brcmf_dbg(SDIO, "Enter: F%d\n", func->num);
-	if (func->num != 2)
-		return 0;
 
-	if (!sdiodev->wowl_enabled && cap_power_off) {
-		/* bus was powered off and device removed, probe again */
-		ret = brcmf_sdiod_probe(sdiodev);
-		if (ret)
-			brcmf_err("Failed to probe device on resume\n");
-		else
-			brcmf_bus_allow_reset_work(bus_if);
-	} else {
+	/*
+	 * Power kept: wake the chip and mark the bus up from function 1, the
+	 * parent of the wiphy. The SDIO functions and the wiphy suspend and
+	 * resume asynchronously, and the PM core starts a child as soon as its
+	 * parent is done, so the wiphy resume (WoWLAN wake reason, wowl_clear,
+	 * power save mode) ran in parallel with function 2 and found the bus
+	 * still down ("bus is down", "Get wowl_wakeind failed, err = -5").
+	 */
+	if (sdiodev->wowl_enabled || !cap_power_off) {
+		if (func->num != 1)
+			return 0;
+
 		if (sdiodev->wowl_enabled && sdiodev->settings->bus.sdio.oob_irq_supported)
 			disable_irq_wake(sdiodev->settings->bus.sdio.oob_irq_nr);
 
 		if (brcmf_sdiod_freezer_off(sdiodev) && sdiodev->wowl_enabled)
 			brcmf_bus_recover(&sdiodev->func1->dev,
 					  "chip did not wake after suspend");
+		return 0;
 	}
+
+	if (func->num != 2)
+		return 0;
+
+	/* bus was powered off and device removed, probe again */
+	ret = brcmf_sdiod_probe(sdiodev);
+	if (ret)
+		brcmf_err("Failed to probe device on resume\n");
+	else
+		brcmf_bus_allow_reset_work(bus_if);
 
 	return ret;
 }

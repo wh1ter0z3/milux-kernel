@@ -4123,9 +4123,18 @@ static void brcmf_report_wowl_wakeind(struct wiphy *wiphy, struct brcmf_if *ifp)
 	}
 
 	wakeind = le32_to_cpu(wake_ind_le.ucode_wakeind);
+	/* Log the wake reason, also when it was not Wi-Fi (e.g. the RTC). */
+	wiphy_info(wiphy, "WoWLAN resume: wakeind 0x%x%s%s%s%s%s%s\n", wakeind,
+		   wakeind & BRCMF_WOWL_MAGIC ? " magic" : "",
+		   wakeind & BRCMF_WOWL_NET ? " pattern" : "",
+		   wakeind & (BRCMF_WOWL_DIS | BRCMF_WOWL_BCN | BRCMF_WOWL_RETR) ?
+		   " disconnect" : "",
+		   wakeind & BRCMF_WOWL_GTK_FAILURE ? " gtk-rekey-failure" : "",
+		   wakeind & BRCMF_WOWL_PFN_FOUND ? " net-detect" : "",
+		   wakeind ? "" : " (not woken by Wi-Fi)");
 	if (wakeind & (BRCMF_WOWL_MAGIC | BRCMF_WOWL_DIS | BRCMF_WOWL_BCN |
 		       BRCMF_WOWL_RETR | BRCMF_WOWL_NET |
-		       BRCMF_WOWL_PFN_FOUND)) {
+		       BRCMF_WOWL_PFN_FOUND | BRCMF_WOWL_GTK_FAILURE)) {
 		wakeup = &wakeup_data;
 		memset(&wakeup_data, 0, sizeof(wakeup_data));
 		wakeup_data.pattern_idx = -1;
