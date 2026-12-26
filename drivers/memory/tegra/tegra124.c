@@ -1464,11 +1464,22 @@ tegra124_mc_of_icc_xlate_extended(const struct of_phandle_args *spec, void *data
 		if (node->id != idx)
 			continue;
 
+		/*
+		 * The ID in the phandle is the hardware client ID, not an
+		 * index into tegra124_mc_clients[]: the IDs are sparse
+		 * (DISPLAYHC is 0x10 but entry 9, DISPLAYD 0x73 lies beyond
+		 * the 66 entries). Use the descriptor that
+		 * tegra_mc_interconnect_setup() attached to the client node;
+		 * the MC node itself has none.
+		 */
+		client = node->data;
+		if (!client)
+			return ERR_PTR(-EINVAL);
+
 		ndata = kzalloc_obj(*ndata);
 		if (!ndata)
 			return ERR_PTR(-ENOMEM);
 
-		client = &mc->soc->clients[idx];
 		ndata->node = node;
 
 		switch (client->swgroup) {
