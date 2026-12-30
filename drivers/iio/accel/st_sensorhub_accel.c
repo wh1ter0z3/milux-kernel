@@ -157,6 +157,8 @@ struct st_hub {
 	struct iio_mount_matrix orientation;
 	struct st_hub_sensor *sensors[ST_HUB_NUM_SENSORS];
 	int irq;
+	/* held in reset: the application could not be started */
+	bool held;
 	u8 pkt[ST_HUB_LD_HDR + ST_HUB_LD_BLK_1K];
 };
 
@@ -870,6 +872,20 @@ static int st_hub_start(struct st_hub *hub)
 	return 0;
 }
 
+/*
+ * An MCU that does not run the application (no image to load, or loading
+ * failed) can be left in a state where it holds the bus: every other device on
+ * it (on the Mi Pad: the backlight, the codec, the speaker amplifiers) then
+ * fails with arbitration lost, and the state survives a warm reboot because
+ * nothing resets the MCU. Keep it in reset instead, and stay bound so that the
+ * reset line stays claimed (released, the pin goes back to its pull-up).
+ */
+static void st_hub_hold(struct st_hub *hub)
+{
+	gpiod_set_value_cansleep(hub->reset, 1);
+	hub->held = true;
+}
+
 static int st_hub_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
@@ -916,13 +932,18 @@ static int st_hub_probe(struct i2c_client *client)
 	}
 
 	ret = st_hub_start(hub);
-	if (ret == -ENOENT) {
-		dev_warn(dev, "sensor hub app %s not found; sensors unavailable\n",
-			 fw_name);
-		return -ENODEV;
-	}
-	if (ret)
+	if (ret == -EPROBE_DEFER)
 		return ret;
+	if (ret) {
+		st_hub_hold(hub);
+		if (ret == -ENOENT)
+			dev_warn(dev, "sensor hub app %s not found; hub held in reset, sensors unavailable\n",
+				 fw_name);
+		else
+			dev_warn(dev, "sensor hub not running (%d); hub held in reset, sensors unavailable\n",
+				 ret);
+		return 0;
+	}
 	if (!hub->fw)
 		dev_warn(dev, "sensor hub app %s not found; it cannot be reloaded after a power loss\n",
 			 fw_name);
@@ -972,7 +993,11 @@ static int st_hub_probe(struct i2c_client *client)
 
 static int st_hub_suspend(struct device *dev)
 {
-	st_hub_sensors_off(dev_get_drvdata(dev));
+	struct st_hub *hub = dev_get_drvdata(dev);
+
+	if (hub->held)
+		return 0;
+	st_hub_sensors_off(hub);
 
 	return 0;
 }
@@ -981,6 +1006,9 @@ static int st_hub_resume(struct device *dev)
 {
 	struct st_hub *hub = dev_get_drvdata(dev);
 	int ret;
+
+	if (hub->held)
+		return 0;
 
 	/*
 	 * The application is gone if the hub lost power: load it again. The
