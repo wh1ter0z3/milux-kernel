@@ -20,6 +20,8 @@
 #include <linux/mfd/palmas.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
+#include <linux/delay.h>
+#include <linux/reboot.h>
 
 static const struct regmap_config palmas_regmap_config[PALMAS_NUM_CLIENTS] = {
 	{
@@ -421,18 +423,80 @@ static void palmas_dt_to_pdata(struct i2c_client *i2c,
 			"ti,system-power-controller");
 }
 
-static struct palmas *palmas_dev;
-static void palmas_power_off(void)
+#define PALMAS_POWER_OFF_TRIES		3
+#define PALMAS_POWER_OFF_WAIT_MS	500
+
+/* DEV_CTRL with DEV_ON cleared, read while sleeping is allowed; -1: not read */
+static int palmas_dev_ctrl_off = -1;
+
+/*
+ * Before power-off (sleeping allowed, after the other prepare handlers): leave
+ * nothing in the PMIC that would switch it back on, as the vendor kernel does.
+ */
+static int palmas_power_off_prepare(struct sys_off_data *data)
 {
-	unsigned int addr;
-	int ret, slave;
-	u8 powerhold_mask;
-	struct device_node *np = palmas_dev->dev->of_node;
+	struct palmas *palmas = data->cb_data;
+	struct device_node *np = palmas->dev->of_node;
+	unsigned int val;
+	int i, ret;
+
+	/* the IRQ thread must not read (clear) the status registers meanwhile */
+	if (palmas->irq > 0)
+		disable_irq(palmas->irq);
+
+	/*
+	 * Every interrupt masked but the RTC alarm: a pending unmasked one
+	 * switches the PMIC back on, and the RTC block raises the alarm only
+	 * when one is armed (a scheduled power-on). The power key switches it
+	 * on whatever the masks.
+	 */
+	for (i = 0; i < 4; i++) {
+		ret = palmas_write(palmas, PALMAS_INTERRUPT_BASE,
+				   PALMAS_INT1_MASK + 5 * i,
+				   i == 1 ? 0xff & ~PALMAS_INT2_MASK_RTC_ALARM : 0xff);
+		if (ret)
+			dev_err(palmas->dev, "power-off: cannot mask INT%d: %d\n",
+				i + 1, ret);
+	}
+
+	/* no cold reset conditions, long press key setting locked */
+	ret = palmas_write(palmas, PALMAS_PMU_CONTROL_BASE,
+			   PALMAS_SWOFF_COLDRST, 0);
+	if (!ret)
+		ret = palmas_update_bits(palmas, PALMAS_PMU_CONTROL_BASE,
+					 PALMAS_LONG_PRESS_KEY,
+					 PALMAS_LONG_PRESS_KEY_LPK_LOCK,
+					 PALMAS_LONG_PRESS_KEY_LPK_LOCK);
+	if (ret)
+		dev_err(palmas->dev, "power-off: SWOFF_COLDRST/LONG_PRESS_KEY: %d\n",
+			ret);
+
+	/* clear on read (INT_CTRL, set at probe); one more event may be queued */
+	for (i = 0; i < 8; i++)
+		palmas_read(palmas, PALMAS_INTERRUPT_BASE,
+			    PALMAS_INT1_STATUS + 5 * (i % 4), &val);
+
+	/*
+	 * A charger insertion switches the tablet on (charger screen). INT3
+	 * VBUS is a comparator that fires on both edges, and the USB block's
+	 * VBUS_OTG does not switch the PMIC on: with a charger connected now,
+	 * keep VBUS masked, or unplugging it would start the tablet; a later
+	 * insertion then needs the power key.
+	 */
+	ret = palmas_read(palmas, PALMAS_INTERRUPT_BASE, PALMAS_INT3_LINE_STATE,
+			  &val);
+	if (!ret && !(val & PALMAS_INT3_LINE_STATE_VBUS)) {
+		ret = palmas_update_bits(palmas, PALMAS_INTERRUPT_BASE,
+					 PALMAS_INT3_MASK, PALMAS_INT3_MASK_VBUS, 0);
+		palmas_read(palmas, PALMAS_INTERRUPT_BASE, PALMAS_INT3_STATUS,
+			    &val);
+	}
+	if (ret)
+		dev_err(palmas->dev, "power-off: charger wake not set up: %d\n",
+			ret);
 
 	if (of_property_read_bool(np, "ti,palmas-override-powerhold")) {
-		addr = PALMAS_BASE_TO_REG(PALMAS_PU_PD_OD_BASE,
-					  PALMAS_PRIMARY_SECONDARY_PAD2);
-		slave = PALMAS_BASE_TO_SLAVE(PALMAS_PU_PD_OD_BASE);
+		u8 powerhold_mask;
 
 		if (of_device_is_compatible(np, "ti,tps65917"))
 			powerhold_mask =
@@ -441,26 +505,47 @@ static void palmas_power_off(void)
 			powerhold_mask =
 				PALMAS_PRIMARY_SECONDARY_PAD2_GPIO_7_MASK;
 
-		ret = regmap_update_bits(palmas_dev->regmap[slave], addr,
+		ret = palmas_update_bits(palmas, PALMAS_PU_PD_OD_BASE,
+					 PALMAS_PRIMARY_SECONDARY_PAD2,
 					 powerhold_mask, 0);
 		if (ret)
-			dev_err(palmas_dev->dev,
+			dev_err(palmas->dev,
 				"Unable to write PRIMARY_SECONDARY_PAD2 %d\n",
 				ret);
 	}
 
-	slave = PALMAS_BASE_TO_SLAVE(PALMAS_PMU_CONTROL_BASE);
-	addr = PALMAS_BASE_TO_REG(PALMAS_PMU_CONTROL_BASE, PALMAS_DEV_CTRL);
+	ret = palmas_read(palmas, PALMAS_PMU_CONTROL_BASE, PALMAS_DEV_CTRL, &val);
+	palmas_dev_ctrl_off = ret ? -1 : val & ~PALMAS_DEV_CTRL_DEV_ON;
 
-	ret = regmap_update_bits(
-			palmas_dev->regmap[slave],
-			addr,
-			PALMAS_DEV_CTRL_DEV_ON,
-			0);
+	return NOTIFY_DONE;
+}
 
-	if (ret)
-		pr_err("%s: Unable to write to DEV_CTRL_DEV_ON: %d\n",
-				__func__, ret);
+/* atomic: one write per try (i2c-tegra has atomic transfers) */
+static int palmas_power_off(struct sys_off_data *data)
+{
+	struct palmas *palmas = data->cb_data;
+	int i, ret;
+
+	for (i = 0; i < PALMAS_POWER_OFF_TRIES; i++) {
+		if (palmas_dev_ctrl_off >= 0)
+			ret = palmas_write(palmas, PALMAS_PMU_CONTROL_BASE,
+					   PALMAS_DEV_CTRL, palmas_dev_ctrl_off);
+		else
+			ret = palmas_update_bits(palmas, PALMAS_PMU_CONTROL_BASE,
+						 PALMAS_DEV_CTRL,
+						 PALMAS_DEV_CTRL_DEV_ON, 0);
+		if (ret) {
+			pr_emerg("palmas: power-off: DEV_CTRL write failed: %d\n",
+				 ret);
+			continue;
+		}
+		/* the rails drop within milliseconds once the PMIC takes it */
+		mdelay(PALMAS_POWER_OFF_WAIT_MS);
+		pr_emerg("palmas: power-off: still powered after try %d\n", i + 1);
+	}
+
+	/* the next handler (PSCI) runs */
+	return NOTIFY_DONE;
 }
 
 struct palmas_driver_data {
@@ -738,9 +823,29 @@ no_irq:
 		ret = devm_of_platform_populate(&i2c->dev);
 		if (ret < 0) {
 			goto err_irq;
-		} else if (pdata->pm_off && !pm_power_off) {
-			palmas_dev = palmas;
-			pm_power_off = palmas_power_off;
+		} else if (pdata->pm_off) {
+			/*
+			 * The system power controller, ahead of the legacy
+			 * pm_power_off that PSCI 0.2 claims at boot: on the
+			 * Mi Pad 1 the TLK's SYSTEM_OFF only halts the CPUs
+			 * and leaves every rail on.
+			 */
+			ret = devm_register_sys_off_handler(&i2c->dev,
+						SYS_OFF_MODE_POWER_OFF,
+						SYS_OFF_PRIO_HIGH,
+						palmas_power_off, palmas);
+			/* the preparation only with the power-off that needs it */
+			if (!ret)
+				ret = devm_register_sys_off_handler(&i2c->dev,
+						SYS_OFF_MODE_POWER_OFF_PREPARE,
+						SYS_OFF_PRIO_LOW,
+						palmas_power_off_prepare, palmas);
+			if (ret) {
+				dev_warn(&i2c->dev,
+					 "cannot register the power-off handlers: %d\n",
+					 ret);
+				ret = 0;
+			}
 		}
 	}
 
@@ -768,10 +873,6 @@ static void palmas_i2c_remove(struct i2c_client *i2c)
 			i2c_unregister_device(palmas->i2c_clients[i]);
 	}
 
-	if (palmas == palmas_dev) {
-		pm_power_off = NULL;
-		palmas_dev = NULL;
-	}
 }
 
 static const struct of_device_id of_palmas_match_tbl[] = {
