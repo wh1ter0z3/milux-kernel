@@ -199,6 +199,9 @@ struct drv260x_data {
 	u32 library;
 	int rated_voltage;
 	int overdrive_voltage;
+	/* ti,calibration: CAL_COMP, CAL_BACK_EMF, BEMF_GAIN of an earlier auto-calibration */
+	u8 cal[3];
+	bool have_cal;
 };
 
 #define DRV260X_DEF_RATED_VOLT		0x90
@@ -398,6 +401,29 @@ static int drv260x_init(struct drv260x_data *haptics)
 		return 0;
 	}
 
+	/*
+	 * Calibration values from the device tree: write them instead of an
+	 * auto-calibration, which drives the motor for about half a second at
+	 * every boot.
+	 */
+	if (haptics->have_cal) {
+		error = regmap_write(haptics->regmap, DRV260X_CAL_COMP,
+				     haptics->cal[0]);
+		if (!error)
+			error = regmap_write(haptics->regmap,
+					     DRV260X_CAL_BACK_EMF,
+					     haptics->cal[1]);
+		if (!error)
+			error = regmap_update_bits(haptics->regmap,
+						   DRV260X_FEEDBACK_CTRL,
+						   DRV260X_BEMF_GAIN_3,
+						   haptics->cal[2] & DRV260X_BEMF_GAIN_3);
+		if (error)
+			dev_err(&haptics->client->dev,
+				"Failed to write the calibration: %d\n", error);
+		return error;
+	}
+
 	error = regmap_write(haptics->regmap, DRV260X_GO, DRV260X_GO_BIT);
 	if (error) {
 		dev_err(&haptics->client->dev,
@@ -422,6 +448,18 @@ static int drv260x_init(struct drv260x_data *haptics)
 			return -ETIMEDOUT;
 		}
 	} while (cal_buf == DRV260X_GO_BIT);
+
+	/* for ti,calibration in the device tree, to skip this next time */
+	{
+		unsigned int comp = 0, bemf = 0, fb = 0;
+
+		regmap_read(haptics->regmap, DRV260X_CAL_COMP, &comp);
+		regmap_read(haptics->regmap, DRV260X_CAL_BACK_EMF, &bemf);
+		regmap_read(haptics->regmap, DRV260X_FEEDBACK_CTRL, &fb);
+		dev_info(&haptics->client->dev,
+			 "auto-calibration: ti,calibration = /bits/ 8 <0x%02x 0x%02x 0x%02x>\n",
+			 comp, bemf, fb & DRV260X_BEMF_GAIN_3);
+	}
 
 	return 0;
 }
@@ -498,6 +536,9 @@ static int drv260x_probe(struct i2c_client *client)
 	error = device_property_read_u32(dev, "vib-overdrive-mv", &voltage);
 	haptics->overdrive_voltage = error ? DRV260X_DEF_OD_CLAMP_VOLT :
 					     drv260x_calculate_voltage(voltage);
+
+	haptics->have_cal = !device_property_read_u8_array(dev, "ti,calibration",
+							   haptics->cal, 3);
 
 	haptics->regulator = devm_regulator_get(dev, "vbat");
 	if (IS_ERR(haptics->regulator)) {
