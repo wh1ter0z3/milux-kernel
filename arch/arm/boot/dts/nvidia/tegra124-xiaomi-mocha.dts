@@ -1420,6 +1420,8 @@
 
 			vib-rated-mv = <3200>;
 			vib-overdrive-mv = <3400>;
+			/* CAL_COMP, CAL_BACK_EMF, BEMF_GAIN from an auto-calibration on a Mi Pad 1: no buzz at boot */
+			ti,calibration = /bits/ 8 <0x04 0xa7 0x02>;
 
 			vbat-supply = <&vdd_3v3_sys>;
 		};
